@@ -290,6 +290,13 @@ pub struct JitEngine {
     executions: u64,
     invalidations: u64,
     fallbacks: u64,
+    /// Executions a block start must see before it is compiled. `1` keeps the
+    /// old compile-on-first-execution behavior.
+    hot_threshold: u32,
+    /// Visit counters for block starts that have not been compiled yet.
+    cold_counts: HashMap<TbKey, u32>,
+    /// Executions that ran in the interpreter because the block was still cold.
+    tier_skips: u64,
     compressed: bool,
 }
 
@@ -298,6 +305,16 @@ unsafe impl Sync for JitEngine {}
 
 fn memflags() -> MemFlagsData {
     MemFlagsData::new()
+}
+
+/// Tiering threshold from `RHETSIM_JIT_HOT`. The default of 64 interprets
+/// cold blocks until they are hot; set 1 for the old compile-on-first
+/// behavior (used by tests that assert compilation).
+fn hot_threshold_from_env() -> u32 {
+    std::env::var("RHETSIM_JIT_HOT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64)
 }
 
 impl Default for JitEngine {
@@ -456,6 +473,9 @@ impl JitEngine {
             executions: 0,
             invalidations: 0,
             fallbacks: 0,
+            hot_threshold: hot_threshold_from_env(),
+            cold_counts: HashMap::new(),
+            tier_skips: 0,
             compressed: cpu_type.has_compressed(),
         }
     }
@@ -475,6 +495,19 @@ impl JitEngine {
         self.compile_ns
     }
 
+    pub fn hot_threshold(&self) -> u32 {
+        self.hot_threshold
+    }
+
+    pub fn tier_skips(&self) -> u64 {
+        self.tier_skips
+    }
+
+    pub fn set_hot_threshold(&mut self, threshold: u32) {
+        self.hot_threshold = threshold;
+        self.cold_counts.clear();
+    }
+
     /// Number of block-compilation attempts that had to fall back to the
     /// interpreter (for example, on an unsupported XThead instruction).
     pub fn fallback_count(&self) -> u64 {
@@ -485,6 +518,7 @@ impl JitEngine {
         self.invalidations += 1;
         self.tb_cache.clear();
         self.fast_tb_cache.fill(None);
+        self.cold_counts.clear();
     }
 
     pub fn execute(
@@ -515,6 +549,13 @@ impl JitEngine {
                         tb
                     }
                     None => {
+                        let count = self.cold_counts.entry(key).or_insert(0);
+                        *count = count.saturating_add(1);
+                        if *count < self.hot_threshold {
+                            self.tier_skips += 1;
+                            return false;
+                        }
+                        self.cold_counts.remove(&key);
                         let started = Instant::now();
                         let compiled = self.compile_block(state.pc, fetch_fn);
                         self.compile_ns += started.elapsed().as_nanos() as u64;

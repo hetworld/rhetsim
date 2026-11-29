@@ -41,6 +41,9 @@ fn run(image: &Image, jit_enabled: bool) -> Outcome {
         RiscvCpuType::RhetSimRv64Advanced,
     );
     cpu.set_jit_enabled(jit_enabled);
+    // riscv-tests programs are short; force compilation so the JIT path is
+    // actually exercised under the default tiering threshold.
+    cpu.set_jit_hot_threshold(1);
     for (offset, bytes) in &image.segments {
         cpu.load_binary(bytes, *offset);
     }

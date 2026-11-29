@@ -320,6 +320,9 @@ fn run(program: &Program, jit_enabled: bool) -> RiscvCpu {
         RiscvCpuType::RhetSimRv64Advanced,
     );
     cpu.set_jit_enabled(jit_enabled);
+    // Keep this difftest exercising compilation; the default tiering
+    // threshold would leave straight-line programs in the interpreter.
+    cpu.set_jit_hot_threshold(1);
     // FP instructions are illegal while mstatus.FS is Off.
     cpu.csr_mut().mstatus |= MSTATUS_FS_DIRTY;
     for (i, insn) in program.insns.iter().enumerate() {
@@ -375,6 +378,7 @@ fn svnapot_page_matches_the_interpreter() {
         let mut cpu =
             RiscvCpu::new_with_type("svnapot", 0x2_0000, 0, RiscvCpuType::RhetSimRv64Advanced);
         cpu.set_jit_enabled(jit_enabled);
+        cpu.set_jit_hot_threshold(1);
 
         // PMP: allow S-mode access to the whole address space (as firmware
         // would) so translation, not PMP, is what the test exercises.

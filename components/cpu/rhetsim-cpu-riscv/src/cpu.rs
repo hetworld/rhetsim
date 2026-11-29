@@ -215,6 +215,14 @@ impl RiscvCpu {
         self.jit.is_some()
     }
 
+    /// Set the JIT tiering threshold. `1` compiles on the first execution;
+    /// larger values interpret cold blocks until they are hot.
+    pub fn set_jit_hot_threshold(&mut self, threshold: u32) {
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_hot_threshold(threshold);
+        }
+    }
+
     pub fn set_uart_addr(&mut self, addr: u64) {
         if let MemBackend::Flat { uart_addr, .. } = &mut self.backend {
             *uart_addr = addr;
@@ -2450,10 +2458,16 @@ impl Drop for RiscvCpu {
             .as_ref()
             .map(|jit| jit.cache_stats())
             .unwrap_or((0, 0));
+        let hot_threshold = self
+            .jit
+            .as_ref()
+            .map(|jit| jit.hot_threshold())
+            .unwrap_or(0);
+        let tier_skips = self.jit.as_ref().map(|jit| jit.tier_skips()).unwrap_or(0);
         eprintln!(
             "jit-stats hart={} execs={} compiles={} invalidations={} \
              compile_ms={:.1} avg_compile_us={:.1} fast_hits={} fast_misses={} \
-             slow_loads={} slow_stores={} sfence={} satp={}",
+             hot={} tier_skips={} slow_loads={} slow_stores={} sfence={} satp={}",
             self.csr.mhartid,
             executions,
             compiles,
@@ -2462,6 +2476,8 @@ impl Drop for RiscvCpu {
             compile_ns as f64 / compiles.max(1) as f64 / 1_000.0,
             fast_hits,
             fast_misses,
+            hot_threshold,
+            tier_skips,
             self.slow_loads,
             self.slow_stores,
             self.sfence_count,
@@ -3232,6 +3248,8 @@ mod tests {
     ) -> RiscvCpu {
         let mut cpu = RiscvCpu::new("parity", 8192, 0);
         cpu.set_jit_enabled(jit_enabled);
+        // Keep the parity tests exercising compilation.
+        cpu.set_jit_hot_threshold(1);
         for (i, insn) in insns.iter().enumerate() {
             cpu.load_binary(&insn.to_le_bytes(), (i * 4) as u64);
         }
