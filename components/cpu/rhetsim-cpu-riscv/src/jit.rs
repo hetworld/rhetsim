@@ -12,6 +12,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::decode::{decode, decode_compressed, Instruction};
 use crate::fp;
@@ -238,6 +239,7 @@ struct TbKey {
     satp: u64,
 }
 
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 struct TranslationBlock {
     code: JitBlockFn,
@@ -246,9 +248,32 @@ struct TranslationBlock {
     insn_count: u64,
 }
 
+/// Number of slots in the direct-mapped fast TB cache.
+const FAST_TB_CACHE_BITS: usize = 14;
+const FAST_TB_CACHE_SIZE: usize = 1 << FAST_TB_CACHE_BITS;
+
+#[derive(Clone, Copy)]
+struct FastTbEntry {
+    key: TbKey,
+    tb: TranslationBlock,
+}
+
+/// Cheap hash for the direct-mapped cache: `pc` dominates, while privilege
+/// and `satp` distinguish otherwise identical guest PCs.
+fn tb_cache_index(key: &TbKey) -> usize {
+    let mixed = key.pc.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ key.satp.rotate_left(23)
+        ^ key.priv_mode as u64;
+    ((mixed >> 32) as usize) & (FAST_TB_CACHE_SIZE - 1)
+}
+
 pub struct JitEngine {
     module: JITModule,
     tb_cache: HashMap<TbKey, TranslationBlock>,
+    fast_tb_cache: Vec<Option<FastTbEntry>>,
+    fast_hits: u64,
+    fast_misses: u64,
+    compile_ns: u64,
     load_id: FuncId,
     store_id: FuncId,
     cbo_zero_id: FuncId,
@@ -412,6 +437,10 @@ impl JitEngine {
         JitEngine {
             module,
             tb_cache: HashMap::new(),
+            fast_tb_cache: vec![None; FAST_TB_CACHE_SIZE],
+            fast_hits: 0,
+            fast_misses: 0,
+            compile_ns: 0,
             load_id,
             store_id,
             cbo_zero_id,
@@ -436,6 +465,16 @@ impl JitEngine {
         (self.compiles, self.executions, self.invalidations)
     }
 
+    /// (fast-cache hits, fast-cache misses)
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (self.fast_hits, self.fast_misses)
+    }
+
+    /// Total time spent in block compilation, in nanoseconds.
+    pub fn compile_time_ns(&self) -> u64 {
+        self.compile_ns
+    }
+
     /// Number of block-compilation attempts that had to fall back to the
     /// interpreter (for example, on an unsupported XThead instruction).
     pub fn fallback_count(&self) -> u64 {
@@ -445,6 +484,7 @@ impl JitEngine {
     pub fn invalidate_all(&mut self) {
         self.invalidations += 1;
         self.tb_cache.clear();
+        self.fast_tb_cache.fill(None);
     }
 
     pub fn execute(
@@ -460,22 +500,42 @@ impl JitEngine {
             priv_mode,
             satp,
         };
+        let index = tb_cache_index(&key);
 
-        if !self.tb_cache.contains_key(&key) {
-            match self.compile_block(state.pc, fetch_fn) {
-                Some(tb) => {
-                    self.compiles += 1;
-                    self.tb_cache.insert(key, tb);
-                }
-                None => {
-                    self.fallbacks += 1;
-                    return false;
+        let tb = match self.fast_tb_cache[index] {
+            Some(entry) if entry.key == key => {
+                self.fast_hits += 1;
+                entry.tb
+            }
+            _ => {
+                self.fast_misses += 1;
+                match self.tb_cache.get(&key).copied() {
+                    Some(tb) => {
+                        self.fast_tb_cache[index] = Some(FastTbEntry { key, tb });
+                        tb
+                    }
+                    None => {
+                        let started = Instant::now();
+                        let compiled = self.compile_block(state.pc, fetch_fn);
+                        self.compile_ns += started.elapsed().as_nanos() as u64;
+                        match compiled {
+                            Some(tb) => {
+                                self.compiles += 1;
+                                self.tb_cache.insert(key, tb);
+                                self.fast_tb_cache[index] = Some(FastTbEntry { key, tb });
+                                tb
+                            }
+                            None => {
+                                self.fallbacks += 1;
+                                return false;
+                            }
+                        }
+                    }
                 }
             }
-        }
+        };
 
         self.executions += 1;
-        let tb = self.tb_cache.get(&key).unwrap();
         state.insn_count = 0;
         unsafe {
             (tb.code)(state, helper_ctx as *mut HelperContext as *mut u8);
