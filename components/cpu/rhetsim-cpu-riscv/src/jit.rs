@@ -193,7 +193,8 @@ const STATE_FCSR: i32 = 312;
 const STATE_FP_DIRTY: i32 = 320;
 const STATE_FS: i32 = 328;
 
-pub const FAST_TLB_SIZE: usize = 256;
+pub const FAST_TLB_SIZE: usize = 1024;
+pub const FAST_TLB_MASK: i64 = (FAST_TLB_SIZE - 1) as i64;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -962,8 +963,8 @@ impl JitEngine {
 
                         let twelve = builder.ins().iconst(I64, 12);
                         let va_page = builder.ins().ushr(va, twelve);
-                        let mask_ff = builder.ins().iconst(I64, 0xFF);
-                        let tlb_idx = builder.ins().band(va_page, mask_ff);
+                        let tlb_mask = builder.ins().iconst(I64, FAST_TLB_MASK);
+                        let tlb_idx = builder.ins().band(va_page, tlb_mask);
                         let four = builder.ins().iconst(I64, 4);
                         let entry_offset = builder.ins().ishl(tlb_idx, four);
                         let entry_ptr = builder.ins().iadd(read_tlb_base, entry_offset);
@@ -1078,8 +1079,8 @@ impl JitEngine {
 
                         let twelve = builder.ins().iconst(I64, 12);
                         let va_page = builder.ins().ushr(va, twelve);
-                        let mask_ff = builder.ins().iconst(I64, 0xFF);
-                        let tlb_idx = builder.ins().band(va_page, mask_ff);
+                        let tlb_mask = builder.ins().iconst(I64, FAST_TLB_MASK);
+                        let tlb_idx = builder.ins().band(va_page, tlb_mask);
                         let four = builder.ins().iconst(I64, 4);
                         let entry_offset = builder.ins().ishl(tlb_idx, four);
                         let entry_ptr = builder.ins().iadd(write_tlb_base, entry_offset);
@@ -1720,8 +1721,8 @@ fn emit_guest_load(
 ) -> Value {
     let twelve = builder.ins().iconst(I64, 12);
     let va_page = builder.ins().ushr(va, twelve);
-    let mask_ff = builder.ins().iconst(I64, 0xFF);
-    let tlb_idx = builder.ins().band(va_page, mask_ff);
+    let tlb_mask = builder.ins().iconst(I64, FAST_TLB_MASK);
+    let tlb_idx = builder.ins().band(va_page, tlb_mask);
     let four = builder.ins().iconst(I64, 4);
     let entry_offset = builder.ins().ishl(tlb_idx, four);
     let entry_ptr = builder.ins().iadd(ctx.read_tlb_base, entry_offset);
@@ -1798,8 +1799,8 @@ fn emit_guest_store(
 ) {
     let twelve = builder.ins().iconst(I64, 12);
     let va_page = builder.ins().ushr(va, twelve);
-    let mask_ff = builder.ins().iconst(I64, 0xFF);
-    let tlb_idx = builder.ins().band(va_page, mask_ff);
+    let tlb_mask = builder.ins().iconst(I64, FAST_TLB_MASK);
+    let tlb_idx = builder.ins().band(va_page, tlb_mask);
     let four = builder.ins().iconst(I64, 4);
     let entry_offset = builder.ins().ishl(tlb_idx, four);
     let entry_ptr = builder.ins().iadd(ctx.write_tlb_base, entry_offset);
