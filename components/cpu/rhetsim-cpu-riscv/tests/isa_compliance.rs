@@ -34,8 +34,12 @@ struct Outcome {
 }
 
 fn run(image: &Image, jit_enabled: bool) -> Outcome {
-    let mut cpu =
-        RiscvCpu::new_with_type("isa-test", MEM_SIZE, MEM_BASE, RiscvCpuType::THeadC908Full);
+    let mut cpu = RiscvCpu::new_with_type(
+        "isa-test",
+        MEM_SIZE,
+        MEM_BASE,
+        RiscvCpuType::RhetSimRv64Advanced,
+    );
     cpu.set_jit_enabled(jit_enabled);
     for (offset, bytes) in &image.segments {
         cpu.load_binary(bytes, *offset);

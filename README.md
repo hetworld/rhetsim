@@ -24,7 +24,7 @@ RHetSim is an open-source heterogeneous hardware simulation framework written in
 **Prerequisites**
 
 ```bash
-# Rust toolchain 1.75 or later
+# Rust toolchain 1.78 or later
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup update stable
 ```
@@ -68,7 +68,7 @@ make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc)
 cd -
 ```
 
-The device tree blob (`riscv-virt.dtb`) is already included in the repo.
+The device tree blobs (`riscv-virt*.dtb`) are already included in the repo.
 
 Start the simulator:
 
@@ -88,6 +88,24 @@ You can also override default paths via environment variables:
 ```bash
 RHETSIM_FIRMWARE=/path/to/fw_jump.bin RHETSIM_KERNEL=/path/to/Image ./run.sh
 ```
+
+**CPU profiles**
+
+RISC-V CPU units select a profile with `cpu_type` in the platform manifest:
+
+| `cpu_type` | Extensions | Use |
+|---|---|---|
+| `rhetsim-rv64imac` (default) | I/M/A/C + S/U + Zicsr/Zifencei/Sstc | Stable Linux profile; matches the `rv64imac` kernel and lp64 soft-float userland |
+| `rhetsim-rv64-advanced` | every implemented standard extension, including F/D | Complete standard profile; grows as new extensions are implemented |
+| `sifive-u74` | RV64GC + Zba/Zbb + Sscofpmf | SiFive U74 alignment |
+| `thead-c908` | RV64GC + B, CMO/vmem, Sstc, Sscofpmf | T-Head C908 base |
+| `thead-c908-full` | C908 + Smepmp + XThead vendor extensions | T-Head C908 full |
+
+Reference platforms for every profile live in
+`platforms/reference/server/riscv-virt-*.{toml,dts,dtb}`.
+`rhetsim-rv64-advanced` advertises F/D, but the provided
+`linux-rv64imac.config` sets `CONFIG_FPU=n`; enable FPU in the kernel and use an
+lp64d userland to run floating-point code.
 
 CLI options:
 

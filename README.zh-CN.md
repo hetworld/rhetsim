@@ -24,7 +24,7 @@ RhetSim 是一个用 Rust 编写的开源异构硬件仿真框架。通过声明
 **环境要求**
 
 ```bash
-# Rust toolchain 1.75 或更高版本
+# Rust toolchain 1.78 或更高版本
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup update stable
 ```
@@ -68,7 +68,7 @@ make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc)
 cd -
 ```
 
-设备树文件（`riscv-virt.dtb`）已包含在仓库中。
+设备树文件（`riscv-virt*.dtb`）已包含在仓库中。
 
 启动模拟器：
 
@@ -88,6 +88,23 @@ cd -
 ```bash
 RHETSIM_FIRMWARE=/path/to/fw_jump.bin RHETSIM_KERNEL=/path/to/Image ./run.sh
 ```
+
+**CPU 配置档**
+
+RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：
+
+| `cpu_type` | 扩展 | 用途 |
+|---|---|---|
+| `rhetsim-rv64imac`（默认） | I/M/A/C + S/U + Zicsr/Zifencei/Sstc | 稳定 Linux 档；匹配 `rv64imac` 内核与 lp64 软浮点用户态 |
+| `rhetsim-rv64-advanced` | 全部已实现的标准扩展（含 F/D） | 完整标准档；随新扩展实现而增长 |
+| `sifive-u74` | RV64GC + Zba/Zbb + Sscofpmf | SiFive U74 对齐 |
+| `thead-c908` | RV64GC + B、CMO/vmem、Sstc、Sscofpmf | 玄铁 C908 基础档 |
+| `thead-c908-full` | C908 + Smepmp + XThead 厂商扩展 | 玄铁 C908 完整档 |
+
+每个档的参考平台位于
+`platforms/reference/server/riscv-virt-*.{toml,dts,dtb}`。
+`rhetsim-rv64-advanced` 声明了 F/D，但仓库提供的 `linux-rv64imac.config` 设置
+`CONFIG_FPU=n`；要运行浮点代码，需在内核中启用 FPU 并使用 lp64d 用户态。
 
 CLI 选项：
 

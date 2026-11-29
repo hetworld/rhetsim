@@ -286,7 +286,7 @@ fn replay(image: &Image, trace: &[Commit], name: &str) -> Result<(), String> {
         "spike-difftest",
         MEM_SIZE,
         MEM_BASE,
-        RiscvCpuType::THeadC908Full,
+        RiscvCpuType::RhetSimRv64Advanced,
     );
     cpu.set_jit_enabled(false);
     for (offset, bytes) in &image.segments {

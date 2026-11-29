@@ -313,8 +313,12 @@ fn generate(seed: u64) -> Program {
 }
 
 fn run(program: &Program, jit_enabled: bool) -> RiscvCpu {
-    let mut cpu =
-        RiscvCpu::new_with_type("difftest", MEM_SIZE, MEM_BASE, RiscvCpuType::THeadC908Full);
+    let mut cpu = RiscvCpu::new_with_type(
+        "difftest",
+        MEM_SIZE,
+        MEM_BASE,
+        RiscvCpuType::RhetSimRv64Advanced,
+    );
     cpu.set_jit_enabled(jit_enabled);
     // FP instructions are illegal while mstatus.FS is Off.
     cpu.csr_mut().mstatus |= MSTATUS_FS_DIRTY;
@@ -368,7 +372,8 @@ const PTE_N: u64 = 1 << 63;
 #[test]
 fn svnapot_page_matches_the_interpreter() {
     fn setup(jit_enabled: bool) -> RiscvCpu {
-        let mut cpu = RiscvCpu::new_with_type("svnapot", 0x2_0000, 0, RiscvCpuType::THeadC908Full);
+        let mut cpu =
+            RiscvCpu::new_with_type("svnapot", 0x2_0000, 0, RiscvCpuType::RhetSimRv64Advanced);
         cpu.set_jit_enabled(jit_enabled);
 
         // PMP: allow S-mode access to the whole address space (as firmware

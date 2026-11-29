@@ -1020,7 +1020,7 @@ fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String
         .get("cpu_type")
         .and_then(|v| v.as_str())
         .or_else(|| config.get("isa").and_then(|v| v.as_str()))
-        .unwrap_or("rhetsim-rv64imac");
+        .unwrap_or_else(|| RiscvCpuType::default().name());
     let cpu_type = RiscvCpuType::parse(name)?;
     cpu_type.ensure_implemented()?;
     Ok(cpu_type)

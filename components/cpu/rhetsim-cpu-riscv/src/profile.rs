@@ -176,9 +176,15 @@ const COMMON_IMPLEMENTED: IsaExtensions = IsaExtensions::I
     .union(IsaExtensions::ZICSR)
     .union(IsaExtensions::ZIFENCEI);
 
-const RHETSIM_IMA_IMPLEMENTED: IsaExtensions = COMMON_IMPLEMENTED.union(IsaExtensions::SSTC);
-const RHETSIM_IMAC_IMPLEMENTED: IsaExtensions = RHETSIM_IMA_IMPLEMENTED.union(IsaExtensions::C);
+const RHETSIM_IMAC_IMPLEMENTED: IsaExtensions = COMMON_IMPLEMENTED
+    .union(IsaExtensions::SSTC)
+    .union(IsaExtensions::C);
 
+// Test-only fixture: exercises the paths where C is absent (C gating, misa).
+#[cfg(test)]
+const RHETSIM_IMA_IMPLEMENTED: IsaExtensions = COMMON_IMPLEMENTED.union(IsaExtensions::SSTC);
+
+#[cfg(test)]
 const RHETSIM_IMA_PROFILE: CpuProfile = CpuProfile {
     name: "rhetsim-rv64ima",
     vendor: "RhetSim",
@@ -198,6 +204,42 @@ const RHETSIM_IMAC_PROFILE: CpuProfile = CpuProfile {
     implemented: RHETSIM_IMAC_IMPLEMENTED,
     dts_isa: "rv64imac",
     dts_compatible: &["rhetsim,rv64imac"],
+    mvendorid: 0,
+    marchid: 0,
+    mimpid: 0,
+};
+
+/// RhetSim's complete standard profile. It contains every standard extension
+/// the simulator implements and no vendor extensions, and is the designated
+/// home for future standard extensions: add new bits here when they are
+/// implemented. Smepmp stays out of `dts_isa`, matching the C908 profiles.
+const RHETSIM_ADVANCED_IMPLEMENTED: IsaExtensions = COMMON_IMPLEMENTED
+    .union(IsaExtensions::C)
+    .union(IsaExtensions::F)
+    .union(IsaExtensions::D)
+    .union(IsaExtensions::SSTC)
+    .union(IsaExtensions::ZBA)
+    .union(IsaExtensions::ZBB)
+    .union(IsaExtensions::ZBC)
+    .union(IsaExtensions::ZBS)
+    .union(IsaExtensions::ZBKC)
+    .union(IsaExtensions::ZKT)
+    .union(IsaExtensions::ZICBOM)
+    .union(IsaExtensions::ZICBOZ)
+    .union(IsaExtensions::ZIHINTPAUSE)
+    .union(IsaExtensions::SVINVAL)
+    .union(IsaExtensions::SVNAPOT)
+    .union(IsaExtensions::SVPBMT)
+    .union(IsaExtensions::SSCOFPMF)
+    .union(IsaExtensions::SMEPMP);
+
+const RHETSIM_ADVANCED_PROFILE: CpuProfile = CpuProfile {
+    name: "rhetsim-rv64-advanced",
+    vendor: "RhetSim",
+    declared: RHETSIM_ADVANCED_IMPLEMENTED,
+    implemented: RHETSIM_ADVANCED_IMPLEMENTED,
+    dts_isa: "rv64imafdc_zicsr_zifencei_zba_zbb_zbc_zbs_zbkc_zkt_zicbom_zicboz_zihintpause_svinval_svnapot_svpbmt_sstc_sscofpmf",
+    dts_compatible: &["rhetsim,rv64-advanced"],
     mvendorid: 0,
     marchid: 0,
     mimpid: 0,
@@ -311,23 +353,26 @@ const THEAD_C908_FULL_PROFILE: CpuProfile = CpuProfile {
 /// Supported CPU type selectors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RiscvCpuType {
-    /// RhetSim's minimal custom profile without compressed instructions.
-    RhetSimRv64Ima,
-    /// RhetSim's current, fully implemented Linux profile.
+    /// RhetSim's stable Linux profile (I/M/A/C, no F/D, lp64 soft-float).
     #[default]
     RhetSimRv64Imac,
+    /// RhetSim's complete standard profile; grows with new standard extensions.
+    RhetSimRv64Advanced,
     /// SiFive U74 alignment profile (F/D and bitmanip pending).
     SiFiveU74,
     /// T-Head C908 base profile (implemented subset, no optional Smepmp/XThead).
     THeadC908,
     /// T-Head C908 with the remaining XThead vendor extensions and Smepmp.
     THeadC908Full,
+    /// Test-only fixture without the C extension, used by gating tests.
+    #[cfg(test)]
+    RhetSimRv64Ima,
 }
 
 impl RiscvCpuType {
     pub const ALL: &'static [Self] = &[
-        Self::RhetSimRv64Ima,
         Self::RhetSimRv64Imac,
+        Self::RhetSimRv64Advanced,
         Self::SiFiveU74,
         Self::THeadC908,
         Self::THeadC908Full,
@@ -335,12 +380,15 @@ impl RiscvCpuType {
 
     pub fn parse(value: &str) -> Result<Self, String> {
         let value = value.trim();
-        if value.eq_ignore_ascii_case("rhetsim-rv64ima") || value.eq_ignore_ascii_case("rv64ima") {
-            Ok(Self::RhetSimRv64Ima)
-        } else if value.eq_ignore_ascii_case("rhetsim-rv64imac")
-            || value.eq_ignore_ascii_case("rv64imac")
+        if value.eq_ignore_ascii_case("rhetsim-rv64imac") || value.eq_ignore_ascii_case("rv64imac")
         {
             Ok(Self::RhetSimRv64Imac)
+        } else if value.eq_ignore_ascii_case("rhetsim-rv64-advanced")
+            || value.eq_ignore_ascii_case("rv64-advanced")
+            || value.eq_ignore_ascii_case("rhetsim-advanced")
+            || value.eq_ignore_ascii_case("advanced")
+        {
+            Ok(Self::RhetSimRv64Advanced)
         } else if value.eq_ignore_ascii_case("sifive-u74") || value.eq_ignore_ascii_case("u74") {
             Ok(Self::SiFiveU74)
         } else if value.eq_ignore_ascii_case("thead-c908-full")
@@ -366,11 +414,13 @@ impl RiscvCpuType {
 
     pub const fn profile(self) -> &'static CpuProfile {
         match self {
-            Self::RhetSimRv64Ima => &RHETSIM_IMA_PROFILE,
             Self::RhetSimRv64Imac => &RHETSIM_IMAC_PROFILE,
+            Self::RhetSimRv64Advanced => &RHETSIM_ADVANCED_PROFILE,
             Self::SiFiveU74 => &SIFIVE_U74_PROFILE,
             Self::THeadC908 => &THEAD_C908_PROFILE,
             Self::THeadC908Full => &THEAD_C908_FULL_PROFILE,
+            #[cfg(test)]
+            Self::RhetSimRv64Ima => &RHETSIM_IMA_PROFILE,
         }
     }
 
@@ -409,6 +459,32 @@ mod tests {
     fn custom_profiles_are_complete() {
         assert!(RiscvCpuType::RhetSimRv64Ima.ensure_implemented().is_ok());
         assert!(RiscvCpuType::RhetSimRv64Imac.ensure_implemented().is_ok());
+        assert!(RiscvCpuType::RhetSimRv64Advanced
+            .ensure_implemented()
+            .is_ok());
+    }
+
+    #[test]
+    fn advanced_covers_all_standard_extensions() {
+        let vendor = IsaExtensions::XTHEAD.union(IsaExtensions::XTHEAD_SYNC);
+        let standard = SIFIVE_U74_PROFILE
+            .implemented
+            .union(THEAD_C908_PROFILE.implemented)
+            .union(THEAD_C908_FULL_PROFILE.implemented)
+            .difference(vendor);
+        let advanced = RiscvCpuType::RhetSimRv64Advanced.profile();
+        assert_eq!(advanced.implemented, standard);
+        assert!(advanced.implemented.contains(IsaExtensions::F));
+        assert!(advanced.implemented.contains(IsaExtensions::D));
+        assert!(advanced.implemented.contains(IsaExtensions::SMEPMP));
+        assert!(!advanced.implemented.contains(IsaExtensions::XTHEAD));
+        assert!(!advanced.implemented.contains(IsaExtensions::XTHEAD_SYNC));
+    }
+
+    #[test]
+    fn ima_is_a_test_only_fixture() {
+        assert!(!RiscvCpuType::ALL.contains(&RiscvCpuType::RhetSimRv64Ima));
+        assert!(RiscvCpuType::parse("rv64ima").is_err());
     }
 
     #[test]
@@ -473,6 +549,14 @@ mod tests {
         assert_eq!(
             RiscvCpuType::parse("rv64imac").unwrap(),
             RiscvCpuType::RhetSimRv64Imac
+        );
+        assert_eq!(
+            RiscvCpuType::parse("rhetsim-rv64-advanced").unwrap(),
+            RiscvCpuType::RhetSimRv64Advanced
+        );
+        assert_eq!(
+            RiscvCpuType::parse("advanced").unwrap(),
+            RiscvCpuType::RhetSimRv64Advanced
         );
         assert_eq!(
             RiscvCpuType::parse("sifive-u74").unwrap(),
