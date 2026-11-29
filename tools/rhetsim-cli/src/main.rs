@@ -1,6 +1,7 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
 mod logging;
+mod quick;
 
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
@@ -95,6 +96,47 @@ fn load_elf(
     }
 }
 
+fn print_usage() {
+    eprintln!("Usage:");
+    eprintln!("  rhetsim-cli <manifest.toml> [options]       Manifest / topology mode");
+    eprintln!("  rhetsim-cli -machine virt -cpu rv64imac ... Quick mode (QEMU-style)");
+    eprintln!();
+    eprintln!("Manifest options:");
+    eprintln!("  --time <ns>     Simulation duration in nanoseconds (default: 10000)");
+    eprintln!("  --quantum <ns>  Scheduler quantum in nanoseconds (default: 1000000)");
+    eprintln!("  --steps <n>     Max instruction steps for boot mode (default: 100000000)");
+    eprintln!("  --firmware <path>  Override firmware binary path");
+    eprintln!("  --kernel <path>    Override kernel image path");
+    eprintln!("  --initrd <path>    Override initrd/initramfs path");
+    eprintln!("  --initrd-addr <addr>  Override initrd load address");
+    eprintln!("  --dtb <path>       Override device tree blob path");
+    eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
+    eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
+    eprintln!(
+        "  --log-level <level>  Simulator log level: error|warn|info|debug|trace (default: info)"
+    );
+    eprintln!("  --log-file <path>    Write simulator logs to file (default: stderr)");
+    eprintln!("  --trace <items>      Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all");
+    eprintln!("  --trace-file <path>  Write execution trace to file (default: stderr)");
+    eprintln!("  --no-jit             Disable the JIT (interpreter only; useful for debugging)");
+    eprintln!();
+    eprintln!("Quick mode:");
+    eprintln!("  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)");
+    eprintln!("  -cpu <profile>       CPU profile (default: from -machine)");
+    eprintln!("  -m <size>            Memory size (64M, 128M, 1G; default: 64M)");
+    eprintln!("  -smp <n>             Number of harts (default: 2)");
+    eprintln!("  -bios <path>         Firmware image (alias: -firmware)");
+    eprintln!("  -kernel <path>       Kernel image");
+    eprintln!("  -initrd <path>       Initrd image");
+    eprintln!("  -dtb <path>          External DTB (default: generated)");
+    eprintln!("  -append <args>       Kernel command line");
+    eprintln!("  -nographic           Non-interactive UART output");
+    eprintln!("  --dtb-out <path>     Write the generated DTB");
+    eprintln!("  --print-manifest     Print the flat manifest and exit");
+    eprintln!("  --print-dtb          Print the generated DTS and exit");
+    eprintln!("  --list-units         List available unit kinds and exit");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let diag = match logging::init(&args) {
@@ -106,26 +148,7 @@ fn main() {
     };
 
     if args.len() < 2 {
-        eprintln!("Usage: rhetsim-cli <manifest.toml> [options]");
-        eprintln!("Options:");
-        eprintln!("  --time <ns>     Simulation duration in nanoseconds (default: 10000)");
-        eprintln!("  --quantum <ns>  Scheduler quantum in nanoseconds (default: 1000000)");
-        eprintln!("  --steps <n>     Max instruction steps for boot mode (default: 100000000)");
-        eprintln!("  --firmware <path>  Override firmware binary path");
-        eprintln!("  --kernel <path>    Override kernel image path");
-        eprintln!("  --initrd <path>    Override initrd/initramfs path");
-        eprintln!("  --initrd-addr <addr>  Override initrd load address");
-        eprintln!("  --dtb <path>       Override device tree blob path");
-        eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
-        eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
-        eprintln!("  --log-level <level>  Simulator log level: error|warn|info|debug|trace (default: info)");
-        eprintln!("  --log-file <path>    Write simulator logs to file (default: stderr)");
-        eprintln!("  --trace <items>      Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all");
-        eprintln!("  --trace-file <path>  Write execution trace to file (default: stderr)");
-        eprintln!(
-            "  --no-jit             Disable the JIT (interpreter only; useful for debugging)"
-        );
-        eprintln!("  --list-units    List available unit kinds and exit");
+        print_usage();
         std::process::exit(1);
     }
 
@@ -135,6 +158,18 @@ fn main() {
             println!("  {kind}");
         }
         return;
+    }
+
+    match args[1].as_str() {
+        "--help" | "-h" => {
+            print_usage();
+            return;
+        }
+        flag if quick::is_quick_flag(flag) => {
+            quick::run(&args, &diag);
+            return;
+        }
+        _ => {}
     }
 
     let manifest_path = Path::new(&args[1]);
@@ -216,7 +251,7 @@ fn main() {
 
 // ── Boot path: firmware + kernel direct execution ─────────────
 
-fn boot_riscv_linux(
+pub(crate) fn boot_riscv_linux(
     manifest: &Manifest,
     manifest_dir: &Path,
     args: &[String],
@@ -804,7 +839,7 @@ fn parse_str_opt(args: &[String], flag: &str) -> Option<String> {
 
 // ── Generic scheduler path ────────────────────────────────────
 
-fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
+pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
     args.windows(2)
         .find(|w| w[0] == flag)
         .and_then(|w| w[1].parse().ok())

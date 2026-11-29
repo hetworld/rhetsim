@@ -15,6 +15,7 @@
 | 03 | 组件开发指南 | [03-component-dev-guide.md](./03-component-dev-guide.md) | [03-component-dev-guide.zh-CN.md](./03-component-dev-guide.zh-CN.md) |
 | 04 | 应用场景手册 | [04-use-case-handbook.md](./04-use-case-handbook.md) | [04-use-case-handbook.zh-CN.md](./04-use-case-handbook.zh-CN.md) |
 | 05 | 路线图 | [05-roadmap.md](./05-roadmap.md) | [05-roadmap.zh-CN.md](./05-roadmap.zh-CN.md) |
+| 06 | 快速模式与 DTB 生成 | [quick-mode.md](./quick-mode.md) | [quick-mode.zh-CN.md](./quick-mode.zh-CN.md) |
 
 ## 文档说明
 
@@ -32,6 +33,10 @@ RhetSim 的顶层设计：四层架构（L1–L4）、五个核心抽象（Unit�
 
 **05 — 路线图**
 逐阶段实现路线图：已完成阶段（0–6）、进行中（Phase 6.5）、计划阶段（6.6–9）。包含依赖关系图、各阶段能力边界与原始 M0–M6 里程碑对照表。
+
+**06 — 快速模式与 DTB 生成**
+QEMU 风格 CLI 预设（`-machine`、`-cpu`、`-m`、`-smp`）、生成/外部设备树、
+`/chosen` patch，以及从快速模式过渡到 manifest 模式的路径。
 
 ## 建议阅读顺序
 

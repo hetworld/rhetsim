@@ -535,6 +535,7 @@ dependencies = [
  "rhetsim-cpu-mock",
  "rhetsim-cpu-riscv",
  "rhetsim-cpu-x86",
+ "rhetsim-fdt",
  "rhetsim-intc-clint",
  "rhetsim-intc-gicv3",
  "rhetsim-intc-plic",
@@ -547,6 +548,7 @@ dependencies = [
  "rhetsim-mem-dram",
  "rhetsim-mem-gddr",
  "rhetsim-mem-sram",
+ "rhetsim-platform",
  "rhetsim-runtime",
  "serde_json",
  "tracing",
@@ -620,6 +622,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-fdt"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "rhetsim-intc-clint"
 version = "0.1.0"
 dependencies = [
@@ -685,6 +694,7 @@ name = "rhetsim-manifest"
 version = "0.1.0"
 dependencies = [
  "rhetsim-core",
+ "rhetsim-fdt",
  "serde",
  "serde_json",
  "thiserror",
@@ -710,6 +720,17 @@ name = "rhetsim-mem-sram"
 version = "0.1.0"
 dependencies = [
  "rhetsim-core",
+]
+
+[[package]]
+name = "rhetsim-platform"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-cpu-riscv",
+ "rhetsim-fdt",
+ "rhetsim-manifest",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

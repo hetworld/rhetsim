@@ -89,6 +89,25 @@ cd -
 RHETSIM_FIRMWARE=/path/to/fw_jump.bin RHETSIM_KERNEL=/path/to/Image ./run.sh
 ```
 
+**快速模式（QEMU 风格）**
+
+最常见的“启动一个 Linux 镜像”场景可以直接用 QEMU 风格参数，CLI 会从 manifest 生成匹配的 DTB：
+
+```bash
+rhetsim-cli -machine virt -cpu rv64imac -m 64M -smp 2 \
+  -bios fw_jump.bin -kernel Image -initrd initramfs.cpio \
+  -append "console=ttyS0 earlycon=sbi" -nographic
+```
+
+- `-machine` 预设：`virt`（默认，`rhetsim-rv64imac`）、`advanced`、`k230`（C908）、
+  `visionfive2`（U74）。
+- `-cpu`、`-m`、`-smp` 覆盖预设；`-smp` 需要与内核的 `CONFIG_NR_CPUS` 一致
+  （仓库提供的内核启动 2 个 hart）。
+- DTB 由 manifest 生成。`--print-dtb` 查看 DTS，`--dtb-out <path>` 写出，
+  `-dtb <path>` 使用外部 DTB；`-append` 会 patch 其 `/chosen/bootargs`。
+- `--print-manifest` 输出扁平 TOML，便于过渡到 manifest/拓扑模式。
+  Manifest 模式不变：`rhetsim-cli <manifest.toml> [options]`。
+
 **CPU 配置档**
 
 RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：

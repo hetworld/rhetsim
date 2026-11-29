@@ -15,6 +15,7 @@ This index covers all RhetSim technical documents. Each document is available in
 | 03 | Component Development Guide | [03-component-dev-guide.md](./03-component-dev-guide.md) | [03-component-dev-guide.zh-CN.md](./03-component-dev-guide.zh-CN.md) |
 | 04 | Use Case Handbook | [04-use-case-handbook.md](./04-use-case-handbook.md) | [04-use-case-handbook.zh-CN.md](./04-use-case-handbook.zh-CN.md) |
 | 05 | Roadmap | [05-roadmap.md](./05-roadmap.md) | [05-roadmap.zh-CN.md](./05-roadmap.zh-CN.md) |
+| 06 | Quick Mode and DTB Generation | [quick-mode.md](./quick-mode.md) | [quick-mode.zh-CN.md](./quick-mode.zh-CN.md) |
 
 ## Document Descriptions
 
@@ -32,6 +33,9 @@ Sixteen end-to-end simulation scenarios covering heterogeneous SoC, PCIe acceler
 
 **05 — Roadmap**
 Phase-by-phase implementation roadmap: completed phases (0–6), active Phase 6.5, and planned phases (6.6–9). Includes dependency graph, per-phase capability boundaries, and mapping to the original M0–M6 milestones.
+
+**06 — Quick Mode and DTB Generation**
+QEMU-style CLI presets (`-machine`, `-cpu`, `-m`, `-smp`), generated versus external device trees, `/chosen` patching, and the migration path from quick mode to manifest mode.
 
 ## Recommended Reading Order
 

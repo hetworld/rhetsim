@@ -89,6 +89,28 @@ You can also override default paths via environment variables:
 RHETSIM_FIRMWARE=/path/to/fw_jump.bin RHETSIM_KERNEL=/path/to/Image ./run.sh
 ```
 
+**Quick mode (QEMU-style)**
+
+For the common "boot a Linux image" case, the CLI builds the platform from
+QEMU-style flags and generates a matching DTB from the manifest:
+
+```bash
+rhetsim-cli -machine virt -cpu rv64imac -m 64M -smp 2 \
+  -bios fw_jump.bin -kernel Image -initrd initramfs.cpio \
+  -append "console=ttyS0 earlycon=sbi" -nographic
+```
+
+- `-machine` presets: `virt` (default, `rhetsim-rv64imac`), `advanced`,
+  `k230` (C908) and `visionfive2` (U74).
+- `-cpu`, `-m` and `-smp` override the preset. `-smp` must match the kernel's
+  `CONFIG_NR_CPUS` (the provided kernel boots two harts).
+- The DTB is generated from the resulting manifest. Use `--print-dtb` to inspect
+  the DTS, `--dtb-out <path>` to write it, or `-dtb <path>` to boot a supplied
+  DTB instead; `-append` patches its `/chosen/bootargs`.
+- `--print-manifest` prints the flat TOML when you want to move to
+  manifest/topology mode. Manifest mode is unchanged:
+  `rhetsim-cli <manifest.toml> [options]`.
+
 **CPU profiles**
 
 RISC-V CPU units select a profile with `cpu_type` in the platform manifest:

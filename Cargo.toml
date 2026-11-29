@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/rhetsim-core",
+    "crates/rhetsim-fdt",
     "crates/rhetsim-manifest",
+    "crates/rhetsim-platform",
     "crates/rhetsim-runtime",
     "crates/rhetsim-tcg",
     "crates/rhetsim-compat",
@@ -30,7 +32,9 @@ members = [
 
 [workspace.dependencies]
 rhetsim-core     = { path = "crates/rhetsim-core" }
+rhetsim-fdt      = { path = "crates/rhetsim-fdt" }
 rhetsim-manifest = { path = "crates/rhetsim-manifest" }
+rhetsim-platform = { path = "crates/rhetsim-platform" }
 rhetsim-runtime  = { path = "crates/rhetsim-runtime" }
 rhetsim-tcg      = { path = "crates/rhetsim-tcg" }
 rhetsim-compat   = { path = "crates/rhetsim-compat" }
