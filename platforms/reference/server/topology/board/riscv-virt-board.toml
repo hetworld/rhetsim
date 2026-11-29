@@ -1,0 +1,30 @@
+# Board layer: DRAM, external devices and the board-side address windows.
+# The reference virt board is SoC-agnostic: the machine picks the DTB that
+# matches its SoC profile, so this layer declares no board DTS of its own.
+name = "riscv-virt-board"
+
+[[units]]
+id   = "dram0"
+kind = "rhetsim-mem-dram"
+[units.config]
+size_mb = 64
+base    = 0x80000000
+
+[[units]]
+id   = "uart0"
+kind = "rhetsim-io-uart"
+
+[[buses]]
+kind       = "mem"
+id         = "sys-bus"
+initiators = []
+
+[[buses.targets]]
+unit = "dram0"
+base = 0x80000000
+size = 0x4000000
+
+[[buses.targets]]
+unit = "uart0"
+base = 0x10000000
+size = 0x100

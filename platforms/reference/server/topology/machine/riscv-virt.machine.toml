@@ -1,0 +1,9 @@
+# Machine layer: picks the SoC and board and owns the boot description.
+# This composition resolves to the same flat manifest as
+# ../../riscv-virt.toml, which remains the compatibility fixture.
+name = "riscv-virt"
+soc = "../soc/riscv-virt-soc.toml"
+board = "../board/riscv-virt-board.toml"
+
+[boot]
+dtb = "../../riscv-virt.dtb"

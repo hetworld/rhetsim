@@ -63,4 +63,4 @@ unit = "uart0"
 base = 0x10000000
 
 [boot]
-dtb = "riscv-virt.dtb"
+dtb = "riscv-virt-advanced.dtb"

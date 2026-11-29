@@ -107,6 +107,26 @@ Reference platforms for every profile live in
 `linux-rv64imac.config` sets `CONFIG_FPU=n`; enable FPU in the kernel and use an
 lp64d userland to run floating-point code.
 
+**Layered topology**
+
+Flat manifests keep working, and a machine file can instead compose a SoC layer
+with a board layer:
+
+```toml
+name = "riscv-virt"
+soc = "../soc/riscv-virt-soc.toml"
+board = "../board/riscv-virt-board.toml"
+
+[boot]
+dtb = "../../riscv-virt.dtb"
+```
+
+The loader merges both layers into the same flat manifest and validates
+duplicate ids, dangling bus references, overlapping memory maps, the SoC CPU
+profile and the DTB `riscv,isa` string. Reference compositions (`riscv-virt`,
+`advanced`, `k230`, `visionfive2`) live in
+`platforms/reference/server/topology/`.
+
 CLI options:
 
 | Option | Description |

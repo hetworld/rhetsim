@@ -90,6 +90,34 @@ pub enum BusDesc {
     },
 }
 
+impl BusDesc {
+    pub fn id(&self) -> &str {
+        match self {
+            BusDesc::Mem { id, .. }
+            | BusDesc::Irq { id, .. }
+            | BusDesc::Data { id, .. }
+            | BusDesc::Sync { id, .. }
+            | BusDesc::Pcie { id, .. }
+            | BusDesc::Reset { id, .. }
+            | BusDesc::Power { id, .. }
+            | BusDesc::Interconnect { id, .. } => id,
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            BusDesc::Mem { .. } => "mem",
+            BusDesc::Irq { .. } => "irq",
+            BusDesc::Data { .. } => "data",
+            BusDesc::Sync { .. } => "sync",
+            BusDesc::Pcie { .. } => "pcie",
+            BusDesc::Reset { .. } => "reset",
+            BusDesc::Power { .. } => "power",
+            BusDesc::Interconnect { .. } => "interconnect",
+        }
+    }
+}
+
 fn default_quantum() -> u64 {
     1_000_000
 }

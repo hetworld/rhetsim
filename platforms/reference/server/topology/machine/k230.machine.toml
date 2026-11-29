@@ -1,0 +1,9 @@
+# K230 (T-Head C908) composed with the reference virt board. The simulator
+# reuses the virt device map; K230-specific board devices and a K230 DTS are
+# not modelled yet.
+name = "k230"
+soc = "../soc/k230-soc.toml"
+board = "../board/riscv-virt-board.toml"
+
+[boot]
+dtb = "../../riscv-virt-c908.dtb"

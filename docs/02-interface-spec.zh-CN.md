@@ -1985,6 +1985,47 @@ static SCHEMA_JSON: &str = r#"{
 }"#;
 ```
 
+### 6.8  SoC / Board / Machine 分层组合
+
+扁平 Manifest 仍是运行时格式：Realizer、CLI 和所有组件依然只消费一个
+`Manifest`。分层组合只是一种编写格式，在加载时解析成该扁平 Manifest。
+
+```toml
+# machine/riscv-virt.machine.toml
+name = "riscv-virt"
+soc = "../soc/riscv-virt-soc.toml"
+board = "../board/riscv-virt-board.toml"
+
+[boot]
+dtb = "../../riscv-virt.dtb"
+```
+
+- **SoC**（`soc/*.toml`）— 芯片级单元（CPU 核、CLINT、PLIC）、芯片侧地址映射，
+  以及 CPU 配置档/ISA 声明。
+- **Board**（`board/*.toml`）— DRAM、外部设备和板级地址窗口；可选声明板级 `dts`。
+- **Machine**（`machine/*.toml`）— 选择一个 SoC 和一个 board，并持有 firmware、
+  kernel、initrd、DTB 和 bootargs。
+
+两层都可以贡献 units 和 buses。两层中 `id` 相同的 bus 会合并：initiators/
+participants 取并集，targets/connections 依次追加；必须一致的字（PCIe root
+complex、interconnect 地址模式）会做校验。
+
+加载器会对合并后的 Manifest 做校验：
+
+1. unit、bus、template 的 id 唯一（`count` 展开后）。
+2. 所有 bus、IRQ、reset、power、PCIe、interconnect 引用都能解析到 unit；
+   接受 `soc.uart.tx`、`host.pcie-rc.perst#` 这类信号后缀。
+3. `MemBus` 上的内存 target 地址不重叠（除非 `overlap = true`）；范围来自
+   target 的 `size` 或内存单元的 `size`/`size_mb`。
+4. SoC 中所有 `cpu_type` 与声明的 `cpu_profile` 一致。
+5. SoC 声明的 ISA 与 machine 的 DTB 中 `riscv,isa` 一致（没有 DTB 时退回
+   board DTS）；`g`、`b` 别名会展开。
+
+扁平 Manifest 跳过第 4、5 条，保持完全兼容。参考组合位于
+`platforms/reference/server/topology/`：`riscv-virt` 组合参考 SoC 与 virt
+board，`advanced` 组合完整标准 SoC 与同一 board，`k230` 组合玄铁 C908 SoC
+与同一 board，`visionfive2` 组合 SiFive U74 SoC 与同一 board。
+
 ## 7  rhetsim-runtime — 运行时与调度层
 
 ```

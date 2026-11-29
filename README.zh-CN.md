@@ -106,6 +106,23 @@ RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：
 `rhetsim-rv64-advanced` 声明了 F/D，但仓库提供的 `linux-rv64imac.config` 设置
 `CONFIG_FPU=n`；要运行浮点代码，需在内核中启用 FPU 并使用 lp64d 用户态。
 
+**分层拓扑**
+
+扁平 manifest 继续可用，machine 文件也可以组合 SoC 层和 board 层：
+
+```toml
+name = "riscv-virt"
+soc = "../soc/riscv-virt-soc.toml"
+board = "../board/riscv-virt-board.toml"
+
+[boot]
+dtb = "../../riscv-virt.dtb"
+```
+
+加载器把两层合并成同一个扁平 manifest，并校验重复 ID、悬空总线引用、地址重叠、
+SoC CPU 配置档以及 DTB 的 `riscv,isa`。参考组合（`riscv-virt`、`advanced`、
+`k230`、`visionfive2`）位于 `platforms/reference/server/topology/`。
+
 CLI 选项：
 
 | 选项 | 说明 |

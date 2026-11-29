@@ -1,0 +1,50 @@
+# SoC layer: chip-level units, interrupt controllers and the memory map that
+# belongs to the chip. The board layer maps DRAM and external devices into the
+# same sys-bus.
+name = "riscv-virt-soc"
+isa = "rv64imac"
+cpu_profile = "rhetsim-rv64imac"
+
+[[units]]
+id   = "clint0"
+kind = "rhetsim-intc-clint"
+[units.config]
+num_harts = 2
+base      = 0x02000000
+
+[[units]]
+id   = "plic0"
+kind = "rhetsim-intc-plic"
+[units.config]
+num_sources  = 64
+num_contexts = 4
+base         = 0x0c000000
+
+[[units]]
+id   = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+[units.config]
+mem_base = 0x80000000
+cpu_type = "rhetsim-rv64imac"
+
+[[units]]
+id   = "rv-core1"
+kind = "rhetsim-cpu-riscv"
+[units.config]
+mem_base = 0x80000000
+cpu_type = "rhetsim-rv64imac"
+
+[[buses]]
+kind       = "mem"
+id         = "sys-bus"
+initiators = ["rv-core0", "rv-core1"]
+
+[[buses.targets]]
+unit = "clint0"
+base = 0x02000000
+size = 0x10000
+
+[[buses.targets]]
+unit = "plic0"
+base = 0x0c000000
+size = 0x4000000
