@@ -19,6 +19,7 @@ use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::io::Write as IoWrite;
 
 /// Host page size used for the KVM memory slot.
 pub const PAGE_SIZE: usize = 4096;
@@ -136,6 +137,8 @@ pub struct KvmCpu {
     halted: bool,
     output: Vec<u8>,
     max_exits: u64,
+    /// Mirror COM1 bytes to stdout while the guest runs (CLI manifest mode).
+    console: bool,
 }
 
 impl KvmCpu {
@@ -187,6 +190,7 @@ impl KvmCpu {
             halted: false,
             output: Vec::new(),
             max_exits: MAX_EXITS,
+            console: false,
         };
         cpu.reset_hart()?;
         Ok(cpu)
@@ -263,6 +267,9 @@ impl KvmCpu {
                 VcpuExit::IoOut(port, data) => {
                     if port == COM1_PORT {
                         self.output.extend_from_slice(data);
+                        if self.console {
+                            let _ = std::io::stdout().write_all(data);
+                        }
                     }
                 }
                 VcpuExit::IoIn(port, data) => {
@@ -274,6 +281,9 @@ impl KvmCpu {
                 VcpuExit::MmioWrite(_addr, _data) => {}
                 VcpuExit::Hlt => {
                     self.halted = true;
+                    if self.console {
+                        let _ = std::io::stdout().flush();
+                    }
                     return Ok(exits);
                 }
                 VcpuExit::Shutdown => {
@@ -310,6 +320,11 @@ impl KvmCpu {
     /// Override the exit guard (mainly for tests).
     pub fn set_max_exits(&mut self, max_exits: u64) {
         self.max_exits = max_exits;
+    }
+
+    /// Mirror COM1 output to stdout as the guest runs.
+    pub fn set_console(&mut self, enabled: bool) {
+        self.console = enabled;
     }
 }
 

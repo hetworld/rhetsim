@@ -3,7 +3,11 @@
 mod logging;
 mod mttcg;
 mod quick;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
+#[cfg(target_arch = "x86_64")]
+use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
@@ -140,6 +144,7 @@ fn print_usage() {
     eprintln!();
     eprintln!("Quick mode:");
     eprintln!("  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)");
+    eprintln!("  -machine x86-kvm       x86 KVM quick mode (real-mode flat payload)");
     eprintln!("  -cpu <profile>       CPU profile (default: from -machine)");
     eprintln!("  -m <size>            Memory size (64M, 128M, 1G; default: 64M)");
     eprintln!("  -smp <n>[,sockets=<n>]  Number of harts (default: 2); sockets adds a cpu-map");
@@ -153,6 +158,15 @@ fn print_usage() {
     eprintln!("  --print-manifest     Print the flat manifest and exit");
     eprintln!("  --print-dtb          Print the generated DTS and exit");
     eprintln!("  --list-units         List available unit kinds and exit");
+    eprintln!();
+    eprintln!("x86 KVM quick mode (-machine x86-kvm):");
+    eprintln!("  -kernel <path>       Flat real-mode payload (required)");
+    eprintln!("  -m <size>            Guest memory size (default: 64M)");
+    eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
+    eprintln!("  --entry <hex>        Entry address (default: load address)");
+    eprintln!("  --stack <hex>        Real-mode stack pointer (default: 0x8000)");
+    eprintln!("  --max-exits <n>      KVM exit guard (default: 1000000)");
+    eprintln!("  --uart-log <path>    Write COM1 output to file instead of stdout");
 }
 
 fn main() {
@@ -227,7 +241,7 @@ fn main() {
     let run_time = parse_opt(&args, "--time", 10_000u64);
     let quantum = parse_opt(&args, "--quantum", 1_000_000u64);
 
-    let exec_units = match build_platform(&manifest) {
+    let exec_units = match build_platform(&manifest, manifest_dir) {
         Ok(r) => r,
         Err(e) => {
             error!(target: "cli", "Error building platform: {e}");
@@ -1140,6 +1154,7 @@ pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
 const KNOWN_KINDS: &[&str] = &[
     "rhetsim-cpu-riscv",
     "rhetsim-cpu-arm",
+    "rhetsim-cpu-x86",
     "rhetsim-cpu-mock",
     "rhetsim-mem-dram",
     "rhetsim-mem-sram",
@@ -1156,7 +1171,10 @@ const KNOWN_KINDS: &[&str] = &[
 
 type UnitArc = Arc<Mutex<Box<dyn Unit>>>;
 
-fn build_platform(manifest: &Manifest) -> Result<Vec<(String, String, UnitArc)>, String> {
+fn build_platform(
+    manifest: &Manifest,
+    manifest_dir: &Path,
+) -> Result<Vec<(String, String, UnitArc)>, String> {
     // Phase 1: Create memory targets for bus mapping
     let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
     for desc in &manifest.units {
@@ -1190,7 +1208,7 @@ fn build_platform(manifest: &Manifest) -> Result<Vec<(String, String, UnitArc)>,
         if is_memory(&desc.kind) {
             continue;
         }
-        match create_unit(desc, &buses, &manifest.buses) {
+        match create_unit(desc, &buses, &manifest.buses, manifest_dir) {
             Ok(Some(unit)) => {
                 let unit_ref: &dyn Unit = unit.as_ref();
                 let id = unit_ref.id().as_str().to_string();
@@ -1254,6 +1272,7 @@ fn create_unit(
     desc: &UnitDesc,
     buses: &HashMap<String, Arc<MemBus>>,
     bus_descs: &[BusDesc],
+    manifest_dir: &Path,
 ) -> Result<Option<Box<dyn Unit>>, String> {
     let bus = find_bus_for_initiator(&desc.id, buses, bus_descs);
 
@@ -1285,6 +1304,74 @@ fn create_unit(
                 ))
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        "rhetsim-cpu-x86" => {
+            if desc.backend != BackendKind::Kvm {
+                return Err(format!("x86 CPU '{}' requires backend = \"kvm\"", desc.id));
+            }
+            if !rhetsim_cpu_x86::KvmCpu::available() {
+                return Err(format!("x86 CPU '{}': /dev/kvm is not available", desc.id));
+            }
+            let memory_size = cfg_usize(&desc.config, "memory_size", 16 * 1024 * 1024);
+            let payload = desc
+                .config
+                .get("payload")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| {
+                    format!(
+                        "x86 CPU '{}' requires config.payload (flat real-mode image)",
+                        desc.id
+                    )
+                })?;
+            let payload_path = if Path::new(payload).is_absolute() {
+                Path::new(payload).to_path_buf()
+            } else {
+                manifest_dir.join(payload)
+            };
+            let image = std::fs::read(&payload_path).map_err(|error| {
+                format!("read x86 payload '{}': {error}", payload_path.display())
+            })?;
+            let load_addr = cfg_u64(&desc.config, "load_addr", 0x1000);
+            let entry = cfg_u64(&desc.config, "entry", load_addr);
+            let stack = cfg_u64(&desc.config, "stack", 0x8000);
+            let load_end = load_addr
+                .checked_add(image.len() as u64)
+                .ok_or_else(|| format!("x86 CPU '{}': payload range overflows", desc.id))?;
+            if load_addr >= 0x1_0000
+                || entry >= 0x1_0000
+                || stack >= 0x1_0000
+                || load_end > 0x1_0000
+            {
+                return Err(format!(
+                    "x86 CPU '{}': real-mode addresses must stay below 0x10000",
+                    desc.id
+                ));
+            }
+            if entry as usize >= memory_size || stack as usize >= memory_size {
+                return Err(format!(
+                    "x86 CPU '{}': entry/stack lie outside guest memory",
+                    desc.id
+                ));
+            }
+            let mut cpu = rhetsim_cpu_x86::KvmCpu::new(&desc.id, memory_size)
+                .map_err(|error| error.to_string())?;
+            cpu.load(load_addr, &image)
+                .map_err(|error| error.to_string())?;
+            cpu.set_entry(entry, stack)
+                .map_err(|error| error.to_string())?;
+            let console = desc
+                .config
+                .get("console")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            cpu.set_console(console);
+            Ok(Some(Box::new(cpu)))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        "rhetsim-cpu-x86" => Err(format!(
+            "x86 CPU '{}': KVM execution is only supported on x86_64 hosts",
+            desc.id
+        )),
         "rhetsim-cpu-mock" => Ok(Some(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id)))),
         "rhetsim-accel-gpgpu" => {
             let vram_size = cfg_usize(&desc.config, "vram_size", 64 * 1024);

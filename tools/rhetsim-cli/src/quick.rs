@@ -193,7 +193,8 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--batch" | "--no-jit" | "--mttcg" => {}
             "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
             | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
-            | "--mttcg-clock" | "--mttcg-slice" => {
+            | "--mttcg-clock" | "--mttcg-slice" | "--load-addr" | "--entry" | "--stack"
+            | "--max-exits" => {
                 if inline.is_none() {
                     index += 1;
                 }
@@ -537,6 +538,12 @@ pub fn run(args: &[String], diag: &crate::logging::Options) {
 
 fn try_run(args: &[String], diag: &crate::logging::Options) -> Result<(), String> {
     let config = parse(args)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if config.machine == "x86-kvm" {
+            return crate::x86::run(&config, args);
+        }
+    }
     let model = config.machine_name()?;
     let mut manifest = build_manifest(&config)?;
     let mut temp_dtb: Option<TempDtb> = None;

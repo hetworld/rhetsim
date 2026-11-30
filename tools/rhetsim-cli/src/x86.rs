@@ -1,0 +1,148 @@
+//! x86 KVM quick mode.
+//!
+//! `-machine x86-kvm` runs a flat real-mode payload on `/dev/kvm` and writes
+//! the captured COM1 bytes to stdout (or `--uart-log`). This is the first
+//! user-facing x86 execution path; manifest mode builds the same `KvmCpu`
+//! from a `rhetsim-cpu-x86` unit with `backend = "kvm"`.
+
+use crate::quick::QuickConfig;
+use rhetsim_cpu_x86::KvmCpu;
+use std::io::Write as IoWrite;
+use tracing::info;
+
+pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
+    if config.print_manifest || config.print_dtb || config.dtb_out.is_some() {
+        return Err("x86-kvm mode does not generate manifests or DTBs".to_string());
+    }
+    if config.firmware.is_some() {
+        return Err("x86-kvm mode does not use -bios/-firmware".to_string());
+    }
+    if config.initrd.is_some() {
+        return Err("x86-kvm mode does not support -initrd yet".to_string());
+    }
+    if config.dtb.is_some() {
+        return Err("x86-kvm mode does not use -dtb".to_string());
+    }
+    if config.sockets.is_some() {
+        return Err("x86-kvm mode does not support sockets yet".to_string());
+    }
+    if let Some(append) = &config.append {
+        info!(target: "x86-kvm", "ignoring -append in real-mode x86 mode: {append}");
+    }
+    if let Some(cpu) = &config.cpu {
+        info!(target: "x86-kvm", "ignoring -cpu {cpu}; KVM exposes the host CPU");
+    }
+
+    let smp_given = args.iter().any(|arg| {
+        arg == "-smp" || arg == "--smp" || arg.starts_with("-smp=") || arg.starts_with("--smp=")
+    });
+    let harts = if smp_given { config.smp } else { 1 };
+    if harts != 1 {
+        return Err(format!(
+            "x86-kvm currently supports one vCPU (got -smp {harts})"
+        ));
+    }
+
+    let kernel = config
+        .kernel
+        .as_ref()
+        .ok_or_else(|| "x86-kvm requires -kernel <flat real-mode payload>".to_string())?;
+    let payload =
+        std::fs::read(kernel).map_err(|error| format!("read payload '{kernel}': {error}"))?;
+
+    let load_addr = parse_addr(args, "--load-addr", 0x1000)?;
+    let entry = parse_addr(args, "--entry", load_addr)?;
+    let stack = parse_addr(args, "--stack", 0x8000)?;
+    let max_exits = crate::parse_opt(args, "--max-exits", 1_000_000);
+
+    if load_addr >= 0x1_0000 || entry >= 0x1_0000 || stack >= 0x1_0000 {
+        return Err(
+            "x86-kvm real-mode addresses must stay below 0x10000; protected/long mode is not implemented yet"
+                .to_string(),
+        );
+    }
+    let load_end = load_addr
+        .checked_add(payload.len() as u64)
+        .ok_or_else(|| "payload load range overflows".to_string())?;
+    if load_end > 0x1_0000 {
+        return Err(format!(
+            "payload ({load_addr:#x}..{load_end:#x}) does not fit the 64 KiB real-mode window"
+        ));
+    }
+    if !KvmCpu::available() {
+        return Err("/dev/kvm is not available".to_string());
+    }
+    let memory = usize::try_from(config.memory).map_err(|_| {
+        format!(
+            "guest memory size {} does not fit host usize",
+            config.memory
+        )
+    })?;
+    if entry as usize >= memory || stack as usize >= memory {
+        return Err(format!(
+            "entry/stack lie outside the {memory}-byte guest memory"
+        ));
+    }
+
+    let mut cpu = KvmCpu::new("cpu0", memory).map_err(|error| error.to_string())?;
+    cpu.load(load_addr, &payload)
+        .map_err(|error| error.to_string())?;
+    cpu.set_entry(entry, stack)
+        .map_err(|error| error.to_string())?;
+    cpu.set_max_exits(max_exits);
+
+    info!(
+        target: "x86-kvm",
+        "Running {} bytes at {:#x}, entry {:#x}, stack {:#x}, memory {} MiB",
+        payload.len(),
+        load_addr,
+        entry,
+        stack,
+        memory / (1024 * 1024)
+    );
+    let exits = cpu.run().map_err(|error| error.to_string())?;
+    let output = cpu.output();
+
+    if let Some(path) = crate::parse_str_opt(args, "--uart-log") {
+        std::fs::write(&path, output)
+            .map_err(|error| format!("write UART log '{path}': {error}"))?;
+    } else {
+        let mut stdout = std::io::stdout();
+        stdout
+            .write_all(output)
+            .map_err(|error| format!("write stdout: {error}"))?;
+        stdout
+            .flush()
+            .map_err(|error| format!("flush stdout: {error}"))?;
+    }
+
+    info!(
+        target: "x86-kvm",
+        "x86 vCPU halted after {} exits ({} bytes of COM1 output)",
+        exits,
+        output.len()
+    );
+    Ok(())
+}
+
+fn parse_addr(args: &[String], flag: &str, default: u64) -> Result<u64, String> {
+    let prefix = format!("{flag}=");
+    let value = if let Some(value) = args.iter().find_map(|arg| arg.strip_prefix(&prefix)) {
+        value
+    } else if let Some(position) = args.iter().position(|arg| arg == flag) {
+        args.get(position + 1)
+            .map(String::as_str)
+            .ok_or_else(|| format!("{flag} requires a value"))?
+    } else {
+        return Ok(default);
+    };
+
+    let parsed = match value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => value.parse::<u64>(),
+    };
+    parsed.map_err(|_| format!("{flag}: invalid address '{value}'"))
+}
