@@ -116,6 +116,8 @@ pub struct VirtioPci {
     queues: Vec<Queue>,
     isr: u8,
     msix_table: [MsixEntry; MSIX_TABLE_ENTRIES],
+    /// GSI currently asserted through the legacy INTx line.
+    intx_line: Option<u32>,
 }
 
 impl VirtioPci {
@@ -136,6 +138,8 @@ impl VirtioPci {
         );
         {
             let data = config.data_mut();
+            data[0x3c] = 16u8.wrapping_add(bdf.1); // Interrupt Line (DSDT _PRT GSI)
+            data[0x3d] = 0x01; // Interrupt Pin: INTA#
             data[0x06] |= 0x10; // status: capabilities list
             data[0x34] = 0x40; // capability pointer
                                // MSI-X capability (0x40): four vectors, table in BAR0.
@@ -169,10 +173,12 @@ impl VirtioPci {
             queues: (0..num_queues).map(|_| Queue::new()).collect(),
             isr: 0,
             msix_table: [MsixEntry::default(); MSIX_TABLE_ENTRIES],
+            intx_line: None,
         }
     }
 
     fn reset_device(&mut self) {
+        self.clear_intx();
         for queue in &mut self.queues {
             *queue = Queue::new();
         }
@@ -375,6 +381,7 @@ impl VirtioPci {
 
     fn signal_vector(&mut self, vector: u16) {
         if !self.config.msix_enabled() {
+            self.assert_intx();
             return;
         }
         let index = if vector == VIRTIO_MSI_NO_VECTOR {
@@ -394,6 +401,39 @@ impl VirtioPci {
             data: entry.data,
             vector: 0,
         });
+    }
+
+    /// Assert the legacy INTx line using the GSI the guest programmed into the
+    /// Interrupt Line register.
+    fn assert_intx(&mut self) {
+        if self.intx_line.is_some() {
+            return;
+        }
+        let pin = self.config.read(0x3d, 1) as u8;
+        let line = self.config.read(0x3c, 1) as u8;
+        if std::env::var_os("RHETSIM_INTX_DEBUG").is_some() {
+            eprintln!(
+                "virtio-intx assert bdf={:?} pin={pin} line={line}",
+                self.bdf
+            );
+        }
+        if pin == 0 || line == 0 || line == 0xff {
+            return;
+        }
+        let gsi = u32::from(line);
+        if self.msi.set_irq_line(gsi, true).is_ok() {
+            self.intx_line = Some(gsi);
+        }
+    }
+
+    /// Deassert INTx; the guest acknowledges it by reading the ISR.
+    fn clear_intx(&mut self) {
+        if let Some(gsi) = self.intx_line.take() {
+            if std::env::var_os("RHETSIM_INTX_DEBUG").is_some() {
+                eprintln!("virtio-intx clear bdf={:?} gsi={gsi}", self.bdf);
+            }
+            let _ = self.msi.set_irq_line(gsi, false);
+        }
     }
 
     fn msix_read_byte(&self, offset: u64) -> u8 {
@@ -456,6 +496,7 @@ impl PciFunction for VirtioPci {
                 if address == ISR_OFFSET {
                     let value = self.isr;
                     self.isr = 0;
+                    self.clear_intx();
                     value
                 } else {
                     0
@@ -680,5 +721,37 @@ mod tests {
         let mut data = [0u8; 4];
         assert!(bus.io_read(0xcfc, &mut data));
         assert_eq!(u32::from_le_bytes(data), 0x1042_1af4);
+    }
+
+    #[derive(Default)]
+    struct RecordingMsi {
+        lines: Mutex<Vec<(u32, bool)>>,
+    }
+
+    impl MsiSender for RecordingMsi {
+        fn send_msi(&self, _desc: &MsiDesc) -> OmniResult<()> {
+            Ok(())
+        }
+
+        fn set_irq_line(&self, gsi: u32, level: bool) -> OmniResult<()> {
+            self.lines.lock().unwrap().push((gsi, level));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn intx_asserts_until_the_isr_is_read() {
+        let recorder = Arc::new(RecordingMsi::default());
+        let mem: Arc<dyn GuestMem> = Arc::new(TestMem::new(0x1000));
+        let mut dev = VirtioPci::new((0, 1, 0), Box::new(TestBackend), mem, recorder.clone());
+        assert_eq!(dev.config_read(0x3d, 1), 1); // INTA#
+        dev.config_write(0x3c, 1, 17); // Interrupt Line = GSI 17
+        dev.signal_vector(VIRTIO_MSI_NO_VECTOR);
+        dev.signal_vector(VIRTIO_MSI_NO_VECTOR);
+        assert_eq!(&*recorder.lines.lock().unwrap(), &[(17, true)]);
+
+        let mut isr = [0u8; 1];
+        assert!(dev.mmio_read(ISR_OFFSET, &mut isr));
+        assert_eq!(&*recorder.lines.lock().unwrap(), &[(17, true), (17, false)]);
     }
 }
