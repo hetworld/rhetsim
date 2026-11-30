@@ -937,9 +937,10 @@ impl KvmCpu {
         self.attach_virtio(Box::new(blk))
     }
 
-    /// Attach a virtio-console device; guest output is mirrored to stdout.
+    /// Attach a virtio-console device wired to host stdin/stdout.
     pub fn add_virtio_console(&mut self) -> OmniResult<()> {
-        self.attach_virtio(Box::new(VirtioConsole::new()))
+        install_stop_signal();
+        self.attach_virtio(Box::new(VirtioConsole::with_stdin(self.rx.clone())))
     }
 
     /// Attach a virtio-rng device backed by the host's `/dev/urandom`.

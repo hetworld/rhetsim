@@ -35,17 +35,7 @@ const MAX_FRAME_LEN: usize = 65535;
 const LOOPBACK_QUEUE_LEN: usize = 256;
 const SOCKET_SLEEP: Duration = Duration::from_millis(20);
 
-/// Callback used by host-side readers to make a vCPU poll the RX queue.
-pub trait RxKicker: Send + Sync {
-    fn kick(&self);
-}
-
-/// A kicker for backends that do not need one (null/loopback).
-pub struct NullKicker;
-
-impl RxKicker for NullKicker {
-    fn kick(&self) {}
-}
+pub use rhetsim_virtio::{NullKicker, RxKicker};
 
 /// Packet backend for the virtio-net device.
 pub trait NetBackend: Send {

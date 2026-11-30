@@ -113,7 +113,7 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   32 位长度前缀的以太网帧，`tap[:NAME]` 使用 Linux TAP 设备（需要
   `CAP_NET_ADMIN`）。
 - `--virtio-console` 挂载单端口 virtio-console（`/dev/hvc0`），客户机输出
-  镜像到 stdout；宿主输入尚未接入，接收队列暂不使用。`--virtio-rng` 挂载
+  镜像到 stdout，宿主 stdin 投递到接收队列，`console=hvc0` 可直接交互。`--virtio-rng` 挂载
   基于 `/dev/urandom` 的 virtio-rng 设备；客户机需要内建或加载 virtio-rng
   驱动才能看到 `/dev/hwrng`。
 - `--uart-log` 把 COM1 输出写入文件；`--max-exits` 用于扁平负载的退出上限。
@@ -136,7 +136,7 @@ acpi = true
 virtio_blk = "disk.img"    # 别名：disk；raw 或 qcow2 镜像
 virtio_net = true          # 别名：net；字符串 "loopback" 可直接选择后端
 net_backend = "loopback"   # null、loopback、socket-* 或 tap[:NAME]
-virtio_console = true      # 单端口 hvc0，输出镜像到 stdout
+virtio_console = true      # 单端口 hvc0，stdin/stdout
 virtio_rng = true          # 基于 /dev/urandom 的 virtio-rng
 console = true
 ```
@@ -150,8 +150,8 @@ PM timer/SMI_CMD、S5 关机以及 FADT 复位寄存器（0xCF9）。PCI host br
 使用传统 0xCF8/0xCFC 配置机制，挂载现代 virtio-pci（MSI-X）设备：基于宿主
 文件的 virtio-blk（raw 镜像就地持久化，或 qcow2 只读基镜像 + 持久化
 `<镜像>.cow` 覆盖层，均支持 VIRTIO_BLK_F_FLUSH）；支持 12 字节 virtio-net
-头、TX 聚合和 RX 投递的 virtio-net；TX 输出镜像到 stdout 的单端口
-virtio-console；以及基于 `/dev/urandom` 的 virtio-rng。网卡后端按设备选择：
+头、TX 聚合和 RX 投递的 virtio-net；TX 输出镜像到 stdout、接收宿主 stdin 的
+单端口 virtio-console；以及基于 `/dev/urandom` 的 virtio-rng。网卡后端按设备选择：
 `null` 丢弃报文，`loopback` 把发送帧回送到 RX 队列，`socket-*` 通过 TCP 交换长度
 前缀帧，`tap[:NAME]` 桥接到 Linux TAP 接口（接口需外部配置，创建需要
 `CAP_NET_ADMIN`）。socket/TAP 读线程会唤醒 vCPU，客户机空闲时也能收到 RX
@@ -175,8 +175,7 @@ v2/v3 镜像必须未压缩、未加密且不依赖 backing file。客户机请�
   `<镜像>.cow` 覆盖层。ACPI 重启请求会结束本次运行，而不是重新启动客户机。
   virtio-net 支持 null、loopback、TCP socket 和 TAP 后端；TAP 需要
   `CAP_NET_ADMIN`，socket 后端没有认证，也不支持 QEMU vnet 头。
-  virtio-console 目前只支持输出（宿主输入尚未接入）；`/dev/hwrng` 需要客户
-  内核加载 virtio-rng 驱动。
+  `/dev/hwrng` 需要客户内核加载 virtio-rng 驱动。
 
 ## 实现位置
 

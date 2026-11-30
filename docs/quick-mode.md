@@ -119,8 +119,8 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   `socket-listen:HOST:PORT` exchange 32-bit length-prefixed Ethernet frames
   over TCP; `tap[:NAME]` uses a Linux TAP device (requires `CAP_NET_ADMIN`).
 - `--virtio-console` attaches a single-port virtio-console (`/dev/hvc0`);
-  guest output is mirrored to stdout. Host input is not wired yet, so the
-  receive queue stays unused. `--virtio-rng` attaches a virtio-rng device
+  guest output is mirrored to stdout and host stdin is delivered to the
+  receive queue, so `console=hvc0` is interactive. `--virtio-rng` attaches a virtio-rng device
   backed by `/dev/urandom`; the guest needs its virtio-rng driver (built in or
   loaded as a module) to expose `/dev/hwrng`.
 - `--uart-log` captures COM1 instead of stdout; `--max-exits` guards flat
@@ -144,7 +144,7 @@ acpi = true
 virtio_blk = "disk.img"    # alias: disk; raw or qcow2 image
 virtio_net = true          # alias: net; string "loopback" selects the backend
 net_backend = "loopback"   # null, loopback, socket-*, or tap[:NAME]
-virtio_console = true      # single-port hvc0, output mirrored to stdout
+virtio_console = true      # single-port hvc0, stdin/stdout
 virtio_rng = true          # /dev/urandom-backed virtio-rng
 console = true
 ```
@@ -161,8 +161,8 @@ hosts modern virtio-pci devices (MSI-X): virtio-blk over a raw image file
 (persistent writes) or a qcow2 image (read-only base, persisted `<image>.cow`
 overlay), both with `VIRTIO_BLK_F_FLUSH`; a virtio-net NIC with a 12-byte
 virtio-net header, TX gathering and RX delivery; a single-port virtio-console
-whose TX data is mirrored to stdout; and a virtio-rng device filled from
-`/dev/urandom`. The net backend is selected
+that mirrors TX to stdout and receives host stdin; and a virtio-rng device
+filled from `/dev/urandom`. The net backend is selected
 per device: `null` drops traffic, `loopback` returns transmitted frames to the
 RX queue, the `socket-*` modes exchange length-prefixed frames over TCP, and
 `tap[:NAME]` bridges to a Linux TAP interface (the interface must be configured
@@ -196,8 +196,7 @@ unavailable.
   end the run instead of restarting the guest. virtio-net supports null,
   loopback, TCP socket and TAP backends; TAP needs `CAP_NET_ADMIN` and the
   socket backend has no authentication or QEMU vnet-header support.
-  virtio-console is output-only (no host input yet); `/dev/hwrng` requires the
-  guest kernel to load its virtio-rng driver.
+  `/dev/hwrng` requires the guest kernel to load its virtio-rng driver.
 
 ## Implementation
 

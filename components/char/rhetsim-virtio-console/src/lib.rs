@@ -2,13 +2,16 @@
 //!
 //! A single-port console: queue 0 is the receive queue (host to guest) and
 //! queue 1 is the transmit queue (guest to host). Transmit buffers are
-//! written to the configured host output; host input is not wired yet, so
-//! the receive queue keeps its buffers queued.
+//! written to the configured host output; host input is queued by
+//! [`ConsoleInput`] and delivered to receive buffers when the guest polls.
 
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::mem::GuestMem;
-use rhetsim_virtio::{VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1};
-use std::io::Write;
+use rhetsim_virtio::{RxKicker, VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTIO_CONSOLE_F_SIZE: u64 = 1 << 0;
@@ -16,20 +19,118 @@ const VIRTIO_CONSOLE_COLS: u16 = 80;
 const VIRTIO_CONSOLE_ROWS: u16 = 24;
 const RX_QUEUE: u16 = 0;
 const TX_QUEUE: u16 = 1;
+/// Input is dropped beyond this many queued bytes if the guest never reads.
+const INPUT_LIMIT: usize = 64 * 1024;
+
+/// Host input queued for the guest receive queue.
+pub struct ConsoleInput {
+    bytes: Mutex<VecDeque<u8>>,
+    kicker: Arc<dyn RxKicker>,
+}
+
+impl ConsoleInput {
+    pub fn new(kicker: Arc<dyn RxKicker>) -> Self {
+        Self {
+            bytes: Mutex::new(VecDeque::new()),
+            kicker,
+        }
+    }
+
+    /// Queue bytes and wake a vCPU so receive buffers are processed.
+    pub fn push(&self, data: &[u8]) {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|error| error.into_inner());
+        let room = INPUT_LIMIT.saturating_sub(bytes.len());
+        bytes.extend(data.iter().take(room).copied());
+        drop(bytes);
+        self.kicker.kick();
+    }
+
+    fn take(&self, target: &mut [u8]) -> usize {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|error| error.into_inner());
+        let count = target.len().min(bytes.len());
+        for (destination, byte) in target.iter_mut().zip(bytes.drain(..count)) {
+            *destination = byte;
+        }
+        count
+    }
+}
+
+/// Read standard input and feed it to a console receive queue.
+pub fn spawn_stdin(input: Arc<ConsoleInput>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buffer = [0u8; 256];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => input.push(&buffer[..count]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })
+}
 
 /// virtio-console (device ID 3, single port, no multiport/control queue).
 pub struct VirtioConsole {
+    input: Option<Arc<ConsoleInput>>,
     output: Box<dyn Write + Send>,
+    _stdin: Option<JoinHandle<()>>,
 }
 
 impl VirtioConsole {
-    /// Mirror guest console output to the host's standard output.
+    /// Output-only console mirroring guest output to stdout.
     pub fn new() -> Self {
         Self::with_output(Box::new(std::io::stdout()))
     }
 
+    /// Console with host stdin as input; guest output goes to stdout.
+    pub fn with_stdin(kicker: Arc<dyn RxKicker>) -> Self {
+        let input = Arc::new(ConsoleInput::new(kicker));
+        let stdin = spawn_stdin(Arc::clone(&input));
+        let mut console = Self::with_input(input, Box::new(std::io::stdout()));
+        console._stdin = Some(stdin);
+        console
+    }
+
     pub fn with_output(output: Box<dyn Write + Send>) -> Self {
-        Self { output }
+        Self {
+            input: None,
+            output,
+            _stdin: None,
+        }
+    }
+
+    pub fn with_input(input: Arc<ConsoleInput>, output: Box<dyn Write + Send>) -> Self {
+        Self {
+            input: Some(input),
+            output,
+            _stdin: None,
+        }
+    }
+
+    fn receive(&self, chain: &[VirtioDesc], mem: &dyn GuestMem) -> OmniResult<Option<u32>> {
+        let Some(input) = self.input.as_ref() else {
+            return Ok(None);
+        };
+        let mut written = 0u32;
+        for desc in chain {
+            if desc.flags & VIRTQ_DESC_F_WRITE == 0 {
+                continue;
+            }
+            let mut data = vec![0u8; desc.len as usize];
+            let count = input.take(&mut data);
+            if count == 0 {
+                break;
+            }
+            mem.write_guest(desc.addr, &data[..count])?;
+            written = written.saturating_add(count as u32);
+        }
+        if written == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(written))
+        }
     }
 }
 
@@ -56,6 +157,10 @@ impl VirtioBackend for VirtioConsole {
         2
     }
 
+    fn rx_queue(&self) -> Option<u16> {
+        Some(RX_QUEUE)
+    }
+
     fn config_read(&self, offset: u64) -> u8 {
         match offset {
             0..=3 => (1u32 >> (offset * 8)) as u8, // max_nr_ports
@@ -72,7 +177,7 @@ impl VirtioBackend for VirtioConsole {
         mem: &dyn GuestMem,
     ) -> OmniResult<Option<u32>> {
         match queue {
-            RX_QUEUE => Ok(None),
+            RX_QUEUE => self.receive(chain, mem),
             TX_QUEUE => {
                 for desc in chain {
                     if desc.flags & VIRTQ_DESC_F_WRITE != 0 {
@@ -96,7 +201,8 @@ mod tests {
     use super::*;
     use rhetsim_core::error::OmniError;
     use std::io;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     struct TestMem {
         data: Mutex<Vec<u8>>,
@@ -150,6 +256,14 @@ mod tests {
         }
     }
 
+    struct CountingKicker(Arc<AtomicUsize>);
+
+    impl RxKicker for CountingKicker {
+        fn kick(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn descriptor(addr: u64, len: u32, writable: bool) -> VirtioDesc {
         VirtioDesc {
             addr,
@@ -167,6 +281,7 @@ mod tests {
             VIRTIO_F_VERSION_1 | VIRTIO_CONSOLE_F_SIZE
         );
         assert_eq!(console.num_queues(), 2);
+        assert_eq!(console.rx_queue(), Some(0));
         assert_eq!(console.config_read(0), 1);
         assert_eq!(console.config_read(1), 0);
         assert_eq!(console.config_read(4), 80);
@@ -186,11 +301,43 @@ mod tests {
     }
 
     #[test]
-    fn receive_queue_keeps_buffers_queued() {
+    fn receive_queue_without_input_keeps_buffers_queued() {
         let mut console = VirtioConsole::with_output(Box::new(SharedSink::default()));
         let mem = TestMem::new(0x2000);
         let chain = [descriptor(0x1000, 64, true)];
         assert_eq!(console.handle(0, &chain, &mem).unwrap(), None);
         assert_eq!(mem.read_guest(0x1000, 4).unwrap(), vec![0; 4]);
+    }
+
+    #[test]
+    fn receive_delivers_host_input() {
+        let kicks = Arc::new(AtomicUsize::new(0));
+        let input = Arc::new(ConsoleInput::new(Arc::new(CountingKicker(Arc::clone(
+            &kicks,
+        )))));
+        let mut console =
+            VirtioConsole::with_input(Arc::clone(&input), Box::new(SharedSink::default()));
+        let mem = TestMem::new(0x2000);
+        let chain = [descriptor(0x1000, 8, true)];
+        input.push(b"hello");
+        assert_eq!(kicks.load(Ordering::Relaxed), 1);
+        assert_eq!(console.handle(0, &chain, &mem).unwrap(), Some(5));
+        assert_eq!(mem.read_guest(0x1000, 5).unwrap(), b"hello".to_vec());
+        assert_eq!(console.handle(0, &chain, &mem).unwrap(), None);
+    }
+
+    #[test]
+    fn receive_spans_descriptors() {
+        let input = Arc::new(ConsoleInput::new(Arc::new(CountingKicker(Arc::new(
+            AtomicUsize::new(0),
+        )))));
+        let mut console =
+            VirtioConsole::with_input(Arc::clone(&input), Box::new(SharedSink::default()));
+        let mem = TestMem::new(0x3000);
+        input.push(b"abcdefghij");
+        let chain = [descriptor(0x1000, 4, true), descriptor(0x1100, 8, true)];
+        assert_eq!(console.handle(0, &chain, &mem).unwrap(), Some(10));
+        assert_eq!(mem.read_guest(0x1000, 4).unwrap(), b"abcd".to_vec());
+        assert_eq!(mem.read_guest(0x1100, 6).unwrap(), b"efghij".to_vec());
     }
 }
