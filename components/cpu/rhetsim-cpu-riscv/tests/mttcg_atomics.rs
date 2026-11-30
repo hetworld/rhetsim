@@ -92,7 +92,7 @@ fn program_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-fn run_atomics(words: &[u32], jit: bool, raw: bool) -> u64 {
+fn run_atomics(words: &[u32], jit: bool, raw: bool, harts: u64) -> u64 {
     let dram = Arc::new(Dram::with_base("dram", MEM_SIZE, MEM_BASE));
     dram.write_bulk(0, &program_bytes(words)).unwrap();
     let direct = if raw {
@@ -119,7 +119,7 @@ fn run_atomics(words: &[u32], jit: bool, raw: bool) -> u64 {
     let monitor = Arc::new(AtomicMonitor::new());
 
     let mut handles = Vec::new();
-    for hart in 0..2u64 {
+    for hart in 0..harts {
         let bus = Arc::clone(&bus);
         let clock = Arc::clone(&clock);
         let fence_epoch = Arc::clone(&fence_epoch);
@@ -163,31 +163,51 @@ fn run_atomics(words: &[u32], jit: bool, raw: bool) -> u64 {
 #[test]
 fn mttcg_amo_add_is_atomic() {
     for _ in 0..10 {
-        assert_eq!(run_atomics(&amo_program(2000), true, false), 4000);
-        assert_eq!(run_atomics(&amo_program(2000), false, false), 4000);
+        assert_eq!(run_atomics(&amo_program(2000), true, false, 2), 4000);
+        assert_eq!(run_atomics(&amo_program(2000), false, false, 2), 4000);
     }
 }
 
 #[test]
 fn mttcg_lr_sc_is_atomic() {
     for _ in 0..10 {
-        assert_eq!(run_atomics(&lrsc_program(1000), true, false), 2000);
-        assert_eq!(run_atomics(&lrsc_program(1000), false, false), 2000);
+        assert_eq!(run_atomics(&lrsc_program(1000), true, false, 2), 2000);
+        assert_eq!(run_atomics(&lrsc_program(1000), false, false, 2), 2000);
     }
 }
 
 #[test]
 fn mttcg_fast_amo_add_is_atomic() {
     for _ in 0..10 {
-        assert_eq!(run_atomics(&amo_program(2000), true, true), 4000);
-        assert_eq!(run_atomics(&amo_program(2000), false, true), 4000);
+        assert_eq!(run_atomics(&amo_program(2000), true, true, 2), 4000);
+        assert_eq!(run_atomics(&amo_program(2000), false, true, 2), 4000);
     }
 }
 
 #[test]
 fn mttcg_fast_lr_sc_is_atomic() {
     for _ in 0..10 {
-        assert_eq!(run_atomics(&lrsc_program(1000), true, true), 2000);
-        assert_eq!(run_atomics(&lrsc_program(1000), false, true), 2000);
+        assert_eq!(run_atomics(&lrsc_program(1000), true, true, 2), 2000);
+        assert_eq!(run_atomics(&lrsc_program(1000), false, true, 2), 2000);
+    }
+}
+
+#[test]
+fn mttcg_four_hart_amo_add_is_atomic() {
+    for _ in 0..3 {
+        assert_eq!(run_atomics(&amo_program(500), true, false, 4), 2000);
+        assert_eq!(run_atomics(&amo_program(500), false, false, 4), 2000);
+        assert_eq!(run_atomics(&amo_program(500), true, true, 4), 2000);
+        assert_eq!(run_atomics(&amo_program(500), false, true, 4), 2000);
+    }
+}
+
+#[test]
+fn mttcg_four_hart_lr_sc_is_atomic() {
+    for _ in 0..3 {
+        assert_eq!(run_atomics(&lrsc_program(500), true, false, 4), 2000);
+        assert_eq!(run_atomics(&lrsc_program(500), false, false, 4), 2000);
+        assert_eq!(run_atomics(&lrsc_program(500), true, true, 4), 2000);
+        assert_eq!(run_atomics(&lrsc_program(500), false, true, 4), 2000);
     }
 }
