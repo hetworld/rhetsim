@@ -10,7 +10,7 @@ transport they happen to use.
 | `virtio/` | Transport-independent virtio framework: split virtqueues, feature/status handling, virtio-pci transport. Device backends live in their class directories. |
 | `net/` | Network devices (virtio-net today, e1000/nvme-style additions later). |
 | `storage/` | Block devices (virtio-blk today, NVMe later). |
-| `char/` | Serial/console/input devices. |
+| `char/` | Serial/console/input/random devices. |
 | `memory/` | RAM/ROM models. |
 | `intc/` | Interrupt controllers (CLINT, PLIC, GICv3). |
 | `cache/` | Cache models. |
@@ -28,7 +28,8 @@ rhetsim-bus-pci
         ↑
 rhetsim-virtio            (virtqueue + virtio-pci transport)
         ↑
-rhetsim-virtio-net / rhetsim-virtio-blk / rhetsim-virtio-console
+rhetsim-virtio-net / rhetsim-virtio-blk /
+rhetsim-virtio-console / rhetsim-virtio-rng
         ↑
 rhetsim-cpu-x86           (KVM glue: PIO/MMIO routing, MSI sender,
                            guest-memory adapter)

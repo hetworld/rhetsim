@@ -25,6 +25,7 @@ members = [
     "components/net/rhetsim-virtio-net",
     "components/storage/rhetsim-virtio-blk",
     "components/char/rhetsim-virtio-console",
+    "components/char/rhetsim-virtio-rng",
     "components/io/rhetsim-io-dma",
     "components/io/rhetsim-io-mailbox",
     "components/accel/rhetsim-accel-gpgpu",

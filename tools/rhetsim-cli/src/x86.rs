@@ -233,6 +233,9 @@ fn run_bzimage(
         cpu.add_virtio_console()
             .map_err(|error| error.to_string())?;
     }
+    if args.iter().any(|arg| arg == "--virtio-rng") {
+        cpu.add_virtio_rng().map_err(|error| error.to_string())?;
+    }
     let net_backend = crate::parse_str_opt(args, "--net-backend");
     if args.iter().any(|arg| arg == "--virtio-net") {
         let kind = match net_backend.as_deref() {

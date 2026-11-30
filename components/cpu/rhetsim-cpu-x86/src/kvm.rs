@@ -36,6 +36,7 @@ use rhetsim_virtio::{VirtioBackend, VirtioPci};
 use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_console::VirtioConsole;
 use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
+use rhetsim_virtio_rng::VirtioRng;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
 use std::path::Path;
@@ -939,6 +940,11 @@ impl KvmCpu {
     /// Attach a virtio-console device; guest output is mirrored to stdout.
     pub fn add_virtio_console(&mut self) -> OmniResult<()> {
         self.attach_virtio(Box::new(VirtioConsole::new()))
+    }
+
+    /// Attach a virtio-rng device backed by the host's `/dev/urandom`.
+    pub fn add_virtio_rng(&mut self) -> OmniResult<()> {
+        self.attach_virtio(Box::new(VirtioRng::new()?))
     }
 
     fn attach_virtio(&mut self, backend: Box<dyn VirtioBackend>) -> OmniResult<()> {

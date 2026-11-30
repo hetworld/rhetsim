@@ -135,6 +135,7 @@ pub fn is_quick_flag(arg: &str) -> bool {
             | "-nographic"
             | "--nographic"
             | "--virtio-console"
+            | "--virtio-rng"
     )
 }
 
@@ -191,7 +192,8 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--print-dtb" => {
                 config.print_dtb = true;
             }
-            "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console" => {}
+            "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
+            | "--virtio-rng" => {}
             "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
             | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
             | "--mttcg-clock" | "--mttcg-slice" | "--load-addr" | "--entry" | "--stack"
