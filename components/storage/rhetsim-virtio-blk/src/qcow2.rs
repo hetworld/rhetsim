@@ -3,9 +3,11 @@
 //! The qcow2 base image is opened read-only. Guest writes are captured by
 //! [`CowDisk`] in a sibling `<image>.cow` file: a sector bitmap plus a sparse
 //! raw data area, so the source image is never modified. The bitmap is
-//! persisted on virtio flush and on drop.
+//! persisted on virtio flush and on drop. Compressed clusters (raw DEFLATE,
+//! as written by `qemu-img convert -c`) are decompressed on read.
 
 use super::{BlockDevice, SECTOR_SIZE};
+use flate2::read::DeflateDecoder;
 use rhetsim_core::error::{OmniError, OmniResult};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -36,10 +38,11 @@ fn invalid(message: impl Into<String>) -> OmniError {
 
 /// Read-only view of a qcow2 v2/v3 image.
 ///
-/// Compressed clusters, external data, extended L2 entries, encryption and
-/// backing files are rejected with a clear error.
+/// Compressed clusters are decompressed on read. External data, extended L2
+/// entries, encryption and backing files are rejected with a clear error.
 pub struct Qcow2Disk {
     file: File,
+    file_len: u64,
     version: u32,
     virtual_size: u64,
     cluster_bits: u32,
@@ -47,6 +50,8 @@ pub struct Qcow2Disk {
     l1: Vec<u64>,
     /// `(host offset, L2 table)` pairs; a small FIFO cache.
     l2_cache: Vec<(u64, Vec<u64>)>,
+    /// Last decompressed cluster, `(guest cluster index, bytes)`.
+    compressed_cache: Option<(u64, Vec<u8>)>,
 }
 
 impl Qcow2Disk {
@@ -173,12 +178,14 @@ impl Qcow2Disk {
 
         Ok(Self {
             file,
+            file_len,
             version,
             virtual_size,
             cluster_bits,
             cluster_size,
             l1,
             l2_cache: Vec::new(),
+            compressed_cache: None,
         })
     }
 
@@ -216,6 +223,48 @@ impl Qcow2Disk {
         self.l2_cache.push((table_offset, table));
         Ok(entry)
     }
+
+    /// Decompress the raw-DEFLATE cluster referenced by `entry`.
+    fn compressed_cluster(&mut self, cluster_index: u64, entry: u64) -> OmniResult<Vec<u8>> {
+        if let Some((index, data)) = &self.compressed_cache {
+            if *index == cluster_index {
+                return Ok(data.clone());
+            }
+        }
+        let shift = 62 - (self.cluster_bits - 8);
+        let offset_mask = (1u64 << shift) - 1;
+        let sector_mask = (1u64 << (self.cluster_bits - 8)) - 1;
+        let sectors = ((entry >> shift) & sector_mask) + 1;
+        let csize = sectors
+            .checked_mul(512)
+            .ok_or_else(|| invalid("qcow2 compressed size overflow"))?;
+        let offset = entry & offset_mask;
+        let end = offset
+            .checked_add(csize)
+            .ok_or_else(|| invalid("qcow2 compressed offset overflow"))?;
+        if end > self.file_len {
+            return Err(invalid("qcow2 compressed cluster lies outside the image"));
+        }
+        let mut compressed = vec![0u8; csize as usize];
+        self.file
+            .read_exact_at(&mut compressed, offset)
+            .map_err(|error| {
+                OmniError::Internal(format!("read qcow2 compressed cluster: {error}"))
+            })?;
+        let mut data = vec![0u8; self.cluster_size as usize];
+        let mut decoder = DeflateDecoder::new(&compressed[..]);
+        decoder
+            .read_exact(&mut data)
+            .map_err(|error| invalid(format!("decompress qcow2 cluster: {error}")))?;
+        let mut extra = [0u8; 1];
+        match decoder.read(&mut extra) {
+            Ok(0) => {}
+            Ok(_) => return Err(invalid("qcow2 compressed cluster expands past one cluster")),
+            Err(error) => return Err(invalid(format!("decompress qcow2 cluster: {error}"))),
+        }
+        self.compressed_cache = Some((cluster_index, data.clone()));
+        Ok(data)
+    }
 }
 
 impl BlockDevice for Qcow2Disk {
@@ -238,11 +287,10 @@ impl BlockDevice for Qcow2Disk {
             let chunk = (buf.len() - done).min((self.cluster_size - in_cluster) as usize);
             let entry = self.l2_entry(cluster_index)?;
             if entry & QCOW_OFLAG_COMPRESSED != 0 {
-                return Err(invalid(
-                    "compressed qcow2 clusters are not supported; use qemu-img convert without -c",
-                ));
-            }
-            if entry == 0 || (self.version >= 3 && entry & QCOW_OFLAG_ZERO != 0) {
+                let data = self.compressed_cluster(cluster_index, entry)?;
+                let start = in_cluster as usize;
+                buf[done..done + chunk].copy_from_slice(&data[start..start + chunk]);
+            } else if entry == 0 || (self.version >= 3 && entry & QCOW_OFLAG_ZERO != 0) {
                 buf[done..done + chunk].fill(0);
             } else {
                 let host_offset = entry & QCOW_OFFSET_MASK;
@@ -515,7 +563,10 @@ impl Drop for CowDisk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
     use std::fs;
+    use std::io::Write;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rhetsim-qcow2-{}-{name}", std::process::id()));
@@ -562,16 +613,43 @@ mod tests {
     }
 
     #[test]
-    fn rejects_compressed_clusters() {
+    fn decompresses_compressed_clusters() {
         let dir = temp_dir("compressed");
         let path = dir.join("compressed.qcow2");
-        build_image(&path);
-        let mut image = fs::read(&path).unwrap();
-        image[1032..1040].copy_from_slice(&(QCOW_OFLAG_COMPRESSED | 1536).to_be_bytes());
+        let mut image = vec![0u8; 4 * 512];
+        image[0..4].copy_from_slice(&QCOW2_MAGIC.to_be_bytes());
+        image[4..8].copy_from_slice(&3u32.to_be_bytes());
+        image[20..24].copy_from_slice(&9u32.to_be_bytes());
+        image[24..32].copy_from_slice(&2048u64.to_be_bytes());
+        image[36..40].copy_from_slice(&1u32.to_be_bytes());
+        image[40..48].copy_from_slice(&512u64.to_be_bytes());
+        image[100..104].copy_from_slice(&(HEADER_V3_LEN as u32).to_be_bytes());
+        image[512..520].copy_from_slice(&(1024u64 | (1 << 63)).to_be_bytes());
+
+        let mut compressed = Vec::new();
+        {
+            let mut encoder = DeflateEncoder::new(&mut compressed, Compression::default());
+            encoder.write_all(&[0xab; 512]).unwrap();
+            encoder.finish().unwrap();
+        }
+        assert!(compressed.len() <= 512);
+        image[1536..1536 + compressed.len()].copy_from_slice(&compressed);
+        image[1024..1032].copy_from_slice(&(1536u64 | QCOW_OFLAG_COMPRESSED).to_be_bytes());
         fs::write(&path, &image).unwrap();
+
         let mut disk = Qcow2Disk::open(&path).unwrap();
         let mut buf = vec![0u8; 512];
-        assert!(disk.read_at(512, &mut buf).is_err());
+        disk.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|byte| *byte == 0xab));
+        // The cache serves a second read.
+        buf.fill(0);
+        disk.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|byte| *byte == 0xab));
+        // A read crossing into the unallocated next cluster is split.
+        let mut cross = vec![0u8; 512];
+        disk.read_at(256, &mut cross).unwrap();
+        assert!(cross[..256].iter().all(|byte| *byte == 0xab));
+        assert!(cross[256..].iter().all(|byte| *byte == 0));
         let _ = fs::remove_dir_all(&dir);
     }
 

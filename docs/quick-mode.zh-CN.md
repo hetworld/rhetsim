@@ -162,8 +162,9 @@ virtio-pci（MSI-X）设备：基于宿主
 `_PRT` 回退到 INTx，设备 1–4 分别路由到 GSI 17–20。raw 镜像就地读写、
 qcow2 覆盖层会持久化，`/dev/vda` 上的 ext4 rootfs
 写入可跨多次运行保留。没有 PCI 热插拔或 HPET；qcow2
-v2/v3 镜像必须未压缩、未加密且不依赖 backing file。客户机请求重启时会结束
-本次运行，不会重新引导。`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
+v2/v3 镜像（含压缩 cluster）必须未加密且不依赖 backing file。使用
+`--max-reboots N` 时 ACPI reset 会重建 VM 并重新引导（最多 N 次），否则结束
+本次运行。`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
 
 ## 限制
 

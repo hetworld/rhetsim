@@ -177,7 +177,7 @@ INTA# through the ACPI `_PRT`, which routes devices 1-4 to GSIs 17-20. Raw
 images are accessed in place and qcow2 overlays are persisted, so an ext4
 rootfs on
 `/dev/vda` keeps its writes across runs. There is no PCI hotplug or HPET;
-qcow2 v2/v3 images must be uncompressed, unencrypted and
+qcow2 v2/v3 images (including compressed clusters) must be unencrypted and
 self-contained (no backing files). With `--max-reboots N` an ACPI reset
 rebuilds the VM and boots the image again (up to N times); otherwise the
 reset ends the run. x86 KVM tests skip when `/dev/kvm` is
