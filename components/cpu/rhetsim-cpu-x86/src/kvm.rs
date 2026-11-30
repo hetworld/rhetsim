@@ -209,13 +209,29 @@ fn install_stop_signal() {
     });
 }
 
-fn smp_pm_write(acpi_enabled: &AtomicBool, port: u16, value: u8) {
+fn smp_pm_write(shared: &SmpShared, port: u16, value: u32) -> bool {
     if port == 0xb2 {
-        match value {
-            0xf1 => acpi_enabled.store(true, Ordering::Relaxed),
-            0xf0 => acpi_enabled.store(false, Ordering::Relaxed),
+        match value as u8 {
+            0xf1 => shared.acpi_enabled.store(true, Ordering::Relaxed),
+            0xf0 => shared.acpi_enabled.store(false, Ordering::Relaxed),
             _ => {}
         }
+        return false;
+    }
+    shutdown_requested(port, value)
+}
+
+/// Whether a PM/legacy I/O write asks the guest to power off or reset.
+///
+/// ACPI poweroff writes SLP_TYP (0 for our `\_S5`) plus SLP_EN to
+/// PM1_CNT; the FADT reset register and the keyboard controller are the
+/// usual reboot paths. Both terminate the run for now.
+fn shutdown_requested(port: u16, value: u32) -> bool {
+    match port {
+        0x604 => value & (1 << 13) != 0 && (value >> 10) & 0x7 == 0,
+        0xcf9 => value & 0x02 != 0,
+        0x64 => value == 0xfe,
+        _ => false,
     }
 }
 
@@ -337,11 +353,17 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                         }
                     }
                 } else {
-                    smp_pm_write(
-                        &shared.acpi_enabled,
-                        port,
-                        data.first().copied().unwrap_or(0),
-                    );
+                    let mut bytes = [0u8; 4];
+                    let len = data.len().min(bytes.len());
+                    bytes[..len].copy_from_slice(&data[..len]);
+                    if smp_pm_write(&shared, port, u32::from_le_bytes(bytes)) {
+                        if std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
+                            eprintln!("x86 vCPU{index}: shutdown requested via port {port:#x}");
+                        }
+                        shared.halted.store(true, Ordering::Relaxed);
+                        shared.stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
                 if shared.io_exit_port == Some(port) {
                     shared.halted.store(true, Ordering::Relaxed);
@@ -1056,7 +1078,17 @@ impl KvmCpu {
                         self.update_uart_irq()?;
                         self.flush_console();
                     } else {
-                        self.pm_write(port, data.first().copied().unwrap_or(0));
+                        let mut bytes = [0u8; 4];
+                        let len = data.len().min(bytes.len());
+                        bytes[..len].copy_from_slice(&data[..len]);
+                        if self.pm_write(port, u32::from_le_bytes(bytes)) {
+                            self.halted = true;
+                            self.flush_console();
+                            if self.console {
+                                let _ = std::io::stdout().flush();
+                            }
+                            return Ok(exits);
+                        }
                     }
                     if self.stop_io_port == Some(port) {
                         return Ok(exits);
@@ -1340,20 +1372,25 @@ impl KvmCpu {
     }
 
     /// Handle the ACPI SMI_CMD and PM block ports.
-    fn pm_write(&mut self, port: u16, value: u8) {
+    ///
+    /// Returns true when the guest asked to power off or reset.
+    fn pm_write(&mut self, port: u16, value: u32) -> bool {
         if std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
             eprintln!("pm write port={port:#x} value={value:#x}");
         }
-        match port {
-            0xb2 => match value {
+        if port == 0xb2 {
+            match value as u8 {
                 0xf1 => self.acpi_enabled.store(true, Ordering::Relaxed),
                 0xf0 => self.acpi_enabled.store(false, Ordering::Relaxed),
                 _ => {}
-            },
-            // PM1_CNT: keep SCI_EN set; sleep/poweroff is not modelled.
-            0x604 => {}
-            _ => {}
+            }
+            return false;
         }
+        let shutdown = shutdown_requested(port, value);
+        if shutdown && std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
+            eprintln!("x86 guest shutdown requested via port {port:#x}");
+        }
+        shutdown
     }
 
     fn pm_read(&self, port: u16, data: &mut [u8]) -> bool {

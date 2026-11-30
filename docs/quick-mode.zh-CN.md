@@ -80,6 +80,58 @@ Linux 会把该层级映射为 `physical_package_id`（socket）、`cluster_id` 
 会被拒绝。manifest 模式显式传入 `-dtb` 时使用该设备树；要带上 cpu-map 需要
 用同一 manifest 重新生成 DTB（`--dtb-out`）。
 
+## x86 KVM 模式
+
+`-machine x86-kvm` 在 `/dev/kvm` 上运行 x86 客户机（仅 x86_64 宿主机）。
+`-kernel` 既接受扁平镜像，也接受 Linux bzImage；bzImage 走 32 位启动协议，
+使用内核内 irqchip/PIT 和最小 ACPI 表。
+
+```bash
+# 2 vCPU Linux bzImage，带 ACPI 和 initramfs
+rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd initramfs.cpio \
+  -m 512M -smp 2 --boot-timeout 30 \
+  -append "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr" \
+  -nographic
+
+# 扁平实模式负载
+rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
+```
+
+- 扁平负载：`--mode real16|protected32|long64`、`--load-addr`、`--entry`、
+  `--stack`。
+- bzImage：`-smp 1..64`、`-initrd`、`-append`；默认启用 ACPI，通过内核内
+  irqchip 和 PIT 启动。
+- `--boot-timeout <秒>` 限制 SMP 启动时长（默认 120s）；通过 ACPI S5 关机的
+  客户机会提前结束。
+- `--uart-log` 把 COM1 输出写入文件；`--max-exits` 用于扁平负载的退出上限。
+
+manifest 模式使用 `rhetsim-cpu-x86` 单元：
+
+```toml
+[[units]]
+id = "cpu0"
+kind = "rhetsim-cpu-x86"
+backend = "kvm"
+
+[units.config]
+memory_size = 536870912
+payload = "vmlinuz"        # 别名：kernel；也可放扁平镜像
+initrd = "initramfs.cpio"
+cmdline = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr"
+vcpus = 2
+acpi = true
+console = true
+```
+
+相对路径按 manifest 所在目录解析。含 bzImage 的 manifest 默认使用
+`--time 10s --quantum 100ms`，让调度器给客户机连续的运行时间片。
+`mode/load_addr/entry/stack` 只适用于扁平负载，`vcpus` 只适用于 bzImage。
+
+当前模型覆盖 COM1（16550 + IRQ4）、内核内 PIC/IOAPIC/LAPIC 和 PIT、ACPI
+PM timer/SMI_CMD、S5 关机以及 FADT 复位寄存器（0xCF9）。没有 PCI、virtio、
+HPET 或块设备 rootfs；客户机请求重启时会结束本次运行，不会重新引导。
+`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
+
 ## 限制
 
 - 预设复用参考 virt board 的设备图；`k230`、`visionfive2` 目前是 SoC 组合，
@@ -89,6 +141,9 @@ Linux 会把该层级映射为 `physical_package_id`（socket）、`cluster_id` 
   使用同样的上限，因此 1–64 hart 都无需重建内核。
 - 快速模式覆盖 DRAM、CLINT、PLIC、UART；PCIe、virtio、复位/电源总线和异构
   拓扑请使用 manifest 模式。
+- x86 KVM 需要宿主机 `/dev/kvm`；当前只建模 COM1、传统 PIC/IOAPIC/PIT 和
+  ACPI，不支持 PCI、virtio、HPET 或块设备 rootfs。ACPI 重启请求会结束本次
+  运行，而不是重新启动客户机。
 
 ## 实现位置
 

@@ -210,7 +210,26 @@ fn acpi_tables_are_valid() {
         u64::from_le_bytes(fadt[0x98..0xa0].try_into().unwrap()),
         0x600
     );
+    let flags = u32::from_le_bytes(fadt[0x70..0x74].try_into().unwrap());
+    assert_ne!(flags & (1 << 10), 0); // RESET_REG_SUP
+    assert_eq!(fadt[0x74], 1); // RESET_REG space: System I/O
+    assert_eq!(fadt[0x75], 8); // RESET_REG bit width
+    assert_eq!(fadt[0x77], 1); // RESET_REG access size: byte
+    assert_eq!(
+        u64::from_le_bytes(fadt[0x78..0x80].try_into().unwrap()),
+        0xcf9
+    );
+    assert_eq!(fadt[0x80], 0x06); // RESET_VALUE
     assert_eq!(fadt.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+
+    let dsdt = cpu.read_guest(0x000e_0400, 52).unwrap();
+    assert_eq!(&dsdt[0..4], b"DSDT");
+    assert_eq!(u32::from_le_bytes(dsdt[4..8].try_into().unwrap()), 52);
+    assert!(dsdt[36..].windows(4).any(|name| name == b"_S5_"));
+    assert_eq!(
+        &dsdt[42..52],
+        &[0x08, 0x5f, 0x53, 0x35, 0x5f, 0x12, 0x04, 0x02, 0x00, 0x00]
+    );
 }
 
 #[test]

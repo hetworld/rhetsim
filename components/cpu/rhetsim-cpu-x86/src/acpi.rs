@@ -75,7 +75,9 @@ fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     table[0x58] = 4; // PM1_EVT_LEN
     table[0x59] = 2; // PM1_CNT_LEN
     table[0x5b] = 4; // PM_TMR_LEN
-    put_u32(&mut table, 0x70, 1 << 8); // TMR_VAL_EXT
+    put_u32(&mut table, 0x70, (1 << 8) | (1 << 10)); // TMR_VAL_EXT | RESET_REG_SUP
+    gas(&mut table, 0x74, 8, 1, 0xcf9); // RESET_REG (System I/O, byte access)
+    table[0x80] = 0x06; // RESET_VALUE (SYS_RST | RST_CPU)
     put_u64(&mut table, 0x84, facs as u64); // X_FACS
     put_u64(&mut table, 0x8c, dsdt as u64); // X_DSDT
     gas(&mut table, 0x94, 32, 3, 0x600); // X_PM1a_EVT_BLK
@@ -128,9 +130,15 @@ fn madt(cpu_count: usize) -> Vec<u8> {
 }
 
 fn dsdt() -> Vec<u8> {
-    // Minimal AML: Scope(\_SB) {}
-    let mut table = table_header(b"DSDT", 2, 36 + 6);
-    table[36..42].copy_from_slice(&[0x10, 0x05, 0x5f, 0x53, 0x42, 0x5f]);
+    // Scope(\_SB) {} plus Name(\_S5, Package(2) { 0, 0 }), so Linux can
+    // write SLP_TYP 0 | SLP_EN to PM1_CNT and power the guest off.
+    const AML: [u8; 16] = [
+        0x10, 0x05, 0x5f, 0x53, 0x42, 0x5f, // Scope(\_SB) {}
+        0x08, 0x5f, 0x53, 0x35, 0x5f, // Name(_S5)
+        0x12, 0x04, 0x02, 0x00, 0x00, // Package(2) { 0, 0 }
+    ];
+    let mut table = table_header(b"DSDT", 2, 36 + AML.len());
+    table[36..].copy_from_slice(&AML);
     finish(&mut table);
     table
 }

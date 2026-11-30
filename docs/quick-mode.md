@@ -84,6 +84,61 @@ and `threads=` are rejected. A manifest-mode boot that passes an external
 `-dtb` keeps that tree; regenerate the DTB (`--dtb-out`) to pick up the
 cpu-map.
 
+## x86 KVM mode
+
+`-machine x86-kvm` runs x86 guests on `/dev/kvm` (x86_64 host only). The
+`-kernel` argument accepts a flat payload or a Linux bzImage; bzImages use the
+32-bit boot protocol, an in-kernel irqchip/PIT and minimal ACPI tables.
+
+```bash
+# 2-vCPU Linux bzImage with ACPI and an initramfs
+rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd initramfs.cpio \
+  -m 512M -smp 2 --boot-timeout 30 \
+  -append "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr" \
+  -nographic
+
+# Flat real-mode payload
+rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
+```
+
+- Flat payloads: `--mode real16|protected32|long64`, `--load-addr`, `--entry`,
+  `--stack`.
+- bzImages: `-smp 1..64`, `-initrd`, `-append`; ACPI is on by default and the
+  kernel boots through the in-kernel irqchip and PIT.
+- `--boot-timeout <s>` bounds an SMP boot (default 120 s); a guest that powers
+  off through ACPI S5 stops earlier.
+- `--uart-log` captures COM1 instead of stdout; `--max-exits` guards flat
+  payloads.
+
+Manifest mode uses a `rhetsim-cpu-x86` unit:
+
+```toml
+[[units]]
+id = "cpu0"
+kind = "rhetsim-cpu-x86"
+backend = "kvm"
+
+[units.config]
+memory_size = 536870912
+payload = "vmlinuz"        # alias: kernel; flat images also accepted
+initrd = "initramfs.cpio"
+cmdline = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr"
+vcpus = 2
+acpi = true
+console = true
+```
+
+Relative paths resolve against the manifest directory. bzImage manifests
+default to `--time 10s --quantum 100ms`, so the scheduler hands the guest
+uninterrupted execution slices. `mode/load_addr/entry/stack` are flat-payload
+only; `vcpus` is bzImage-only.
+
+The model covers COM1 (16550 with IRQ4), the in-kernel PIC/IOAPIC/LAPIC and
+PIT, the ACPI PM timer/SMI_CMD, S5 poweroff and the FADT reset register
+(0xCF9). There is no PCI, virtio, HPET or block-device rootfs; a reboot
+request stops the run instead of re-executing the boot image. x86 KVM tests
+skip when `/dev/kvm` is unavailable.
+
 ## Limitations
 
 - Presets use the reference virt board device map; `k230` and `visionfive2` are
@@ -98,6 +153,9 @@ cpu-map.
   simulator runs.
 - Quick mode covers DRAM, CLINT, PLIC and UART. PCIe, virtio, reset/power buses
   and heterogeneous topologies use manifest mode.
+- x86 KVM requires host `/dev/kvm`; it models COM1, the legacy PIC/IOAPIC/PIT
+  and ACPI, but not PCI, virtio, HPET or a block-device rootfs. ACPI reboot
+  requests end the run instead of restarting the guest.
 
 ## Implementation
 
