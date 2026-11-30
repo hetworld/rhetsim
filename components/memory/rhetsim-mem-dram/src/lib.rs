@@ -1,9 +1,45 @@
 //! DRAM memory component — Vec<u8> backed, implements Unit + MemTarget.
 
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::mem::{access_mask, apply_atomic_op, AtomicOp, MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::RwLock;
+
+fn decode(data: &[u8], off: usize, size: MemAccessSize) -> u64 {
+    match size {
+        MemAccessSize::U8 => data[off] as u64,
+        MemAccessSize::U16 => {
+            let mut buf = [0u8; 2];
+            buf.copy_from_slice(&data[off..off + 2]);
+            u16::from_le_bytes(buf) as u64
+        }
+        MemAccessSize::U32 => {
+            let mut buf = [0u8; 4];
+            buf.copy_from_slice(&data[off..off + 4]);
+            u32::from_le_bytes(buf) as u64
+        }
+        MemAccessSize::U64 => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&data[off..off + 8]);
+            u64::from_le_bytes(buf)
+        }
+        MemAccessSize::U128 => {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&data[off..off + 8]);
+            u64::from_le_bytes(buf)
+        }
+    }
+}
+
+fn encode(data: &mut [u8], off: usize, size: MemAccessSize, val: u64) {
+    match size {
+        MemAccessSize::U8 => data[off] = val as u8,
+        MemAccessSize::U16 => data[off..off + 2].copy_from_slice(&(val as u16).to_le_bytes()),
+        MemAccessSize::U32 => data[off..off + 4].copy_from_slice(&(val as u32).to_le_bytes()),
+        MemAccessSize::U64 => data[off..off + 8].copy_from_slice(&val.to_le_bytes()),
+        MemAccessSize::U128 => data[off..off + 8].copy_from_slice(&val.to_le_bytes()),
+    }
+}
 
 pub struct Dram {
     id: UnitId,
@@ -77,35 +113,11 @@ impl MemTarget for Dram {
             .read()
             .map_err(|e| OmniError::Internal(e.to_string()))?;
         let off = offset as usize;
-        let len = data.len();
         let nbytes = size as usize;
-        if off + nbytes > len {
+        if off + nbytes > data.len() {
             return Err(OmniError::AddressNotMapped(self.base + offset));
         }
-        let val = match size {
-            MemAccessSize::U8 => data[off] as u64,
-            MemAccessSize::U16 => {
-                let mut buf = [0u8; 2];
-                buf.copy_from_slice(&data[off..off + 2]);
-                u16::from_le_bytes(buf) as u64
-            }
-            MemAccessSize::U32 => {
-                let mut buf = [0u8; 4];
-                buf.copy_from_slice(&data[off..off + 4]);
-                u32::from_le_bytes(buf) as u64
-            }
-            MemAccessSize::U64 => {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(&data[off..off + 8]);
-                u64::from_le_bytes(buf)
-            }
-            MemAccessSize::U128 => {
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(&data[off..off + 8]);
-                u64::from_le_bytes(buf)
-            }
-        };
-        Ok(val)
+        Ok(decode(&data, off, size))
     }
 
     fn write(&self, offset: u64, size: MemAccessSize, val: u64) -> OmniResult<()> {
@@ -114,19 +126,56 @@ impl MemTarget for Dram {
             .write()
             .map_err(|e| OmniError::Internal(e.to_string()))?;
         let off = offset as usize;
-        let len = data.len();
         let nbytes = size as usize;
-        if off + nbytes > len {
+        if off + nbytes > data.len() {
             return Err(OmniError::AddressNotMapped(self.base + offset));
         }
-        match size {
-            MemAccessSize::U8 => data[off] = val as u8,
-            MemAccessSize::U16 => data[off..off + 2].copy_from_slice(&(val as u16).to_le_bytes()),
-            MemAccessSize::U32 => data[off..off + 4].copy_from_slice(&(val as u32).to_le_bytes()),
-            MemAccessSize::U64 => data[off..off + 8].copy_from_slice(&val.to_le_bytes()),
-            MemAccessSize::U128 => data[off..off + 8].copy_from_slice(&val.to_le_bytes()),
-        }
+        encode(&mut data, off, size, val);
         Ok(())
+    }
+
+    fn atomic_rmw(
+        &self,
+        offset: u64,
+        size: MemAccessSize,
+        op: AtomicOp,
+        src: u64,
+    ) -> OmniResult<u64> {
+        let mut data = self
+            .data
+            .write()
+            .map_err(|e| OmniError::Internal(e.to_string()))?;
+        let off = offset as usize;
+        let nbytes = size as usize;
+        if off + nbytes > data.len() {
+            return Err(OmniError::AddressNotMapped(self.base + offset));
+        }
+        let old = decode(&data, off, size);
+        encode(&mut data, off, size, apply_atomic_op(old, src, size, op));
+        Ok(old)
+    }
+
+    fn atomic_cas(
+        &self,
+        offset: u64,
+        size: MemAccessSize,
+        expected: u64,
+        new: u64,
+    ) -> OmniResult<u64> {
+        let mut data = self
+            .data
+            .write()
+            .map_err(|e| OmniError::Internal(e.to_string()))?;
+        let off = offset as usize;
+        let nbytes = size as usize;
+        if off + nbytes > data.len() {
+            return Err(OmniError::AddressNotMapped(self.base + offset));
+        }
+        let old = decode(&data, off, size);
+        if old == (expected & access_mask(size)) {
+            encode(&mut data, off, size, new);
+        }
+        Ok(old)
     }
 
     fn read_bulk(&self, offset: u64, buf: &mut [u8]) -> OmniResult<()> {
@@ -218,5 +267,51 @@ mod tests {
         let dram = Dram::with_base("test-dram", 4096, 0x8000_0000);
         assert_eq!(dram.base(), 0x8000_0000);
         assert_eq!(dram.size(), 4096);
+    }
+
+    #[test]
+    fn test_atomic_rmw_add_concurrent() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dram = Arc::new(Dram::new("test-dram", 64));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let dram = Arc::clone(&dram);
+            handles.push(thread::spawn(move || {
+                for _ in 0..10_000 {
+                    dram.atomic_rmw(0, MemAccessSize::U64, AtomicOp::Add, 1)
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(dram.read(0, MemAccessSize::U64).unwrap(), 40_000);
+    }
+
+    #[test]
+    fn test_atomic_cas_and_signed_min_max() {
+        let dram = Dram::new("test-dram", 64);
+        dram.write(0, MemAccessSize::U32, 5).unwrap();
+        assert_eq!(dram.atomic_cas(0, MemAccessSize::U32, 5, 9).unwrap(), 5);
+        assert_eq!(dram.read(0, MemAccessSize::U32).unwrap(), 9);
+        assert_eq!(dram.atomic_cas(0, MemAccessSize::U32, 5, 1).unwrap(), 9);
+        assert_eq!(dram.read(0, MemAccessSize::U32).unwrap(), 9);
+
+        // 0xFFFF_FFFF is -1 for signed min/max on a 32-bit access.
+        dram.write(0, MemAccessSize::U32, 0xFFFF_FFFF).unwrap();
+        let old = dram
+            .atomic_rmw(0, MemAccessSize::U32, AtomicOp::Min, 3)
+            .unwrap();
+        assert_eq!(old, 0xFFFF_FFFF);
+        assert_eq!(dram.read(0, MemAccessSize::U32).unwrap(), 0xFFFF_FFFF);
+
+        let old = dram
+            .atomic_rmw(0, MemAccessSize::U32, AtomicOp::MinU, 3)
+            .unwrap();
+        assert_eq!(old, 0xFFFF_FFFF);
+        assert_eq!(dram.read(0, MemAccessSize::U32).unwrap(), 3);
     }
 }

@@ -15,7 +15,9 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqLineSource, IrqSink};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
-use std::sync::{Arc, RwLock};
+use rhetsim_core::wake::WakeHook;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 const PLIC_SIZE: u64 = 0x400_0000;
 const MAX_SOURCES: usize = 1024;
@@ -35,6 +37,9 @@ struct PlicState {
     enable: Vec<Vec<u32>>,
     threshold: Vec<u32>,
     claimed: Vec<Vec<u32>>,
+    /// Per-source claim owner (0 = none, otherwise context + 1). Only used
+    /// when `smp_claim` is enabled, so the sequential model is unchanged.
+    owner: Vec<u32>,
 }
 
 pub struct Plic {
@@ -43,6 +48,8 @@ pub struct Plic {
     num_sources: usize,
     num_contexts: usize,
     state: RwLock<PlicState>,
+    smp_claim: AtomicBool,
+    wake_hook: Mutex<Option<WakeHook>>,
 }
 
 impl Plic {
@@ -64,7 +71,32 @@ impl Plic {
                 enable: vec![vec![0u32; words]; num_contexts],
                 threshold: vec![0u32; num_contexts],
                 claimed: vec![vec![0u32; words]; num_contexts],
+                owner: vec![0u32; num_sources + 1],
             }),
+            smp_claim: AtomicBool::new(false),
+            wake_hook: Mutex::new(None),
+        }
+    }
+
+    /// Enable MTTCG claim ownership: a source may be claimed by only one
+    /// context until it is completed. Off by default.
+    pub fn set_smp_claim(&self, enabled: bool) {
+        self.smp_claim.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
+    pub fn set_wake_hook(&self, hook: Option<WakeHook>) {
+        let mut slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = hook;
+    }
+
+    fn notify_wake(&self) {
+        let hook = {
+            let slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clone()
+        };
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -73,6 +105,7 @@ impl Plic {
         if context >= self.num_contexts {
             return None;
         }
+        let smp = self.smp_claim.load(Ordering::Relaxed);
         let threshold = state.threshold[context];
         let words = self.num_sources.div_ceil(32);
         let mut best_irq: Option<u32> = None;
@@ -92,11 +125,67 @@ impl Plic {
                 if irq == 0 || irq as usize > self.num_sources {
                     continue;
                 }
+                if smp {
+                    let owner = state.owner[irq as usize];
+                    if owner != 0 && owner != context as u32 + 1 {
+                        continue;
+                    }
+                }
                 let prio = state.priority[irq as usize];
                 if prio > threshold && prio > best_prio {
                     best_prio = prio;
                     best_irq = Some(irq);
                 }
+            }
+        }
+        best_irq
+    }
+
+    /// Claim under one write lock so two contexts cannot claim the same source
+    /// when `smp_claim` is enabled.
+    fn claim(&self, context: usize) -> Option<u32> {
+        if context >= self.num_contexts {
+            return None;
+        }
+        let smp = self.smp_claim.load(Ordering::Relaxed);
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let threshold = state.threshold[context];
+        let words = self.num_sources.div_ceil(32);
+        let mut best_irq: Option<u32> = None;
+        let mut best_prio = 0u32;
+        for w in 0..words {
+            let candidates =
+                state.pending[w] & state.enable[context][w] & !state.claimed[context][w];
+            if candidates == 0 {
+                continue;
+            }
+            for bit in 0..32 {
+                if candidates & (1 << bit) == 0 {
+                    continue;
+                }
+                let irq = (w * 32 + bit) as u32;
+                if irq == 0 || irq as usize > self.num_sources {
+                    continue;
+                }
+                if smp {
+                    let owner = state.owner[irq as usize];
+                    if owner != 0 && owner != context as u32 + 1 {
+                        continue;
+                    }
+                }
+                let prio = state.priority[irq as usize];
+                if prio > threshold && prio > best_prio {
+                    best_prio = prio;
+                    best_irq = Some(irq);
+                }
+            }
+        }
+        if let Some(irq) = best_irq {
+            let w = irq as usize / 32;
+            let b = irq as usize % 32;
+            state.claimed[context][w] |= 1 << b;
+            if smp {
+                state.owner[irq as usize] = context as u32 + 1;
             }
         }
         best_irq
@@ -132,6 +221,7 @@ impl Unit for Plic {
         for v in &mut state.claimed {
             v.fill(0);
         }
+        state.owner.fill(0);
         Ok(())
     }
 }
@@ -191,16 +281,10 @@ impl MemTarget for Plic {
                 match reg {
                     0 => return Ok(state.threshold[ctx] as u64),
                     4 => {
-                        // Claim: return highest-priority pending+enabled IRQ
+                        // Claim under one write lock: return the
+                        // highest-priority pending+enabled IRQ.
                         drop(state);
-                        if let Some(irq) = self.pending_irq(ctx) {
-                            let mut state = self
-                                .state
-                                .write()
-                                .map_err(|e| OmniError::Internal(e.to_string()))?;
-                            let w = irq as usize / 32;
-                            let b = irq as usize % 32;
-                            state.claimed[ctx][w] |= 1 << b;
+                        if let Some(irq) = self.claim(ctx) {
                             tracing::trace!(target: trace_cat::PLIC, context = ctx, irq, "claim");
                             return Ok(irq as u64);
                         }
@@ -215,73 +299,87 @@ impl MemTarget for Plic {
     }
 
     fn write(&self, offset: u64, _size: MemAccessSize, val: u64) -> OmniResult<()> {
-        let mut state = self
-            .state
-            .write()
-            .map_err(|e| OmniError::Internal(e.to_string()))?;
+        let changed = {
+            let mut state = self
+                .state
+                .write()
+                .map_err(|e| OmniError::Internal(e.to_string()))?;
 
-        // Priority
-        if offset < PENDING_BASE {
-            let idx = (offset / 4) as usize;
-            if idx > 0 && idx <= self.num_sources {
-                state.priority[idx] = val as u32;
-                tracing::trace!(target: trace_cat::PLIC, source = idx, priority = val, "priority");
-            }
-            return Ok(());
-        }
-
-        // Pending: read-only (set via IrqSink::raise)
-        if (PENDING_BASE..ENABLE_BASE).contains(&offset) {
-            return Ok(());
-        }
-
-        // Enable
-        if (ENABLE_BASE..CONTEXT_BASE).contains(&offset) {
-            let rel = offset - ENABLE_BASE;
-            let ctx = (rel / ENABLE_STRIDE) as usize;
-            let word = ((rel % ENABLE_STRIDE) / 4) as usize;
-            if ctx < self.num_contexts && word < state.enable[ctx].len() {
-                state.enable[ctx][word] = val as u32;
-                tracing::trace!(
-                    target: trace_cat::PLIC,
-                    context = ctx,
-                    word,
-                    value = format_args!("0x{:08X}", val),
-                    "enable"
-                );
-            }
-            return Ok(());
-        }
-
-        // Context threshold/complete
-        if offset >= CONTEXT_BASE {
-            let rel = offset - CONTEXT_BASE;
-            let ctx = (rel / CONTEXT_STRIDE) as usize;
-            let reg = rel % CONTEXT_STRIDE;
-            if ctx < self.num_contexts {
-                match reg {
-                    0 => {
-                        state.threshold[ctx] = val as u32;
-                        tracing::trace!(target: trace_cat::PLIC, context = ctx, threshold = val, "threshold");
-                    }
-                    4 => {
-                        // Complete: deactivate the source. Keep the pending
-                        // bit as the level state: if the source is still
-                        // asserted (e.g. UART RX FIFO not empty), the next
-                        // pending_irq() must deliver it again.
-                        let irq = val as u32;
-                        if (irq as usize) <= self.num_sources {
-                            let w = irq as usize / 32;
-                            let b = irq as usize % 32;
-                            state.claimed[ctx][w] &= !(1 << b);
-                            tracing::trace!(target: trace_cat::PLIC, context = ctx, irq, "complete");
-                        }
-                    }
-                    _ => {}
+            // Priority
+            if offset < PENDING_BASE {
+                let idx = (offset / 4) as usize;
+                if idx > 0 && idx <= self.num_sources {
+                    state.priority[idx] = val as u32;
+                    tracing::trace!(target: trace_cat::PLIC, source = idx, priority = val, "priority");
+                    true
+                } else {
+                    false
                 }
+            } else if (PENDING_BASE..ENABLE_BASE).contains(&offset) {
+                // Pending: read-only (set via IrqSink::raise)
+                false
+            } else if (ENABLE_BASE..CONTEXT_BASE).contains(&offset) {
+                // Enable
+                let rel = offset - ENABLE_BASE;
+                let ctx = (rel / ENABLE_STRIDE) as usize;
+                let word = ((rel % ENABLE_STRIDE) / 4) as usize;
+                if ctx < self.num_contexts && word < state.enable[ctx].len() {
+                    state.enable[ctx][word] = val as u32;
+                    tracing::trace!(
+                        target: trace_cat::PLIC,
+                        context = ctx,
+                        word,
+                        value = format_args!("0x{:08X}", val),
+                        "enable"
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else if offset >= CONTEXT_BASE {
+                // Context threshold/complete
+                let rel = offset - CONTEXT_BASE;
+                let ctx = (rel / CONTEXT_STRIDE) as usize;
+                let reg = rel % CONTEXT_STRIDE;
+                if ctx >= self.num_contexts {
+                    false
+                } else {
+                    match reg {
+                        0 => {
+                            state.threshold[ctx] = val as u32;
+                            tracing::trace!(target: trace_cat::PLIC, context = ctx, threshold = val, "threshold");
+                            true
+                        }
+                        4 => {
+                            // Complete: deactivate the source. Keep the pending
+                            // bit as the level state: if the source is still
+                            // asserted (e.g. UART RX FIFO not empty), the next
+                            // pending_irq() must deliver it again.
+                            let irq = val as u32;
+                            if (irq as usize) <= self.num_sources {
+                                let w = irq as usize / 32;
+                                let b = irq as usize % 32;
+                                state.claimed[ctx][w] &= !(1 << b);
+                                if state.owner[irq as usize] == ctx as u32 + 1 {
+                                    state.owner[irq as usize] = 0;
+                                }
+                                tracing::trace!(target: trace_cat::PLIC, context = ctx, irq, "complete");
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                }
+            } else {
+                false
             }
-        }
+        };
 
+        if changed {
+            self.notify_wake();
+        }
         Ok(())
     }
 }
@@ -294,14 +392,17 @@ impl IrqSink for Plic {
                 irq_num
             )));
         }
-        let mut state = self
-            .state
-            .write()
-            .map_err(|e| OmniError::Internal(e.to_string()))?;
-        let w = irq_num as usize / 32;
-        let b = irq_num as usize % 32;
-        state.pending[w] |= 1 << b;
+        {
+            let mut state = self
+                .state
+                .write()
+                .map_err(|e| OmniError::Internal(e.to_string()))?;
+            let w = irq_num as usize / 32;
+            let b = irq_num as usize % 32;
+            state.pending[w] |= 1 << b;
+        }
         tracing::trace!(target: trace_cat::PLIC, source = irq_num, "raise");
+        self.notify_wake();
         Ok(())
     }
 
@@ -312,14 +413,17 @@ impl IrqSink for Plic {
                 irq_num
             )));
         }
-        let mut state = self
-            .state
-            .write()
-            .map_err(|e| OmniError::Internal(e.to_string()))?;
-        let w = irq_num as usize / 32;
-        let b = irq_num as usize % 32;
-        state.pending[w] &= !(1 << b);
+        {
+            let mut state = self
+                .state
+                .write()
+                .map_err(|e| OmniError::Internal(e.to_string()))?;
+            let w = irq_num as usize / 32;
+            let b = irq_num as usize % 32;
+            state.pending[w] &= !(1 << b);
+        }
         tracing::trace!(target: trace_cat::PLIC, source = irq_num, "lower");
+        self.notify_wake();
         Ok(())
     }
 
@@ -485,5 +589,72 @@ mod tests {
         plic.reset().unwrap();
         assert_eq!(plic.read(4, MemAccessSize::U32).unwrap(), 0);
         assert_eq!(plic.pending_irq(0), None);
+    }
+
+    #[test]
+    fn test_smp_claim_owner() {
+        let plic = Plic::new("plic0", 32, 2, 0x0C00_0000);
+        plic.set_smp_claim(true);
+        plic.write(4, MemAccessSize::U32, 1).unwrap();
+        plic.write(ENABLE_BASE, MemAccessSize::U32, 0x2).unwrap();
+        plic.write(ENABLE_BASE + ENABLE_STRIDE, MemAccessSize::U32, 0x2)
+            .unwrap();
+        plic.raise(1).unwrap();
+
+        // Context 0 claims the source; context 1 must not see it until the
+        // completing context releases it.
+        assert_eq!(plic.read(CONTEXT_BASE + 4, MemAccessSize::U32).unwrap(), 1);
+        assert_eq!(plic.pending_irq(0), None);
+        assert_eq!(plic.pending_irq(1), None);
+
+        plic.write(CONTEXT_BASE + 4, MemAccessSize::U32, 1).unwrap();
+        assert_eq!(
+            plic.read(CONTEXT_BASE + CONTEXT_STRIDE + 4, MemAccessSize::U32)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_smp_claim_concurrent() {
+        use std::thread;
+
+        let plic = Arc::new(Plic::new("plic0", 32, 2, 0x0C00_0000));
+        plic.set_smp_claim(true);
+        plic.write(4, MemAccessSize::U32, 1).unwrap();
+        plic.write(ENABLE_BASE, MemAccessSize::U32, 0x2).unwrap();
+        plic.write(ENABLE_BASE + ENABLE_STRIDE, MemAccessSize::U32, 0x2)
+            .unwrap();
+        plic.raise(1).unwrap();
+
+        let mut handles = Vec::new();
+        for ctx in 0..2usize {
+            let plic = Arc::clone(&plic);
+            handles.push(thread::spawn(move || {
+                plic.read(
+                    CONTEXT_BASE + ctx as u64 * CONTEXT_STRIDE + 4,
+                    MemAccessSize::U32,
+                )
+                .unwrap()
+            }));
+        }
+        let results: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|&&v| v == 1).count(), 1);
+    }
+
+    #[test]
+    fn test_wake_hook_fires() {
+        use std::sync::atomic::AtomicUsize;
+
+        let plic = Plic::new("plic0", 32, 1, 0x0C00_0000);
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        plic.set_wake_hook(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })));
+        plic.raise(1).unwrap();
+        plic.write(4, MemAccessSize::U32, 1).unwrap();
+        assert!(count.load(Ordering::Relaxed) >= 2);
+        plic.set_wake_hook(None);
     }
 }

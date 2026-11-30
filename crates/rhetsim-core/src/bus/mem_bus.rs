@@ -1,7 +1,7 @@
 //! MemBus — 地址总线
 
 use crate::error::{OmniError, OmniResult};
-use crate::mem::{MemAccessSize, MemAttrs, MemTarget};
+use crate::mem::{AtomicOp, MemAccessSize, MemAttrs, MemTarget};
 use crate::security::{MemSecurity, SecurityWorld};
 use std::sync::Arc;
 
@@ -99,6 +99,43 @@ impl MemBus {
     ) -> OmniResult<()> {
         let m = self.find(addr, initiator_id)?;
         m.target.write(addr - m.base, size, val)
+    }
+
+    /// 以指定发起者身份原子读取地址
+    pub fn atomic_load(
+        &self,
+        addr: u64,
+        size: MemAccessSize,
+        initiator_id: u32,
+    ) -> OmniResult<u64> {
+        let m = self.find(addr, initiator_id)?;
+        m.target.atomic_load(addr - m.base, size)
+    }
+
+    /// 以指定发起者身份执行原子读-改-写
+    pub fn atomic_rmw(
+        &self,
+        addr: u64,
+        size: MemAccessSize,
+        op: AtomicOp,
+        src: u64,
+        initiator_id: u32,
+    ) -> OmniResult<u64> {
+        let m = self.find(addr, initiator_id)?;
+        m.target.atomic_rmw(addr - m.base, size, op, src)
+    }
+
+    /// 以指定发起者身份执行原子比较交换
+    pub fn atomic_cas(
+        &self,
+        addr: u64,
+        size: MemAccessSize,
+        expected: u64,
+        new: u64,
+        initiator_id: u32,
+    ) -> OmniResult<u64> {
+        let m = self.find(addr, initiator_id)?;
+        m.target.atomic_cas(addr - m.base, size, expected, new)
     }
 
     /// 导出映射列表，可按发起者过滤

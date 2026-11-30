@@ -1,6 +1,7 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
 mod logging;
+mod mttcg;
 mod quick;
 
 use rhetsim_core::backend::execution::ExecutionBackend;
@@ -130,6 +131,11 @@ fn print_usage() {
     eprintln!("  --trace <items>      Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all");
     eprintln!("  --trace-file <path>  Write execution trace to file (default: stderr)");
     eprintln!("  --no-jit             Disable the JIT (interpreter only; useful for debugging)");
+    eprintln!("  --mttcg              Enable MTTCG (free-running hart threads; boot path only)");
+    eprintln!(
+        "  --mttcg-mode <m>     MTTCG memory mode: safe|fast (default: fast on x86-64 with JIT)"
+    );
+    eprintln!("  --mttcg-slice <n>    Instructions per hart scheduling slice (default: 1024)");
     eprintln!();
     eprintln!("Quick mode:");
     eprintln!("  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)");
@@ -371,6 +377,13 @@ pub(crate) fn boot_riscv_linux(
     diag: &logging::Options,
 ) {
     let boot = &manifest.boot;
+    let mttcg = match mttcg::MttcgConfig::from_args(args) {
+        Ok(config) => config,
+        Err(err) => {
+            error!(target: "boot", "{err}");
+            std::process::exit(2);
+        }
+    };
 
     let fw_path = resolve_path(args, "--firmware", boot.firmware.as_deref(), manifest_dir);
     let kernel_path = resolve_path(args, "--kernel", boot.kernel.as_deref(), manifest_dir);
@@ -563,6 +576,19 @@ pub(crate) fn boot_riscv_linux(
         for cpu in &mut cpus {
             cpu.set_jit_enabled(false);
         }
+    }
+
+    if mttcg.enabled {
+        let jit_disabled = diag.trace_enabled(TraceCategory::Exec)
+            || diag.trace_enabled(TraceCategory::Cpu)
+            || args.iter().any(|a| a == "--no-jit");
+        let mode = mttcg.effective_mode(!jit_disabled);
+        warn!(
+            target: "boot",
+            "MTTCG requested (mode={}, slice={}); the free-running runner is not wired into this branch yet, using the sequential loop",
+            mode.as_str(),
+            mttcg.slice
+        );
     }
 
     // Firmware, kernel and DTB are shared in DRAM; load them through hart 0.

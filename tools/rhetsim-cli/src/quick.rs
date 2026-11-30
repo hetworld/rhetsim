@@ -183,9 +183,10 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--print-dtb" => {
                 config.print_dtb = true;
             }
-            "--batch" | "--no-jit" => {}
+            "--batch" | "--no-jit" | "--mttcg" => {}
             "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
-            | "--trace" | "--trace-file" | "--time" | "--quantum" => {
+            | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
+            | "--mttcg-slice" => {
                 if inline.is_none() {
                     index += 1;
                 }

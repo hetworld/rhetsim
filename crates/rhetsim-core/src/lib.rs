@@ -16,6 +16,7 @@ pub mod registry;
 pub mod security;
 pub mod snapshot;
 pub mod unit;
+pub mod wake;
 
 /// 常用类型重导出
 pub mod prelude {
