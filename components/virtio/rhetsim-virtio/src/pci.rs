@@ -126,7 +126,8 @@ impl VirtioPci {
         msi: Arc<dyn MsiSender>,
     ) -> Self {
         let device_id = VIRTIO_PCI_DEVICE_BASE + backend.device_type();
-        let mut config = PciConfig::new(
+        // Modern virtio-pci devices use a 64-bit memory BAR.
+        let mut config = PciConfig::new_64(
             VIRTIO_VENDOR_ID,
             device_id,
             1,
