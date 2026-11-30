@@ -571,7 +571,6 @@ dependencies = [
  "rhetsim-io-dma",
  "rhetsim-io-mailbox",
  "rhetsim-io-uart",
- "rhetsim-io-virtio",
  "rhetsim-manifest",
  "rhetsim-mem-dram",
  "rhetsim-mem-gddr",
@@ -707,13 +706,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhetsim-io-virtio"
-version = "0.1.0"
-dependencies = [
- "rhetsim-core",
-]
-
-[[package]]
 name = "rhetsim-manifest"
 version = "0.1.0"
 dependencies = [
@@ -774,9 +766,9 @@ dependencies = [
  "rhetsim-intc-plic",
  "rhetsim-io-dma",
  "rhetsim-io-uart",
- "rhetsim-io-virtio",
  "rhetsim-manifest",
  "rhetsim-mem-dram",
+ "rhetsim-virtio",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -786,6 +778,14 @@ dependencies = [
 name = "rhetsim-tcg"
 version = "0.1.0"
 dependencies = [
+ "rhetsim-core",
+]
+
+[[package]]
+name = "rhetsim-virtio"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-bus-pci",
  "rhetsim-core",
 ]
 

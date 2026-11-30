@@ -27,7 +27,7 @@ use rhetsim_intc_gicv3::Gicv3;
 use rhetsim_io_dma::DmaEngine;
 use rhetsim_bus_pci::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_io_uart::Uart;
-use rhetsim_io_virtio::VirtioConsole;
+use rhetsim_virtio::VirtioConsole;
 use rhetsim_mem_dram::Dram;
 use std::sync::Arc;
 

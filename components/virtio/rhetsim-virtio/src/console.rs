@@ -1,4 +1,4 @@
-//! VirtIO MMIO console device — simplified transport v2 with direct data ports.
+//! VirtIO MMIO console device (legacy stub) — simplified transport v2 with direct data ports.
 //!
 //! Register map (VirtIO MMIO transport v2):
 //!   0x000  MagicValue      (R)   0x74726976
@@ -17,8 +17,6 @@
 //!   0x070  Status          (RW)
 //!   0x100  TX data port    (W)   byte appended to tx_buf
 //!   0x108  RX data port    (R)   byte popped from rx_buf (0 if empty)
-
-pub fn register() {}
 
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::mem::{MemAccessSize, MemTarget};

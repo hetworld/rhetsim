@@ -23,7 +23,7 @@ members = [
     "components/bus/rhetsim-bus-pci",
     "components/io/rhetsim-io-dma",
     "components/io/rhetsim-io-mailbox",
-    "components/io/rhetsim-io-virtio",
+    "components/virtio/rhetsim-virtio",
     "components/accel/rhetsim-accel-gpgpu",
     "components/accel/rhetsim-accel-dpu",
     "tools/rhetsim-cli",

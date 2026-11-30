@@ -116,6 +116,17 @@ impl MemAttrs {
     }
 }
 
+/// Guest physical memory access used by device models (DMA).
+///
+/// KVM backends implement this over their guest RAM mapping; component models
+/// implement it over a DRAM `MemTarget`. Addresses are guest physical.
+pub trait GuestMem: Send + Sync {
+    /// Read `len` bytes from guest physical address `addr`.
+    fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>>;
+    /// Write `data` to guest physical address `addr`.
+    fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()>;
+}
+
 /// 可被地址访问的单元 — 必须线程安全，read 不修改可观察状态
 pub trait MemTarget: Send + Sync {
     /// realize 时由 MemBus 分配的唯一 ID
