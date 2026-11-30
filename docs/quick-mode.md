@@ -107,6 +107,9 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   kernel boots through the in-kernel irqchip and PIT.
 - `--boot-timeout <s>` bounds an SMP boot (default 120 s); a guest that powers
   off through ACPI S5 stops earlier.
+- `--max-reboots <n>` rebuilds the VM and reboots the guest up to N times on
+  an ACPI reset (the default 0 ends the run). The console stdin queue and the
+  UART log survive the reboot; disk images are reopened.
 - `--virtio-blk <image>` attaches a raw or qcow2 disk image through a modern
   virtio-pci block device. Raw images are written in place (non-empty, a
   multiple of 512 bytes); qcow2 images are opened read-only and guest writes
@@ -175,8 +178,9 @@ images are accessed in place and qcow2 overlays are persisted, so an ext4
 rootfs on
 `/dev/vda` keeps its writes across runs. There is no PCI hotplug or HPET;
 qcow2 v2/v3 images must be uncompressed, unencrypted and
-self-contained (no backing files). A reboot request stops the run instead of
-re-executing the boot image. x86 KVM tests skip when `/dev/kvm` is
+self-contained (no backing files). With `--max-reboots N` an ACPI reset
+rebuilds the VM and boots the image again (up to N times); otherwise the
+reset ends the run. x86 KVM tests skip when `/dev/kvm` is
 unavailable.
 
 ## Limitations
@@ -197,8 +201,9 @@ unavailable.
   ACPI and a CF8/CFC + MCFG/ECAM PCI host bridge with 64-bit BARs and MSI-X
   virtio devices (INTx fallback through `_PRT`), but not hotplug or HPET. A
   raw or qcow2 ext4 image can be the root
-  filesystem; qcow2 writes go to a `<image>.cow` overlay. ACPI reboot requests
-  end the run instead of restarting the guest. virtio-net supports null,
+  filesystem; qcow2 writes go to a `<image>.cow` overlay. ACPI resets reboot
+  up to `--max-reboots N` times (default 0 ends the run); manifest mode still
+  ends the run. virtio-net supports null,
   loopback, TCP socket and TAP backends; TAP needs `CAP_NET_ADMIN` and the
   socket backend has no authentication or QEMU vnet-header support.
   `/dev/hwrng` requires the guest kernel to load its virtio-rng driver.

@@ -577,6 +577,7 @@ dependencies = [
  "rhetsim-mem-sram",
  "rhetsim-platform",
  "rhetsim-runtime",
+ "rhetsim-virtio-console",
  "serde_json",
  "tracing",
  "tracing-subscriber",

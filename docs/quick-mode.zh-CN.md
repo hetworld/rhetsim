@@ -103,6 +103,8 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   irqchip 和 PIT 启动。
 - `--boot-timeout <秒>` 限制 SMP 启动时长（默认 120s）；通过 ACPI S5 关机的
   客户机会提前结束。
+- `--max-reboots <n>` 在 ACPI reset 时重建 VM 并最多重启 N 次（默认 0 表示
+  结束运行）；console 输入队列和 UART 日志跨重启保留，磁盘镜像会重新打开。
 - `--virtio-blk <镜像>` 通过现代 virtio-pci 挂载 raw 或 qcow2 磁盘镜像。raw
   镜像就地写入（非空、大小为 512 字节的整数倍）；qcow2 镜像以只读方式打开，
   客户机写入进入同目录的 `<镜像>.cow` 覆盖层，可跨多次运行保留。ext4 rootfs
@@ -175,7 +177,8 @@ v2/v3 镜像必须未压缩、未加密且不依赖 backing file。客户机请�
 - x86 KVM 需要宿主机 `/dev/kvm`；当前建模 COM1、传统 PIC/IOAPIC/PIT、ACPI
   以及 CF8/CFC + MCFG/ECAM PCI host bridge、64 位 BAR 和 MSI-X virtio
   设备（INTx 经 `_PRT` 回退），不支持热插拔或 HPET。raw 或 qcow2 ext4 镜像可作为 rootfs，qcow2 写入进入
-  `<镜像>.cow` 覆盖层。ACPI 重启请求会结束本次运行，而不是重新启动客户机。
+  `<镜像>.cow` 覆盖层。ACPI reset 后可用 `--max-reboots N` 重建 VM 并重新
+  引导（默认 0 表示结束运行）；manifest 模式仍会结束运行。
   virtio-net 支持 null、loopback、TCP socket 和 TAP 后端；TAP 需要
   `CAP_NET_ADMIN`，socket 后端没有认证，也不支持 QEMU vnet 头。
   `/dev/hwrng` 需要客户内核加载 virtio-rng 驱动。

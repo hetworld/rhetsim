@@ -136,6 +136,7 @@ pub fn is_quick_flag(arg: &str) -> bool {
             | "--nographic"
             | "--virtio-console"
             | "--virtio-rng"
+            | "--max-reboots"
     )
 }
 
@@ -197,7 +198,8 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
             | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
             | "--mttcg-clock" | "--mttcg-slice" | "--load-addr" | "--entry" | "--stack"
-            | "--max-exits" | "--mode" | "--boot-timeout" | "--virtio-blk" | "--net-backend" => {
+            | "--max-exits" | "--mode" | "--boot-timeout" | "--virtio-blk" | "--net-backend"
+            | "--max-reboots" => {
                 if inline.is_none() {
                     index += 1;
                 }

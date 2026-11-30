@@ -166,6 +166,7 @@ fn print_usage() {
     eprintln!("  -m <size>            Guest memory (default: 64M flat, 512M bzImage)");
     eprintln!("  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)");
     eprintln!("  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)");
+    eprintln!("  --max-reboots <n>    Reboot the guest up to N times on ACPI reset (default: 0)");
     eprintln!("  --virtio-blk <path>  Attach a virtio-blk disk (raw or qcow2; qcow2 writes to <path>.cow)");
     eprintln!("  --virtio-console     Attach a virtio-console device (hvc0, stdin/stdout)");
     eprintln!("  --virtio-rng         Attach a virtio-rng device (/dev/hwrng)");

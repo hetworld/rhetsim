@@ -17,6 +17,7 @@ rhetsim-compat   = { workspace = true }
 rhetsim-cpu-arm  = { path = "../../components/cpu/rhetsim-cpu-arm" }
 rhetsim-cpu-riscv = { path = "../../components/cpu/rhetsim-cpu-riscv" }
 rhetsim-cpu-x86  = { path = "../../components/cpu/rhetsim-cpu-x86", features = ["kvm"] }
+rhetsim-virtio-console = { path = "../../components/char/rhetsim-virtio-console" }
 rhetsim-cpu-mock = { path = "../../components/cpu/rhetsim-cpu-mock" }
 rhetsim-intc-gicv3 = { path = "../../components/intc/rhetsim-intc-gicv3" }
 rhetsim-intc-plic  = { path = "../../components/intc/rhetsim-intc-plic" }

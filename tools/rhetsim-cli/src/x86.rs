@@ -9,7 +9,9 @@
 use crate::quick::QuickConfig;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
 use rhetsim_cpu_x86::{CpuMode, KvmCpu, NetBackendKind, COM1_PORT};
+use rhetsim_virtio_console::{spawn_stdin, ConsoleInput};
 use std::io::Write as IoWrite;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
@@ -203,7 +205,68 @@ fn run_bzimage(
         .append
         .clone()
         .unwrap_or_else(|| DEFAULT_BZIMAGE_CMDLINE.to_string());
+    let max_reboots = crate::parse_opt(args, "--max-reboots", 0);
 
+    // Keep one stdin reader across guest reboots; only the vCPU kicker changes.
+    let (console_input, _stdin_thread) = if args.iter().any(|arg| arg == "--virtio-console") {
+        let input = Arc::new(ConsoleInput::new());
+        let thread = spawn_stdin(Arc::clone(&input));
+        (Some(input), Some(thread))
+    } else {
+        (None, None)
+    };
+
+    let mut sink: Box<dyn IoWrite> = match crate::parse_str_opt(args, "--uart-log") {
+        Some(path) => Box::new(
+            std::fs::File::create(&path)
+                .map_err(|error| format!("create UART log '{path}': {error}"))?,
+        ),
+        None => Box::new(std::io::stdout()),
+    };
+
+    let mut reboots = 0u64;
+    loop {
+        let mut cpu = build_bzimage_cpu(
+            payload,
+            memory,
+            cpu_count,
+            initrd.as_deref(),
+            &cmdline,
+            args,
+            console_input.as_ref(),
+        )?;
+        let reset = if cpu_count > 1 || crate::parse_str_opt(args, "--boot-timeout").is_some() {
+            stream_output_smp(&mut cpu, args, sink.as_mut())?
+        } else {
+            stream_output(&mut cpu, sink.as_mut())?
+        };
+        if !reset {
+            break;
+        }
+        if reboots >= max_reboots {
+            info!(
+                target: "x86-kvm",
+                "guest reset requested but --max-reboots ({max_reboots}) is exhausted"
+            );
+            break;
+        }
+        reboots += 1;
+        info!(target: "x86-kvm", "guest reset: rebooting ({reboots}/{max_reboots})");
+        drop(cpu);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bzimage_cpu(
+    payload: &[u8],
+    memory: usize,
+    cpu_count: usize,
+    initrd: Option<&[u8]>,
+    cmdline: &str,
+    args: &[String],
+    console_input: Option<&Arc<ConsoleInput>>,
+) -> Result<KvmCpu, String> {
     let bzimage = BzImage::parse(payload).map_err(|error| error.to_string())?;
     let mut cpu = if cpu_count > 1 {
         KvmCpu::new_with_irqchip_smp("cpu0", memory, CpuMode::Protected32, cpu_count)
@@ -217,8 +280,8 @@ fn run_bzimage(
         .load(
             &mut cpu,
             &BzImageOptions {
-                cmdline: &cmdline,
-                initrd: initrd.as_deref(),
+                cmdline,
+                initrd,
                 cpu_count,
                 acpi: true,
             },
@@ -230,8 +293,14 @@ fn run_bzimage(
             .map_err(|error| format!("virtio-blk image '{path}': {error}"))?;
     }
     if args.iter().any(|arg| arg == "--virtio-console") {
-        cpu.add_virtio_console()
-            .map_err(|error| error.to_string())?;
+        match console_input {
+            Some(input) => cpu
+                .add_virtio_console_with_input(Arc::clone(input))
+                .map_err(|error| error.to_string())?,
+            None => cpu
+                .add_virtio_console()
+                .map_err(|error| error.to_string())?,
+        }
     }
     if args.iter().any(|arg| arg == "--virtio-rng") {
         cpu.add_virtio_rng().map_err(|error| error.to_string())?;
@@ -264,28 +333,17 @@ fn run_bzimage(
             .map(|(addr, size)| format!("{addr:#x}+{size:#x}"))
             .unwrap_or_else(|| "none".to_string())
     );
-    if cpu_count > 1 || crate::parse_str_opt(args, "--boot-timeout").is_some() {
-        stream_output_smp(&mut cpu, args)?;
-    } else {
-        stream_output(&mut cpu, args)?;
-    }
-    Ok(())
+    Ok(cpu)
 }
 
-/// Stream COM1 output until the guest halts.
+/// Stream COM1 output until the guest halts; returns whether it asked for a
+/// reset (reboot).
 ///
 /// The vCPU stops at every COM1 write so the CLI can drain the console while
 /// the guest boots; with an in-kernel irqchip an idle guest can still block
 /// inside `KVM_RUN`, so batch runs are expected to be bounded externally.
-fn stream_output(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
+fn stream_output(cpu: &mut KvmCpu, sink: &mut dyn IoWrite) -> Result<bool, String> {
     cpu.set_stop_io_port(COM1_PORT);
-    let mut sink: Box<dyn IoWrite> = match crate::parse_str_opt(args, "--uart-log") {
-        Some(path) => Box::new(
-            std::fs::File::create(&path)
-                .map_err(|error| format!("create UART log '{path}': {error}"))?,
-        ),
-        None => Box::new(std::io::stdout()),
-    };
     let mut written = 0usize;
     loop {
         let result = cpu.run();
@@ -301,7 +359,7 @@ fn stream_output(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
             return Err(error.to_string());
         }
         if cpu.halted() {
-            return Ok(());
+            return Ok(cpu.reset_requested());
         }
     }
 }
@@ -310,16 +368,14 @@ fn stream_output(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
 ///
 /// Every vCPU runs on its own host thread; the deadline (default 120 s, set
 /// with `--boot-timeout <seconds>`) bounds the boot because an idle guest
-/// parks in `KVM_RUN` rather than returning `KVM_EXIT_HLT`.
-fn stream_output_smp(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
+/// parks in `KVM_RUN` rather than returning `KVM_EXIT_HLT`. Returns whether
+/// the guest asked for a reset (reboot).
+fn stream_output_smp(
+    cpu: &mut KvmCpu,
+    args: &[String],
+    sink: &mut dyn IoWrite,
+) -> Result<bool, String> {
     let seconds = crate::parse_opt(args, "--boot-timeout", 120).max(1);
-    let mut sink: Box<dyn IoWrite> = match crate::parse_str_opt(args, "--uart-log") {
-        Some(path) => Box::new(
-            std::fs::File::create(&path)
-                .map_err(|error| format!("create UART log '{path}': {error}"))?,
-        ),
-        None => Box::new(std::io::stdout()),
-    };
     let mut write_error = None;
     let result = cpu.run_smp(Duration::from_secs(seconds), &mut |chunk| match sink
         .write_all(chunk)
@@ -341,7 +397,7 @@ fn stream_output_smp(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
             "SMP boot stopped after {seconds}s (guest did not halt)"
         );
     }
-    Ok(())
+    Ok(cpu.reset_requested())
 }
 
 fn write_output(args: &[String], output: &[u8]) -> Result<(), String> {
