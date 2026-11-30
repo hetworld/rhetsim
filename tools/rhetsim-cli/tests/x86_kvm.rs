@@ -434,13 +434,13 @@ cmdline = "console=ttyS0"
     assert_eq!(output.stdout.as_slice(), marker.as_slice());
 }
 
-/// 32-bit protected-mode code that reads the vendor/device ID of 0000:00:01.0
+/// 32-bit protected-mode code that reads the vendor/device ID of 0000:01:00.0
 /// through the legacy CF8/CFC config ports and prints `P` on a match, `F`
 /// otherwise, then exits through the debug port.
 fn pci_enum_payload(expected: u32) -> Vec<u8> {
     let mut code = Vec::new();
-    code.push(0xb8); // mov eax, 0x80000800 (bus 0, dev 1, fn 0, reg 0)
-    code.extend_from_slice(&0x8000_0800u32.to_le_bytes());
+    code.push(0xb8); // mov eax, 0x80010000 (bus 1, dev 0, fn 0, reg 0)
+    code.extend_from_slice(&0x8001_0000u32.to_le_bytes());
     code.extend_from_slice(&[0xba, 0xf8, 0x0c, 0x00, 0x00, 0xef]); // mov edx,0xcf8; out dx,eax
     code.extend_from_slice(&[0xba, 0xfc, 0x0c, 0x00, 0x00, 0xed]); // mov edx,0xcfc; in eax,dx
     code.push(0x3d); // cmp eax, expected vendor/device

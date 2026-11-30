@@ -25,7 +25,7 @@ use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
-use rhetsim_bus_pci::PciHost;
+use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -990,8 +990,14 @@ impl KvmCpu {
             vm: Arc::clone(&self.vm),
         });
         let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
-        let bdf = bus.next_bdf();
-        bus.add_device(Box::new(VirtioPci::new(bdf, backend, mem, msi)));
+        let bdf = bus.next_bdf().ok_or_else(|| {
+            OmniError::InvalidConfig("no free PCIe root port for virtio endpoint".into())
+        })?;
+        let mut device = VirtioPci::new(bdf, backend, mem, msi);
+        // A root port's function index maps 1:1 to its secondary bus; the
+        // DSDT routes that function's INTA to ROOT_PORT_GSI_BASE + function.
+        device.set_interrupt_line(ROOT_PORT_GSI_BASE.wrapping_add(bdf.0 - 1));
+        bus.add_device(Box::new(device))?;
         Ok(())
     }
 

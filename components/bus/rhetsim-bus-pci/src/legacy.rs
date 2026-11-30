@@ -1,18 +1,32 @@
-//! Legacy PCI host bridge (0xCF8/0xCFC configuration access).
+//! Legacy PCI host bridge (0xCF8/0xCFC configuration access) with a minimal
+//! PCIe root complex.
 //!
-//! This is the bus-side half of a PCI machine: 256-byte type-0 config space,
-//! one 32- or 64-bit memory BAR per function, BAR sizing/assignment, ECAM
-//! (MMCONFIG) access and MMIO dispatch. Device models (virtio-pci etc.)
-//! implement [`PciFunction`].
+//! The host bridge exposes up to eight PCIe root ports at `00:1c.0`-`00:1c.7`.
+//! Each root port is a type-1 function with a PCIe capability and a single
+//! secondary bus; endpoints attach behind them (`01:00.0`, `02:00.0`, ...).
+//! Bus 0 also carries the host bridge itself (`00:00.0`). Configuration space
+//! is reachable through both the legacy CF8/CFC ports and the ECAM window.
+//!
+//! Device models (virtio-pci etc.) implement [`PciFunction`]; the root ports
+//! route config and MMIO accesses to the endpoint stored behind each port.
 
-use rhetsim_core::error::OmniError;
+use rhetsim_core::error::{OmniError, OmniResult};
 
 /// Base address of the PCIe ECAM region (bus 0 configuration space).
 pub const ECAM_BASE: u64 = 0xE000_0000;
 /// Number of 1 MiB ECAM bus windows implemented.
-pub const ECAM_BUSES: u64 = 1;
+pub const ECAM_BUSES: u64 = 16;
 /// Size of the ECAM region in bytes.
 pub const ECAM_SIZE: u64 = ECAM_BUSES << 20;
+
+/// Device numbers of the root ports on bus 0. Each is a multiple of four so
+/// an endpoint's INTA# swizzles to the root port's INTA#.
+pub const ROOT_PORT_DEVICES: [u8; 7] = [0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c];
+/// Maximum number of root ports (and therefore endpoints).
+pub const MAX_ROOT_PORTS: usize = ROOT_PORT_DEVICES.len();
+/// First GSI used for root-port INTx routing (matches the DSDT `_PRT`).
+pub const ROOT_PORT_GSI_BASE: u8 = 16;
+const ROOT_PORT_FIRST_BUS: u8 = 1;
 
 /// A PCI function attached to the host bridge.
 pub trait PciFunction: Send {
@@ -154,7 +168,7 @@ impl PciConfig {
             return;
         }
         // BAR1-5 and the read-only identification fields are ignored.
-        if (0x14..0x28).contains(&offset) {
+        if (0x18..0x28).contains(&offset) {
             return;
         }
         for index in 0..size.min(4) {
@@ -188,14 +202,15 @@ impl PciConfig {
     }
 
     fn is_writable(offset: usize) -> bool {
-        matches!(offset, 0x04..=0x05 | 0x3c | 0x40..=0x9f)
+        matches!(offset, 0x04..=0x05 | 0x3c | 0x40..=0xbf)
     }
 }
 
 /// The PCI host bridge: legacy config space, BAR routing and device MMIO.
 pub struct PciHost {
     config_address: u32,
-    devices: Vec<Box<dyn PciFunction>>,
+    host_bridge: HostBridge,
+    root_ports: Vec<RootPort>,
 }
 
 impl Default for PciHost {
@@ -207,30 +222,68 @@ impl Default for PciHost {
 impl PciHost {
     pub fn new() -> Self {
         let config = {
-            let mut config = PciConfig::new(0x8086, 0x1237, 0, 0x0006_0000, 0);
+            // Q35-style host bridge / DRAM controller.
+            let mut config = PciConfig::new(0x8086, 0x29c0, 0, 0x0006_0000, 0);
             config.data_mut()[0x06] |= 0x80; // fast back-to-back capable
             config
         };
         Self {
             config_address: 0,
-            devices: vec![Box::new(HostBridge {
+            host_bridge: HostBridge {
                 bdf: (0, 0, 0),
                 config,
-            })],
+            },
+            root_ports: Vec::new(),
         }
     }
 
-    /// Device number for the next endpoint on bus 0.
-    pub fn next_bdf(&self) -> (u8, u8, u8) {
-        (0, self.devices.len() as u8, 0)
+    /// BDF for the next endpoint, creating a root port if needed.
+    pub fn next_bdf(&mut self) -> Option<(u8, u8, u8)> {
+        if let Some(port) = self.root_ports.iter().find(|port| port.endpoint.is_none()) {
+            return Some((port.secondary(), 0, 0));
+        }
+        if self.root_ports.len() >= MAX_ROOT_PORTS {
+            return None;
+        }
+        let index = self.root_ports.len();
+        let secondary = ROOT_PORT_FIRST_BUS + index as u8;
+        self.root_ports.push(RootPort::new(index, secondary));
+        Some((secondary, 0, 0))
     }
 
-    pub fn add_device(&mut self, device: Box<dyn PciFunction>) {
-        self.devices.push(device);
+    /// Attach an endpoint behind the first free root port.
+    pub fn add_device(&mut self, device: Box<dyn PciFunction>) -> OmniResult<()> {
+        for port in &mut self.root_ports {
+            if port.endpoint.is_none() {
+                port.endpoint = Some(device);
+                return Ok(());
+            }
+        }
+        Err(OmniError::InvalidConfig(
+            "no free PCIe root port for endpoint".into(),
+        ))
     }
 
-    fn device(&mut self, bdf: (u8, u8, u8)) -> Option<&mut Box<dyn PciFunction>> {
-        self.devices.iter_mut().find(|device| device.bdf() == bdf)
+    fn device(&mut self, bdf: (u8, u8, u8)) -> Option<&mut dyn PciFunction> {
+        let (bus, device, function) = bdf;
+        if bus == 0 {
+            if device == 0 && function == 0 {
+                return Some(&mut self.host_bridge);
+            }
+            return self
+                .root_ports
+                .iter_mut()
+                .find(|port| device == port.device && function == 0)
+                .map(|port| port as &mut dyn PciFunction);
+        }
+        self.root_ports
+            .iter_mut()
+            .find(|port| port.secondary() == bus && device == 0 && function == 0)
+            .and_then(|port| {
+                port.endpoint
+                    .as_mut()
+                    .map(|endpoint| &mut **endpoint as &mut dyn PciFunction)
+            })
     }
 
     fn decode_address(&self) -> Option<(u8, u8, u8, usize)> {
@@ -309,10 +362,8 @@ impl PciHost {
             if port < 0xcfc {
                 value = self.config_address;
             } else if let Some((bus, device, function, register)) = self.decode_address() {
-                if bus == 0 {
-                    if let Some(dev) = self.device((bus, device, function)) {
-                        value = dev.config_read(register + (port as usize - 0xcfc), data.len());
-                    }
+                if let Some(dev) = self.device((bus, device, function)) {
+                    value = dev.config_read(register + (port as usize - 0xcfc), data.len());
                 }
             }
             for (index, byte) in data.iter_mut().enumerate() {
@@ -342,10 +393,8 @@ impl PciHost {
                     self.config_address = (self.config_address & mask) | (value << shift);
                 }
             } else if let Some((bus, device, function, register)) = self.decode_address() {
-                if bus == 0 {
-                    if let Some(dev) = self.device((bus, device, function)) {
-                        dev.config_write(register + (port as usize - 0xcfc), data.len(), value);
-                    }
+                if let Some(dev) = self.device((bus, device, function)) {
+                    dev.config_write(register + (port as usize - 0xcfc), data.len(), value);
                 }
             }
             return true;
@@ -357,10 +406,12 @@ impl PciHost {
         if self.ecam_read(addr, data) {
             return true;
         }
-        for device in self.devices.iter_mut() {
-            if let Some((base, size)) = device.bar0() {
-                if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
-                    return device.mmio_read(addr - base, data);
+        for port in &mut self.root_ports {
+            if let Some(endpoint) = port.endpoint.as_mut() {
+                if let Some((base, size)) = endpoint.bar0() {
+                    if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
+                        return endpoint.mmio_read(addr - base, data);
+                    }
                 }
             }
         }
@@ -371,10 +422,12 @@ impl PciHost {
         if self.ecam_write(addr, data) {
             return true;
         }
-        for device in self.devices.iter_mut() {
-            if let Some((base, size)) = device.bar0() {
-                if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
-                    return device.mmio_write(addr - base, data);
+        for port in &mut self.root_ports {
+            if let Some(endpoint) = port.endpoint.as_mut() {
+                if let Some((base, size)) = endpoint.bar0() {
+                    if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
+                        return endpoint.mmio_write(addr - base, data);
+                    }
                 }
             }
         }
@@ -383,8 +436,10 @@ impl PciHost {
 
     /// Poll every function for host-side receive data.
     pub fn poll_rx(&mut self) {
-        for device in self.devices.iter_mut() {
-            device.poll_rx();
+        for port in &mut self.root_ports {
+            if let Some(endpoint) = port.endpoint.as_mut() {
+                endpoint.poll_rx();
+            }
         }
     }
 
@@ -421,6 +476,123 @@ impl PciFunction for HostBridge {
 
     fn mmio_write(&mut self, _offset: u64, _data: &[u8]) -> bool {
         false
+    }
+}
+
+/// A PCIe root port: a type-1 function with a PCIe capability.
+struct RootPort {
+    index: usize,
+    device: u8,
+    config: BridgeConfig,
+    endpoint: Option<Box<dyn PciFunction>>,
+}
+
+impl RootPort {
+    fn new(index: usize, secondary: u8) -> Self {
+        Self {
+            index,
+            device: ROOT_PORT_DEVICES[index],
+            config: BridgeConfig::new(index, secondary),
+            endpoint: None,
+        }
+    }
+
+    fn secondary(&self) -> u8 {
+        self.config.data[0x19]
+    }
+}
+
+impl PciFunction for RootPort {
+    fn bdf(&self) -> (u8, u8, u8) {
+        (0, self.device, 0)
+    }
+
+    fn config_read(&mut self, offset: usize, size: usize) -> u32 {
+        self.config.read(offset, size)
+    }
+
+    fn config_write(&mut self, offset: usize, size: usize, value: u32) {
+        self.config.write(offset, size, value);
+    }
+
+    fn bar0(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn mmio_read(&mut self, _offset: u64, _data: &mut [u8]) -> bool {
+        false
+    }
+
+    fn mmio_write(&mut self, _offset: u64, _data: &[u8]) -> bool {
+        false
+    }
+}
+
+struct BridgeConfig {
+    data: [u8; 256],
+}
+
+impl BridgeConfig {
+    fn new(index: usize, secondary: u8) -> Self {
+        let mut data = [0u8; 256];
+        data[0x00..0x02].copy_from_slice(&0x8086u16.to_le_bytes());
+        data[0x02..0x04].copy_from_slice(&(0x2940u16 + 2 * index as u16).to_le_bytes());
+        data[0x08] = 0x02; // revision
+        data[0x09..0x0c].copy_from_slice(&[0x00, 0x04, 0x06]); // PCI-to-PCI bridge
+        data[0x0e] = 0x01; // header type 1
+        data[0x06] = 0x10; // status: capabilities list
+        data[0x18] = 0; // primary bus
+        data[0x19] = secondary;
+        data[0x1a] = secondary; // subordinate bus
+        data[0x34] = 0x40; // capability pointer
+        data[0x3c] = ROOT_PORT_GSI_BASE.wrapping_add(index as u8);
+        data[0x3d] = 0x01; // INTA#
+
+        // PCIe capability: version 2, root port.
+        data[0x40] = 0x10;
+        data[0x41] = 0x00;
+        data[0x42] = 0x42; // version 2 | root port << 4
+        data[0x44..0x48].copy_from_slice(&0u32.to_le_bytes()); // device caps
+        let link_caps = 0x12u32 | ((index as u32 + 1) << 24); // 5 GT/s, x1
+        data[0x4c..0x50].copy_from_slice(&link_caps.to_le_bytes());
+        // Link status: speed 2 (5 GT/s), width 1, DLL link active.
+        data[0x52..0x54].copy_from_slice(&0x2012u16.to_le_bytes());
+        Self { data }
+    }
+
+    fn read(&self, offset: usize, size: usize) -> u32 {
+        let mut value = 0u32;
+        for index in 0..size.min(4) {
+            value |= u32::from(self.data.get(offset + index).copied().unwrap_or(0)) << (8 * index);
+        }
+        value
+    }
+
+    fn write(&mut self, offset: usize, size: usize, value: u32) {
+        for index in 0..size.min(4) {
+            let byte_offset = offset + index;
+            if Self::is_writable(byte_offset) {
+                self.data[byte_offset] = ((value >> (8 * index)) & 0xff) as u8;
+            }
+        }
+    }
+
+    fn is_writable(offset: usize) -> bool {
+        matches!(
+            offset,
+            0x04..=0x05
+                | 0x19
+                | 0x1a
+                | 0x1c..=0x1f
+                | 0x20..=0x2b
+                | 0x3c
+                | 0x3e..=0x3f
+                | 0x48..=0x49
+                | 0x50..=0x51
+                | 0x58..=0x59
+                | 0x5c..=0x5d
+                | 0x60..=0x63
+        )
     }
 }
 
@@ -472,5 +644,104 @@ mod tests {
         assert_eq!(command, [0x02, 0x00]);
         let mut outside = [0u8; 4];
         assert!(!host.ecam_read(ECAM_BASE + ECAM_SIZE, &mut outside));
+    }
+
+    struct TestEndpoint {
+        bdf: (u8, u8, u8),
+        config: PciConfig,
+    }
+
+    impl TestEndpoint {
+        fn new(bdf: (u8, u8, u8)) -> Self {
+            Self {
+                bdf,
+                config: PciConfig::new(0x1234, 0x5678, 0, 0x020000, 0x1000),
+            }
+        }
+    }
+
+    impl PciFunction for TestEndpoint {
+        fn bdf(&self) -> (u8, u8, u8) {
+            self.bdf
+        }
+
+        fn config_read(&mut self, offset: usize, size: usize) -> u32 {
+            self.config.read(offset, size)
+        }
+
+        fn config_write(&mut self, offset: usize, size: usize, value: u32) {
+            self.config.write(offset, size, value);
+        }
+
+        fn bar0(&self) -> Option<(u64, u64)> {
+            let base = self.config.bar0_base();
+            (base != 0).then_some((base, 0x1000))
+        }
+
+        fn mmio_read(&mut self, _offset: u64, _data: &mut [u8]) -> bool {
+            false
+        }
+
+        fn mmio_write(&mut self, _offset: u64, _data: &[u8]) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn root_port_config_and_endpoint_routing() {
+        let mut host = PciHost::new();
+        let bdf = host.next_bdf().expect("first root port");
+        assert_eq!(bdf, (1, 0, 0));
+        host.add_device(Box::new(TestEndpoint::new(bdf))).unwrap();
+
+        // Root port at 00:1c.0.
+        let root_port = ECAM_BASE + (u64::from(ROOT_PORT_DEVICES[0]) << 15);
+        let mut data = [0u8; 4];
+        assert!(host.ecam_read(root_port, &mut data));
+        assert_eq!(u32::from_le_bytes(data) & 0xffff, 0x8086);
+        let mut header = [0u8; 2];
+        assert!(host.ecam_read(root_port + 0x0e, &mut header));
+        assert_eq!(header[0], 0x01);
+        assert!(host.ecam_read(root_port + 0x18, &mut header));
+        assert_eq!(header[0], 0x00); // primary bus
+        assert_eq!(header[1], 0x01); // secondary bus
+        let mut cap = [0u8; 8];
+        assert!(host.ecam_read(root_port + 0x40, &mut cap));
+        assert_eq!(cap[0], 0x10); // PCIe capability
+        assert_eq!(cap[2], 0x42); // version 2, root port
+        let mut link = [0u8; 2];
+        assert!(host.ecam_read(root_port + 0x52, &mut link));
+        assert_eq!(u16::from_le_bytes(link), 0x2012);
+
+        // Endpoint behind the port at 01:00.0.
+        let endpoint = ECAM_BASE + (1 << 20);
+        let mut id = [0u8; 4];
+        assert!(host.ecam_read(endpoint, &mut id));
+        assert_eq!(u32::from_le_bytes(id), 0x5678_1234);
+
+        // Bus numbers are writable; routing follows the bridge.
+        assert!(host.ecam_write(root_port + 0x19, &[0x03]));
+        let endpoint_bus3 = ECAM_BASE + (3 << 20);
+        assert!(host.ecam_read(endpoint_bus3, &mut id));
+        assert_eq!(u32::from_le_bytes(id), 0x5678_1234);
+        assert!(host.ecam_write(root_port + 0x19, &[0x01]));
+
+        assert_eq!(host.next_bdf(), Some((2, 0, 0)));
+    }
+
+    #[test]
+    fn bridge_windows_are_writable() {
+        let mut host = PciHost::new();
+        let bdf = host.next_bdf().unwrap();
+        host.add_device(Box::new(TestEndpoint::new(bdf))).unwrap();
+        let root_port = ECAM_BASE + (u64::from(ROOT_PORT_DEVICES[0]) << 15);
+        assert!(host.ecam_write(root_port + 0x20, &[0x01, 0x00]));
+        assert!(host.ecam_write(root_port + 0x22, &[0x02, 0x00]));
+        let mut base = [0u8; 2];
+        assert!(host.ecam_read(root_port + 0x20, &mut base));
+        assert_eq!(base, [0x01, 0x00]);
+        let mut limit = [0u8; 2];
+        assert!(host.ecam_read(root_port + 0x22, &mut limit));
+        assert_eq!(limit, [0x02, 0x00]);
     }
 }

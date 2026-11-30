@@ -153,7 +153,13 @@ impl VirtioPci {
             vendor_cap(data, 0x50, 0x60, 1, COMMON_OFFSET, 0x38);
             notify_cap(data, 0x60, 0x74);
             vendor_cap(data, 0x74, 0x84, 3, ISR_OFFSET, 1);
-            vendor_cap(data, 0x84, 0x00, 4, DEVICE_OFFSET, 0x100);
+            vendor_cap(data, 0x84, 0xa0, 4, DEVICE_OFFSET, 0x100);
+            // PCIe capability: version 2, endpoint, link up at 5 GT/s x1.
+            data[0xa0] = 0x10;
+            data[0xa1] = 0x00;
+            data[0xa2] = 0x02;
+            data[0xac..0xb0].copy_from_slice(&0x12u32.to_le_bytes());
+            data[0xb2..0xb4].copy_from_slice(&0x2012u16.to_le_bytes());
         }
         let num_queues = backend.num_queues();
         Self {
@@ -175,6 +181,11 @@ impl VirtioPci {
             msix_table: [MsixEntry::default(); MSIX_TABLE_ENTRIES],
             intx_line: None,
         }
+    }
+
+    /// Set the legacy INTx Interrupt Line register (the `_PRT` GSI).
+    pub fn set_interrupt_line(&mut self, line: u8) {
+        self.config.data_mut()[0x3c] = line;
     }
 
     fn reset_device(&mut self) {
@@ -708,7 +719,7 @@ mod tests {
     #[test]
     fn pci_config_scan_finds_virtio_function() {
         let mut bus = PciHost::new();
-        let bdf = bus.next_bdf();
+        let bdf = bus.next_bdf().unwrap();
         let mem: Arc<dyn GuestMem> = Arc::new(TestMem::new(0x1000));
         let msi: Arc<dyn MsiSender> = Arc::new(NoMsi);
         bus.add_device(Box::new(VirtioPci::new(
@@ -716,8 +727,9 @@ mod tests {
             Box::new(TestBackend),
             mem,
             msi,
-        )));
-        assert!(bus.io_write(0xcf8, &0x8000_0800u32.to_le_bytes()));
+        )))
+        .unwrap();
+        assert!(bus.io_write(0xcf8, &0x8001_0000u32.to_le_bytes()));
         let mut data = [0u8; 4];
         assert!(bus.io_read(0xcfc, &mut data));
         assert_eq!(u32::from_le_bytes(data), 0x1042_1af4);
