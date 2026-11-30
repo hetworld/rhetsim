@@ -20,7 +20,7 @@ members = [
     "components/memory/rhetsim-mem-sram",
     "components/memory/rhetsim-mem-gddr",
     "components/io/rhetsim-io-uart",
-    "components/io/rhetsim-io-pcie",
+    "components/bus/rhetsim-bus-pci",
     "components/io/rhetsim-io-dma",
     "components/io/rhetsim-io-mailbox",
     "components/io/rhetsim-io-virtio",

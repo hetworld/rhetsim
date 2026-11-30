@@ -12,6 +12,10 @@
 
 pub fn register() {}
 
+pub mod legacy;
+
+pub use legacy::{PciConfig, PciFunction, PciHost};
+
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};

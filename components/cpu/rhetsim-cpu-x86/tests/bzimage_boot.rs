@@ -222,12 +222,14 @@ fn acpi_tables_are_valid() {
     assert_eq!(fadt[0x80], 0x06); // RESET_VALUE
     assert_eq!(fadt.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
 
-    let dsdt = cpu.read_guest(0x000e_0400, 52).unwrap();
+    let dsdt = cpu.read_guest(0x000e_0400, 132).unwrap();
     assert_eq!(&dsdt[0..4], b"DSDT");
-    assert_eq!(u32::from_le_bytes(dsdt[4..8].try_into().unwrap()), 52);
+    assert_eq!(u32::from_le_bytes(dsdt[4..8].try_into().unwrap()), 132);
     assert!(dsdt[36..].windows(4).any(|name| name == b"_S5_"));
+    assert!(dsdt[36..].windows(4).any(|name| name == b"PCI0"));
+    let end = dsdt.len();
     assert_eq!(
-        &dsdt[42..52],
+        &dsdt[end - 10..],
         &[0x08, 0x5f, 0x53, 0x35, 0x5f, 0x12, 0x04, 0x02, 0x00, 0x00]
     );
 }

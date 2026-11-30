@@ -1,5 +1,5 @@
 [package]
-name = "rhetsim-io-pcie"
+name = "rhetsim-bus-pci"
 version = "0.1.0"
 edition = "2021"
 

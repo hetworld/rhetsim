@@ -14,10 +14,10 @@
 //!   5. Reads back both values and stores to DRAM results area
 //!   6. ECALL to halt
 
+use rhetsim_bus_pci::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_cpu_riscv::RiscvCpu;
-use rhetsim_io_pcie::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_mem_dram::Dram;
 use std::sync::Arc;
 

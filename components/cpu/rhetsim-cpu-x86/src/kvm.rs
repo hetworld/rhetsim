@@ -25,6 +25,7 @@ use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
+use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -89,7 +90,7 @@ fn kvm_err(context: &str, err: impl std::fmt::Display) -> OmniError {
 }
 
 /// Page-aligned, zeroed guest RAM backing one KVM memory slot.
-struct GuestMemory {
+pub(crate) struct GuestMemory {
     /// Stored as `usize` so the owner can be `Send + Sync` without a manual
     /// unsafe impl; the allocation itself is still owned and freed in `Drop`.
     ptr: usize,
@@ -98,7 +99,7 @@ struct GuestMemory {
 }
 
 impl GuestMemory {
-    fn new(size: usize) -> OmniResult<Self> {
+    pub(crate) fn new(size: usize) -> OmniResult<Self> {
         let size = size.max(PAGE_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
         let layout = Layout::from_size_align(size, PAGE_SIZE)
             .map_err(|e| OmniError::InvalidConfig(format!("guest memory layout: {e}")))?;
@@ -120,11 +121,11 @@ impl GuestMemory {
         self.ptr as *mut u8
     }
 
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.size
     }
 
-    fn write(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
+    pub(crate) fn write(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
         let addr = usize::try_from(addr).map_err(|_| {
             OmniError::InvalidConfig(format!("guest address {addr:#x} does not fit host usize"))
         })?;
@@ -145,7 +146,7 @@ impl GuestMemory {
         Ok(())
     }
 
-    fn read(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+    pub(crate) fn read(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
         let addr = usize::try_from(addr).map_err(|_| {
             OmniError::InvalidConfig(format!("guest address {addr:#x} does not fit host usize"))
         })?;
@@ -175,11 +176,13 @@ impl Drop for GuestMemory {
     }
 }
 
+
 /// State shared by the per-vCPU threads of an SMP VM.
 struct SmpShared {
     vm: Arc<VmFd>,
     uart: Arc<Mutex<Serial8250>>,
     bus: Option<Arc<MemBus>>,
+    pci: Arc<Mutex<PciHost>>,
     irqchip: bool,
     io_exit_port: Option<u16>,
     acpi_enabled: Arc<AtomicBool>,
@@ -253,7 +256,18 @@ fn smp_pm_read(acpi_enabled: &AtomicBool, pm_start: Instant, port: u16, data: &m
     true
 }
 
-fn smp_mmio_read(bus: &Option<Arc<MemBus>>, addr: u64, data: &mut [u8]) -> OmniResult<()> {
+fn smp_mmio_read(
+    pci: &Arc<Mutex<PciHost>>,
+    bus: &Option<Arc<MemBus>>,
+    addr: u64,
+    data: &mut [u8],
+) -> OmniResult<()> {
+    {
+        let mut pci = pci.lock().map_err(|_| PciHost::lock_error())?;
+        if pci.mmio_read(addr, data) {
+            return Ok(());
+        }
+    }
     let bus = bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
     let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
     let value = bus.read(addr, size, MMIO_INITIATOR)?;
@@ -261,7 +275,18 @@ fn smp_mmio_read(bus: &Option<Arc<MemBus>>, addr: u64, data: &mut [u8]) -> OmniR
     Ok(())
 }
 
-fn smp_mmio_write(bus: &Option<Arc<MemBus>>, addr: u64, data: &[u8]) -> OmniResult<()> {
+fn smp_mmio_write(
+    pci: &Arc<Mutex<PciHost>>,
+    bus: &Option<Arc<MemBus>>,
+    addr: u64,
+    data: &[u8],
+) -> OmniResult<()> {
+    {
+        let mut pci = pci.lock().map_err(|_| PciHost::lock_error())?;
+        if pci.mmio_write(addr, data) {
+            return Ok(());
+        }
+    }
     let bus = bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
     let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
     let mut bytes = [0u8; 8];
@@ -332,6 +357,16 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
         vcpu.set_kvm_immediate_exit(0);
         match vcpu.run() {
             Ok(VcpuExit::IoOut(port, data)) => {
+                let pci_handled = match shared.pci.lock() {
+                    Ok(mut pci) => pci.io_write(port, data),
+                    Err(_) => {
+                        set_smp_error(&shared, PciHost::lock_error().to_string());
+                        break;
+                    }
+                };
+                if pci_handled {
+                    continue;
+                }
                 if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
                     let offset = (port - COM1_PORT) as u8;
                     let asserted = match shared.uart.lock() {
@@ -372,6 +407,16 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                 }
             }
             Ok(VcpuExit::IoIn(port, data)) => {
+                let pci_handled = match shared.pci.lock() {
+                    Ok(mut pci) => pci.io_read(port, data),
+                    Err(_) => {
+                        set_smp_error(&shared, PciHost::lock_error().to_string());
+                        break;
+                    }
+                };
+                if pci_handled {
+                    continue;
+                }
                 if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
                     let offset = (port - COM1_PORT) as u8;
                     let asserted = match shared.uart.lock() {
@@ -397,13 +442,13 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                 }
             }
             Ok(VcpuExit::MmioRead(addr, data)) => {
-                if let Err(error) = smp_mmio_read(&shared.bus, addr, data) {
+                if let Err(error) = smp_mmio_read(&shared.pci, &shared.bus, addr, data) {
                     set_smp_error(&shared, error.to_string());
                     break;
                 }
             }
             Ok(VcpuExit::MmioWrite(addr, data)) => {
-                if let Err(error) = smp_mmio_write(&shared.bus, addr, data) {
+                if let Err(error) = smp_mmio_write(&shared.pci, &shared.bus, addr, data) {
                     set_smp_error(&shared, error.to_string());
                     break;
                 }
@@ -557,6 +602,8 @@ pub struct KvmCpu {
     mode: CpuMode,
     /// Optional device bus for MMIO exits.
     bus: Option<Arc<MemBus>>,
+    /// PCI host bridge and virtio-pci devices.
+    pci: Arc<Mutex<PciHost>>,
     /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
     irqchip: bool,
     /// In-kernel PIT is available.
@@ -713,6 +760,7 @@ impl KvmCpu {
             console: false,
             mode,
             bus: None,
+            pci: Arc::new(Mutex::new(PciHost::new())),
             irqchip,
             pit,
             io_exit_port: None,
@@ -1067,6 +1115,13 @@ impl KvmCpu {
             };
             match exit {
                 VcpuExit::IoOut(port, data) => {
+                    let pci_handled = {
+                        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+                        pci.io_write(port, data)
+                    };
+                    if pci_handled {
+                        continue;
+                    }
                     if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
                         let offset = (port - COM1_PORT) as u8;
                         {
@@ -1102,6 +1157,13 @@ impl KvmCpu {
                     }
                 }
                 VcpuExit::IoIn(port, data) => {
+                    let pci_handled = {
+                        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+                        pci.io_read(port, data)
+                    };
+                    if pci_handled {
+                        continue;
+                    }
                     if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
                         let offset = (port - COM1_PORT) as u8;
                         {
@@ -1166,6 +1228,7 @@ impl KvmCpu {
             vm: Arc::clone(&self.vm),
             uart: Arc::clone(&self.uart),
             bus: self.bus.clone(),
+            pci: Arc::clone(&self.pci),
             irqchip: self.irqchip,
             io_exit_port: self.io_exit_port,
             acpi_enabled: Arc::clone(&self.acpi_enabled),
@@ -1338,6 +1401,12 @@ impl KvmCpu {
     }
 
     fn mmio_read(&self, addr: u64, data: &mut [u8]) -> OmniResult<()> {
+        {
+            let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+            if pci.mmio_read(addr, data) {
+                return Ok(());
+            }
+        }
         let bus = self.bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
         let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
         let value = bus.read(addr, size, MMIO_INITIATOR)?;
@@ -1346,6 +1415,12 @@ impl KvmCpu {
     }
 
     fn mmio_write(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
+        {
+            let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+            if pci.mmio_write(addr, data) {
+                return Ok(());
+            }
+        }
         let bus = self.bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
         let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
         let mut bytes = [0u8; 8];

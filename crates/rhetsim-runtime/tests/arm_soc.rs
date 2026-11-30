@@ -25,7 +25,7 @@ use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_cpu_arm::cpu::ArmCpu;
 use rhetsim_intc_gicv3::Gicv3;
 use rhetsim_io_dma::DmaEngine;
-use rhetsim_io_pcie::{Bdf, PcieEndpoint, PcieRootComplex};
+use rhetsim_bus_pci::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_io_uart::Uart;
 use rhetsim_io_virtio::VirtioConsole;
 use rhetsim_mem_dram::Dram;
