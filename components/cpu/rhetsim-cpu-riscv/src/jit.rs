@@ -11,7 +11,9 @@ use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
 use crate::decode::{decode, decode_compressed, Instruction};
@@ -240,6 +242,74 @@ struct TbKey {
     satp: u64,
 }
 
+/// Cold-visit counter or compiled block, kept in a single map so a fast-cache
+/// miss needs one lookup instead of two.
+enum BlockEntry {
+    Cold(u32),
+    Compiled(TranslationBlock),
+}
+
+/// Small FxHash-style hasher for the TB map. The keys are guest PCs and a
+/// few scalar fields; SipHash is far more expensive than the lookup warrants.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+    fn add(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add(u64::from_le_bytes(*chunk));
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(value as u64);
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.add(value as u64);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(value as u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type BlockMap = HashMap<TbKey, BlockEntry, BuildHasherDefault<FxHasher>>;
+
+enum TbStep {
+    Hit(TranslationBlock),
+    Compile,
+    Skip,
+}
+
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 struct TranslationBlock {
@@ -270,7 +340,7 @@ fn tb_cache_index(key: &TbKey) -> usize {
 
 pub struct JitEngine {
     module: JITModule,
-    tb_cache: HashMap<TbKey, TranslationBlock>,
+    blocks: BlockMap,
     fast_tb_cache: Vec<Option<FastTbEntry>>,
     fast_hits: u64,
     fast_misses: u64,
@@ -294,8 +364,6 @@ pub struct JitEngine {
     /// Executions a block start must see before it is compiled. `1` keeps the
     /// old compile-on-first-execution behavior.
     hot_threshold: u32,
-    /// Visit counters for block starts that have not been compiled yet.
-    cold_counts: HashMap<TbKey, u32>,
     /// Executions that ran in the interpreter because the block was still cold.
     tier_skips: u64,
     compressed: bool,
@@ -454,7 +522,7 @@ impl JitEngine {
 
         JitEngine {
             module,
-            tb_cache: HashMap::new(),
+            blocks: BlockMap::default(),
             fast_tb_cache: vec![None; FAST_TB_CACHE_SIZE],
             fast_hits: 0,
             fast_misses: 0,
@@ -475,7 +543,6 @@ impl JitEngine {
             invalidations: 0,
             fallbacks: 0,
             hot_threshold: hot_threshold_from_env(),
-            cold_counts: HashMap::new(),
             tier_skips: 0,
             compressed: cpu_type.has_compressed(),
         }
@@ -506,7 +573,9 @@ impl JitEngine {
 
     pub fn set_hot_threshold(&mut self, threshold: u32) {
         self.hot_threshold = threshold;
-        self.cold_counts.clear();
+        // Restart tiering counters but keep already-compiled blocks.
+        self.blocks
+            .retain(|_, entry| matches!(entry, BlockEntry::Compiled(_)));
     }
 
     /// Number of block-compilation attempts that had to fall back to the
@@ -517,9 +586,8 @@ impl JitEngine {
 
     pub fn invalidate_all(&mut self) {
         self.invalidations += 1;
-        self.tb_cache.clear();
+        self.blocks.clear();
         self.fast_tb_cache.fill(None);
-        self.cold_counts.clear();
     }
 
     pub fn execute(
@@ -544,26 +612,48 @@ impl JitEngine {
             }
             _ => {
                 self.fast_misses += 1;
-                match self.tb_cache.get(&key).copied() {
-                    Some(tb) => {
+                // One map lookup decides hit/cold/vacant; compiling needs the
+                // map borrow to end first.
+                let step = match self.blocks.entry(key) {
+                    Entry::Occupied(mut occupied) => match occupied.get() {
+                        BlockEntry::Compiled(tb) => TbStep::Hit(*tb),
+                        BlockEntry::Cold(count) => {
+                            let next = count.saturating_add(1);
+                            if next < self.hot_threshold {
+                                occupied.insert(BlockEntry::Cold(next));
+                                TbStep::Skip
+                            } else {
+                                occupied.remove();
+                                TbStep::Compile
+                            }
+                        }
+                    },
+                    Entry::Vacant(vacant) => {
+                        if self.hot_threshold > 1 {
+                            vacant.insert(BlockEntry::Cold(1));
+                            TbStep::Skip
+                        } else {
+                            TbStep::Compile
+                        }
+                    }
+                };
+                match step {
+                    TbStep::Hit(tb) => {
                         self.fast_tb_cache[index] = Some(FastTbEntry { key, tb });
                         tb
                     }
-                    None => {
-                        let count = self.cold_counts.entry(key).or_insert(0);
-                        *count = count.saturating_add(1);
-                        if *count < self.hot_threshold {
-                            self.tier_skips += 1;
-                            return false;
-                        }
-                        self.cold_counts.remove(&key);
+                    TbStep::Skip => {
+                        self.tier_skips += 1;
+                        return false;
+                    }
+                    TbStep::Compile => {
                         let started = Instant::now();
                         let compiled = self.compile_block(state.pc, fetch_fn);
                         self.compile_ns += started.elapsed().as_nanos() as u64;
                         match compiled {
                             Some(tb) => {
                                 self.compiles += 1;
-                                self.tb_cache.insert(key, tb);
+                                self.blocks.insert(key, BlockEntry::Compiled(tb));
                                 self.fast_tb_cache[index] = Some(FastTbEntry { key, tb });
                                 tb
                             }
