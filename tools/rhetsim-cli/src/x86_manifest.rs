@@ -130,9 +130,26 @@ fn create_bzimage(
         cpu.add_virtio_blk(disk)
             .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
     }
-    if config_bool(&desc.config, &["virtio_net", "net"]).unwrap_or(false) {
-        cpu.add_virtio_net()
+    let net_setting = config_str(&desc.config, &["virtio_net"]);
+    let net_enabled =
+        config_bool(&desc.config, &["virtio_net", "net"]).unwrap_or(false) || net_setting.is_some();
+    if net_enabled {
+        let backend = config_str(&desc.config, &["net_backend"])
+            .or_else(|| net_setting.filter(|value| *value != "true"))
+            .unwrap_or("null");
+        let kind = rhetsim_cpu_x86::NetBackendKind::parse(backend).ok_or_else(|| {
+            format!(
+                "x86 CPU '{}': unknown net backend '{backend}' (expected null or loopback)",
+                desc.id
+            )
+        })?;
+        cpu.add_virtio_net_with_backend(kind)
             .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    } else if config_str(&desc.config, &["net_backend"]).is_some() {
+        return Err(format!(
+            "x86 CPU '{}': config.net_backend requires config.virtio_net",
+            desc.id
+        ));
     }
 
     let console = config_bool(&desc.config, &["console"]).unwrap_or(true);

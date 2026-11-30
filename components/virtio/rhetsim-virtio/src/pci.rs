@@ -47,7 +47,17 @@ pub trait VirtioBackend: Send {
     fn handles_queue(&self, _queue: u16) -> bool {
         true
     }
-    fn handle(&mut self, queue: u16, chain: &[VirtioDesc], mem: &dyn GuestMem) -> OmniResult<u32>;
+    /// Process one available descriptor chain.
+    ///
+    /// `Some(len)` consumes the chain and reports the number of bytes written
+    /// to the used ring; `None` leaves it available (for example an RX queue
+    /// with no packet ready).
+    fn handle(
+        &mut self,
+        queue: u16,
+        chain: &[VirtioDesc],
+        mem: &dyn GuestMem,
+    ) -> OmniResult<Option<u32>>;
     fn reset(&mut self);
 }
 
@@ -299,10 +309,11 @@ impl VirtioPci {
                 Ok(chain) => chain,
                 Err(_) => break,
             };
-            let used_len = self
-                .backend
-                .handle(index, &chain, self.mem.as_ref())
-                .unwrap_or(0);
+            let used_len = match self.backend.handle(index, &chain, self.mem.as_ref()) {
+                Ok(Some(len)) => len,
+                Ok(None) => break,
+                Err(_) => break,
+            };
             let used_idx = match read_u16(self.mem.as_ref(), used + 2) {
                 Ok(value) => value,
                 Err(_) => break,
@@ -458,6 +469,13 @@ impl PciFunction for VirtioPci {
         if (NOTIFY_OFFSET..ISR_OFFSET).contains(&offset) {
             let queue = ((offset - NOTIFY_OFFSET) / 4) as u16;
             self.process_queue(queue);
+            // A device may have produced a packet for another queue as a side
+            // effect (virtio-net loopback does this on TX); poll the others.
+            for other in 0..self.queues.len() as u16 {
+                if other != queue {
+                    self.process_queue(other);
+                }
+            }
             return true;
         }
         if (MSIX_TABLE_OFFSET..MSIX_PBA_OFFSET).contains(&offset) {
@@ -613,8 +631,8 @@ mod tests {
             _queue: u16,
             _chain: &[VirtioDesc],
             _mem: &dyn GuestMem,
-        ) -> OmniResult<u32> {
-            Ok(0)
+        ) -> OmniResult<Option<u32>> {
+            Ok(Some(0))
         }
 
         fn reset(&mut self) {}

@@ -13,5 +13,7 @@ pub use kvm::{
     long_mode_reserved_start, CpuMode, KvmCpu, COM1_PORT, GDT_ADDR, GDT_SIZE,
     LONG_MODE_PAGE_TABLES_SIZE,
 };
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+pub use rhetsim_virtio_net::NetBackendKind;
 
 pub fn register() {}

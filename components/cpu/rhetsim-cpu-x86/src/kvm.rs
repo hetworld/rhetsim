@@ -34,7 +34,7 @@ use rhetsim_core::mem::{GuestMem, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_virtio::VirtioPci;
 use rhetsim_virtio_blk::VirtioBlk;
-use rhetsim_virtio_net::VirtioNet;
+use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -853,9 +853,13 @@ impl KvmCpu {
         Ok(())
     }
 
-    /// Attach a virtio-net device. TX packets are dropped and no RX packets
-    /// are produced, which is enough for driver/stack probing and tests.
+    /// Attach a virtio-net device whose backend drops all traffic.
     pub fn add_virtio_net(&mut self) -> OmniResult<()> {
+        self.add_virtio_net_with_backend(NetBackendKind::Null)
+    }
+
+    /// Attach a virtio-net device with the selected packet backend.
+    pub fn add_virtio_net_with_backend(&mut self, kind: NetBackendKind) -> OmniResult<()> {
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
@@ -864,7 +868,10 @@ impl KvmCpu {
         let bdf = bus.next_bdf();
         bus.add_device(Box::new(VirtioPci::new(
             bdf,
-            Box::new(VirtioNet::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])),
+            Box::new(VirtioNet::with_kind(
+                [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+                kind,
+            )),
             mem,
             msi,
         )));

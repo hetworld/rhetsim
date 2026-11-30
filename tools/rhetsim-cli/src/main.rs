@@ -167,7 +167,8 @@ fn print_usage() {
     eprintln!("  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)");
     eprintln!("  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)");
     eprintln!("  --virtio-blk <path>  Attach a virtio-blk disk (raw image)");
-    eprintln!("  --virtio-net         Attach a virtio-net NIC (TX is dropped)");
+    eprintln!("  --virtio-net         Attach a virtio-net NIC");
+    eprintln!("  --net-backend <name> virtio-net backend: null (default) or loopback");
     eprintln!("  --mode <mode>        Flat payload mode: real16 (default), protected32, long64");
     eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
     eprintln!("  --entry <hex>        Entry address (default: load address)");
@@ -183,6 +184,7 @@ fn print_usage() {
     eprintln!("  config.acpi          Install ACPI tables (default: on for bzImage)");
     eprintln!("  config.virtio_blk    Raw disk image for a virtio-blk device (alias: disk)");
     eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
+    eprintln!("  config.net_backend   virtio-net backend: null or loopback");
     eprintln!("  config.console       Mirror COM1 to stdout (default: on)");
     eprintln!("  bzImage manifests default to --time 10000000000 --quantum 100000000");
 }

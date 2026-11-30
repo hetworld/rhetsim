@@ -8,7 +8,7 @@
 
 use crate::quick::QuickConfig;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
-use rhetsim_cpu_x86::{CpuMode, KvmCpu, COM1_PORT};
+use rhetsim_cpu_x86::{CpuMode, KvmCpu, NetBackendKind, COM1_PORT};
 use std::io::Write as IoWrite;
 use std::time::Duration;
 use tracing::info;
@@ -231,8 +231,21 @@ fn run_bzimage(
         cpu.add_virtio_blk(disk)
             .map_err(|error| error.to_string())?;
     }
+    let net_backend = crate::parse_str_opt(args, "--net-backend");
     if args.iter().any(|arg| arg == "--virtio-net") {
-        cpu.add_virtio_net().map_err(|error| error.to_string())?;
+        let kind = match net_backend.as_deref() {
+            None | Some("null") => NetBackendKind::Null,
+            Some("loopback") => NetBackendKind::Loopback,
+            Some(other) => {
+                return Err(format!(
+                    "unknown --net-backend '{other}' (expected null or loopback)"
+                ))
+            }
+        };
+        cpu.add_virtio_net_with_backend(kind)
+            .map_err(|error| error.to_string())?;
+    } else if net_backend.is_some() {
+        return Err("--net-backend requires --virtio-net".to_string());
     }
 
     info!(

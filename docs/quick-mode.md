@@ -108,8 +108,9 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
 - `--boot-timeout <s>` bounds an SMP boot (default 120 s); a guest that powers
   off through ACPI S5 stops earlier.
 - `--virtio-blk <image>` attaches a raw disk image through a modern
-  virtio-pci block device; `--virtio-net` attaches a virtio-net NIC (TX is
-  dropped, no RX backend yet).
+  virtio-pci block device; `--virtio-net` attaches a virtio-net NIC.
+  `--net-backend null` (default) drops all traffic; `--net-backend loopback`
+  feeds transmitted frames back into the RX queue.
 - `--uart-log` captures COM1 instead of stdout; `--max-exits` guards flat
   payloads.
 
@@ -129,7 +130,8 @@ cmdline = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr"
 vcpus = 2
 acpi = true
 virtio_blk = "disk.img"    # alias: disk; raw image, 512-byte sectors
-virtio_net = true          # alias: net
+virtio_net = true          # alias: net; string "loopback" selects the backend
+net_backend = "loopback"   # null (default) or loopback
 console = true
 ```
 
@@ -142,11 +144,13 @@ The model covers COM1 (16550 with IRQ4), the in-kernel PIC/IOAPIC/LAPIC and
 PIT, the ACPI PM timer/SMI_CMD, S5 poweroff and the FADT reset register
 (0xCF9). A PCI host bridge with the legacy 0xCF8/0xCFC configuration mechanism
 hosts modern virtio-pci devices (MSI-X): virtio-blk over a raw in-memory disk
-and a virtio-net NIC whose TX queue is accepted but currently dropped. Disk
-images are loaded into host memory, so guest writes are not persisted back to
-the file. There is no ECAM, 64-bit BAR, PCI hotplug, HPET or block-device
-rootfs; a reboot request stops the run instead of re-executing the boot image.
-x86 KVM tests skip when `/dev/kvm` is unavailable.
+and a virtio-net NIC with a 12-byte virtio-net header, TX gathering and RX
+delivery. The net backend is selected per device: `null` drops traffic and
+`loopback` returns transmitted frames to the RX queue. Disk images are loaded
+into host memory, so guest writes are not persisted back to the file. There is
+no ECAM, 64-bit BAR, PCI hotplug, HPET or block-device rootfs; a reboot request
+stops the run instead of re-executing the boot image. x86 KVM tests skip when
+`/dev/kvm` is unavailable.
 
 ## Limitations
 
@@ -165,7 +169,8 @@ x86 KVM tests skip when `/dev/kvm` is unavailable.
 - x86 KVM requires host `/dev/kvm`; it models COM1, the legacy PIC/IOAPIC/PIT,
   ACPI and a CF8/CFC PCI host bridge with MSI-X virtio devices, but not ECAM,
   64-bit BARs, hotplug, HPET or a block-device rootfs. ACPI reboot requests
-  end the run instead of restarting the guest; virtio-net has no RX backend.
+  end the run instead of restarting the guest. virtio-net supports null and
+  loopback backends; a TAP/socket host-network backend is not implemented yet.
 
 ## Implementation
 

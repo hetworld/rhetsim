@@ -50,9 +50,14 @@ impl VirtioBackend for VirtioBlk {
         }
     }
 
-    fn handle(&mut self, _queue: u16, chain: &[VirtioDesc], mem: &dyn GuestMem) -> OmniResult<u32> {
+    fn handle(
+        &mut self,
+        _queue: u16,
+        chain: &[VirtioDesc],
+        mem: &dyn GuestMem,
+    ) -> OmniResult<Option<u32>> {
         if chain.len() < 2 {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let header = mem.read_guest(chain[0].addr, 16)?;
         let request = u32::from_le_bytes(header[0..4].try_into().unwrap());
@@ -61,7 +66,7 @@ impl VirtioBackend for VirtioBlk {
             .iter()
             .rposition(|desc| desc.flags & VIRTQ_DESC_F_WRITE != 0)
         else {
-            return Ok(0);
+            return Ok(Some(0));
         };
         let mut status = 0u8;
         let mut written = 1u32;
@@ -117,7 +122,7 @@ impl VirtioBackend for VirtioBlk {
             _ => status = 1,
         }
         mem.write_guest(chain[status_index].addr, &[status])?;
-        Ok(if request == 0 { written } else { 1 })
+        Ok(Some(if request == 0 { written } else { 1 }))
     }
 
     fn reset(&mut self) {}
