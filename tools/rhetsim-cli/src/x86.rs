@@ -1,16 +1,21 @@
 //! x86 KVM quick mode.
 //!
-//! `-machine x86-kvm` runs a flat payload on `/dev/kvm` and writes the
-//! captured COM1 bytes to stdout (or `--uart-log`). The payload starts in
-//! 16-bit real mode by default; `--mode protected32` starts it in 32-bit
-//! protected mode with flat segments. This is the first user-facing x86
-//! execution path; manifest mode builds the same `KvmCpu` from a
-//! `rhetsim-cpu-x86` unit with `backend = "kvm"`.
+//! `-machine x86-kvm` runs either a flat payload or a Linux bzImage on
+//! `/dev/kvm` and writes the captured COM1 bytes to stdout (or `--uart-log`).
+//! Flat payloads start in 16-bit real mode by default; `--mode protected32`
+//! starts them in 32-bit protected mode with flat segments. bzImages use the
+//! Linux 32-bit boot protocol and get an in-kernel irqchip + PIT.
 
 use crate::quick::QuickConfig;
-use rhetsim_cpu_x86::{CpuMode, KvmCpu};
+use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
+use rhetsim_cpu_x86::{CpuMode, KvmCpu, COM1_PORT};
 use std::io::Write as IoWrite;
 use tracing::info;
+
+const DEFAULT_BZIMAGE_CMDLINE: &str =
+    "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 acpi=off nokaslr";
+const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
+const DEBUG_EXIT_PORT: u16 = 0xf4;
 
 pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     if config.print_manifest || config.print_dtb || config.dtb_out.is_some() {
@@ -19,17 +24,11 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     if config.firmware.is_some() {
         return Err("x86-kvm mode does not use -bios/-firmware".to_string());
     }
-    if config.initrd.is_some() {
-        return Err("x86-kvm mode does not support -initrd yet".to_string());
-    }
     if config.dtb.is_some() {
         return Err("x86-kvm mode does not use -dtb".to_string());
     }
     if config.sockets.is_some() {
         return Err("x86-kvm mode does not support sockets yet".to_string());
-    }
-    if let Some(append) = &config.append {
-        info!(target: "x86-kvm", "ignoring -append in x86 KVM mode: {append}");
     }
     if let Some(cpu) = &config.cpu {
         info!(target: "x86-kvm", "ignoring -cpu {cpu}; KVM exposes the host CPU");
@@ -48,9 +47,35 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     let kernel = config
         .kernel
         .as_ref()
-        .ok_or_else(|| "x86-kvm requires -kernel <flat payload>".to_string())?;
+        .ok_or_else(|| "x86-kvm requires -kernel <flat payload|bzImage>".to_string())?;
     let payload =
         std::fs::read(kernel).map_err(|error| format!("read payload '{kernel}': {error}"))?;
+
+    if !KvmCpu::available() {
+        return Err("/dev/kvm is not available".to_string());
+    }
+
+    let memory_given = args.iter().any(|arg| {
+        arg == "-m" || arg == "--memory" || arg.starts_with("-m=") || arg.starts_with("--memory=")
+    });
+    let memory_u64 = if BzImage::is_bzimage(&payload) && !memory_given {
+        DEFAULT_BZIMAGE_MEMORY
+    } else {
+        config.memory
+    };
+    let memory = usize::try_from(memory_u64)
+        .map_err(|_| format!("guest memory size {memory_u64} does not fit host usize"))?;
+
+    if BzImage::is_bzimage(&payload) {
+        return run_bzimage(config, args, &payload, memory);
+    }
+
+    if config.initrd.is_some() {
+        return Err("x86-kvm flat payloads do not support -initrd".to_string());
+    }
+    if let Some(append) = &config.append {
+        info!(target: "x86-kvm", "ignoring -append for a flat payload: {append}");
+    }
 
     let mode = parse_mode(args)?;
     let load_addr = parse_addr(args, "--load-addr", 0x1000)?;
@@ -61,15 +86,6 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     let load_end = load_addr
         .checked_add(payload.len() as u64)
         .ok_or_else(|| "payload load range overflows".to_string())?;
-    if !KvmCpu::available() {
-        return Err("/dev/kvm is not available".to_string());
-    }
-    let memory = usize::try_from(config.memory).map_err(|_| {
-        format!(
-            "guest memory size {} does not fit host usize",
-            config.memory
-        )
-    })?;
     if entry as usize >= memory || stack as usize >= memory {
         return Err(format!(
             "entry/stack lie outside the {memory}-byte guest memory"
@@ -149,7 +165,107 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     );
     let exits = cpu.run().map_err(|error| error.to_string())?;
     let output = cpu.output();
+    write_output(args, output)?;
 
+    info!(
+        target: "x86-kvm",
+        "x86 vCPU halted after {} exits ({} bytes of COM1 output)",
+        exits,
+        output.len()
+    );
+    Ok(())
+}
+
+fn run_bzimage(
+    config: &QuickConfig,
+    args: &[String],
+    payload: &[u8],
+    memory: usize,
+) -> Result<(), String> {
+    for flag in ["--mode", "--load-addr", "--entry", "--stack"] {
+        if args
+            .iter()
+            .any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
+        {
+            return Err(format!("{flag} is not applicable to bzImage boot"));
+        }
+    }
+
+    let initrd = match &config.initrd {
+        Some(path) => {
+            Some(std::fs::read(path).map_err(|error| format!("read initrd '{path}': {error}"))?)
+        }
+        None => None,
+    };
+    let cmdline = config
+        .append
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BZIMAGE_CMDLINE.to_string());
+
+    let bzimage = BzImage::parse(payload).map_err(|error| error.to_string())?;
+    let mut cpu = KvmCpu::new_with_irqchip("cpu0", memory, CpuMode::Protected32)
+        .map_err(|error| error.to_string())?;
+    cpu.set_max_exits(crate::parse_opt(args, "--max-exits", 1_000_000));
+    cpu.set_io_exit_port(DEBUG_EXIT_PORT);
+    let boot = bzimage
+        .load(
+            &mut cpu,
+            &BzImageOptions {
+                cmdline: &cmdline,
+                initrd: initrd.as_deref(),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+
+    info!(
+        target: "x86-kvm",
+        "Booting bzImage at {:#x} (boot_params {:#x}, memory {} MiB, initrd {})",
+        boot.entry,
+        boot.boot_params,
+        memory / (1024 * 1024),
+        boot.initrd
+            .map(|(addr, size)| format!("{addr:#x}+{size:#x}"))
+            .unwrap_or_else(|| "none".to_string())
+    );
+    stream_output(&mut cpu, args)?;
+    Ok(())
+}
+
+/// Stream COM1 output until the guest halts.
+///
+/// The vCPU stops at every COM1 write so the CLI can drain the console while
+/// the guest boots; with an in-kernel irqchip an idle guest can still block
+/// inside `KVM_RUN`, so batch runs are expected to be bounded externally.
+fn stream_output(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
+    cpu.set_stop_io_port(COM1_PORT);
+    let mut sink: Box<dyn IoWrite> = match crate::parse_str_opt(args, "--uart-log") {
+        Some(path) => Box::new(
+            std::fs::File::create(&path)
+                .map_err(|error| format!("create UART log '{path}': {error}"))?,
+        ),
+        None => Box::new(std::io::stdout()),
+    };
+    let mut written = 0usize;
+    loop {
+        let result = cpu.run();
+        let output = cpu.output();
+        if output.len() > written {
+            sink.write_all(&output[written..])
+                .map_err(|error| format!("write UART output: {error}"))?;
+            sink.flush()
+                .map_err(|error| format!("flush UART output: {error}"))?;
+            written = output.len();
+        }
+        if let Err(error) = result {
+            return Err(error.to_string());
+        }
+        if cpu.halted() {
+            return Ok(());
+        }
+    }
+}
+
+fn write_output(args: &[String], output: &[u8]) -> Result<(), String> {
     if let Some(path) = crate::parse_str_opt(args, "--uart-log") {
         std::fs::write(&path, output)
             .map_err(|error| format!("write UART log '{path}': {error}"))?;
@@ -162,13 +278,6 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
             .flush()
             .map_err(|error| format!("flush stdout: {error}"))?;
     }
-
-    info!(
-        target: "x86-kvm",
-        "x86 vCPU halted after {} exits ({} bytes of COM1 output)",
-        exits,
-        output.len()
-    );
     Ok(())
 }
 

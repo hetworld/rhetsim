@@ -20,7 +20,8 @@
 //! same lifecycle can grow into the Linux bzImage boot path later.
 
 use kvm_bindings::{
-    kvm_msi, kvm_msr_entry, kvm_segment, kvm_userspace_memory_region, Msrs, KVM_MAX_CPUID_ENTRIES,
+    kvm_msi, kvm_msr_entry, kvm_pit_config, kvm_segment, kvm_userspace_memory_region, Msrs,
+    KVM_MAX_CPUID_ENTRIES,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use rhetsim_core::backend::execution::ExecutionBackend;
@@ -138,6 +139,28 @@ impl GuestMemory {
         }
         Ok(())
     }
+
+    fn read(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+        let addr = usize::try_from(addr).map_err(|_| {
+            OmniError::InvalidConfig(format!("guest address {addr:#x} does not fit host usize"))
+        })?;
+        let end = addr
+            .checked_add(len)
+            .ok_or_else(|| OmniError::InvalidConfig("guest read address overflow".into()))?;
+        if end > self.size {
+            return Err(OmniError::InvalidConfig(format!(
+                "guest read {addr:#x}..{end:#x} does not fit {} bytes of guest memory",
+                self.size
+            )));
+        }
+        let mut data = vec![0u8; len];
+        // SAFETY: the range was bounds-checked above and the buffer is owned by
+        // this object, stable for its lifetime.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.as_ptr().add(addr), data.as_mut_ptr(), len);
+        }
+        Ok(data)
+    }
 }
 
 impl Drop for GuestMemory {
@@ -241,6 +264,8 @@ pub struct KvmCpu {
     bus: Option<Arc<MemBus>>,
     /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
     irqchip: bool,
+    /// In-kernel PIT is available.
+    pit: bool,
     /// Treat an I/O write to this port as a guest exit (debug-exit device).
     io_exit_port: Option<u16>,
     /// Return from `run` when the guest writes this port, without halting.
@@ -318,6 +343,16 @@ impl KvmCpu {
             false
         };
 
+        let pit = if irqchip && kvm.check_extension(Cap::Pit2) {
+            vm.create_pit2(kvm_pit_config {
+                flags: 0,
+                pad: [0; 15],
+            })
+            .is_ok()
+        } else {
+            false
+        };
+
         let vcpu = vm.create_vcpu(0).map_err(|e| kvm_err("create vCPU", e))?;
         let cpuid = kvm
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
@@ -339,6 +374,7 @@ impl KvmCpu {
             mode,
             bus: None,
             irqchip,
+            pit,
             io_exit_port: None,
             stop_io_port: None,
         };
@@ -349,6 +385,11 @@ impl KvmCpu {
     /// Load bytes into guest physical memory.
     pub fn load(&mut self, addr: u64, data: &[u8]) -> OmniResult<()> {
         self.mem.write(addr, data)
+    }
+
+    /// Read bytes from guest physical memory (tests/debugging).
+    pub fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+        self.mem.read(addr, len)
     }
 
     /// Set the real-mode entry and stack pointers and reset the vCPU to them.
@@ -380,6 +421,11 @@ impl KvmCpu {
     /// while the vCPU is outside `KVM_RUN`, then call `run` again.
     pub fn set_stop_io_port(&mut self, port: u16) {
         self.stop_io_port = Some(port);
+    }
+
+    /// Whether the in-kernel PIT was created (requires an irqchip).
+    pub fn pit_available(&self) -> bool {
+        self.pit
     }
 
     /// Enable the local APIC through `IA32_APIC_BASE`.
@@ -665,6 +711,12 @@ impl KvmCpu {
             let exit = self.vcpu.run().map_err(|e| kvm_err("KVM_RUN", e))?;
             match exit {
                 VcpuExit::IoOut(port, data) => {
+                    if port == COM1_PORT {
+                        self.output.extend_from_slice(data);
+                        if self.console {
+                            let _ = std::io::stdout().write_all(data);
+                        }
+                    }
                     if self.stop_io_port == Some(port) {
                         return Ok(exits);
                     }
@@ -674,12 +726,6 @@ impl KvmCpu {
                             let _ = std::io::stdout().flush();
                         }
                         return Ok(exits);
-                    }
-                    if port == COM1_PORT {
-                        self.output.extend_from_slice(data);
-                        if self.console {
-                            let _ = std::io::stdout().write_all(data);
-                        }
                     }
                 }
                 VcpuExit::IoIn(port, data) => {
@@ -715,6 +761,65 @@ impl KvmCpu {
                 }
             }
         }
+    }
+
+    /// Guest RAM size in bytes.
+    pub fn memory_size(&self) -> usize {
+        self.mem.size()
+    }
+
+    /// Set up the vCPU for the Linux bzImage 32-bit boot protocol.
+    ///
+    /// The kernel is entered in 32-bit protected mode with paging disabled,
+    /// using the protocol-mandated `__BOOT_CS` (0x10) / `__BOOT_DS` (0x18)
+    /// selectors, with `%esi` pointing at `boot_params`.
+    pub fn boot_bzimage(&mut self, boot_params: u64, entry: u64) -> OmniResult<()> {
+        // GDT: null, reserved, 32-bit code (0x10), 32-bit data (0x18).
+        let mut gdt = [0u8; 32];
+        gdt[16..24].copy_from_slice(&gdt_entry(0x9b, 0xc, 0x000f_ffff).to_le_bytes());
+        gdt[24..32].copy_from_slice(&gdt_entry(0x93, 0xc, 0x000f_ffff).to_le_bytes());
+        self.mem.write(GDT_ADDR, &gdt)?;
+
+        let mut sregs = self
+            .vcpu
+            .get_sregs()
+            .map_err(|e| kvm_err("get segment registers", e))?;
+        sregs.cs = protected_mode_segment(0x10, 0xb);
+        sregs.ds = protected_mode_segment(0x18, 0x3);
+        sregs.es = protected_mode_segment(0x18, 0x3);
+        sregs.fs = protected_mode_segment(0x18, 0x3);
+        sregs.gs = protected_mode_segment(0x18, 0x3);
+        sregs.ss = protected_mode_segment(0x18, 0x3);
+        sregs.gdt.base = GDT_ADDR;
+        sregs.gdt.limit = 0x1f;
+        sregs.cr0 |= 1; // set CR0.PE
+        sregs.cr0 &= !(1 << 31); // clear CR0.PG
+        sregs.cr4 = 0;
+        sregs.efer = 0;
+        sregs.cr3 = 0;
+        sregs.cr8 = 0;
+        self.vcpu
+            .set_sregs(&sregs)
+            .map_err(|e| kvm_err("set segment registers", e))?;
+
+        let mut regs = self
+            .vcpu
+            .get_regs()
+            .map_err(|e| kvm_err("get general registers", e))?;
+        regs.rip = entry;
+        regs.rsi = boot_params;
+        regs.rbp = 0;
+        regs.rdi = 0;
+        regs.rbx = 0;
+        regs.rsp = 0;
+        regs.rflags = 0x2; // interrupts disabled
+        self.vcpu
+            .set_regs(&regs)
+            .map_err(|e| kvm_err("set general registers", e))?;
+
+        self.halted = false;
+        self.output.clear();
+        Ok(())
     }
 
     /// Bytes written to COM1 so far.

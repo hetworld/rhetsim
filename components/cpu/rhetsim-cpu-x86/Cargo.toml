@@ -23,3 +23,11 @@ required-features = ["kvm"]
 [[test]]
 name = "long_mode_irq"
 required-features = ["kvm"]
+
+[[test]]
+name = "pit_timer"
+required-features = ["kvm"]
+
+[[test]]
+name = "bzimage_boot"
+required-features = ["kvm"]

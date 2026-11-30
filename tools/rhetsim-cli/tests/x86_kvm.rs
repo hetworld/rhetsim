@@ -280,6 +280,73 @@ console = true
     assert_eq!(output.stdout.as_slice(), marker.as_slice());
 }
 
+/// 32-bit protected-mode code that writes `message` to COM1 and then exits
+/// through the debug port (the bzImage CLI path uses an in-kernel irqchip, so
+/// HLT would park in the kernel).
+fn com1_payload32_debug_exit(message: &[u8]) -> Vec<u8> {
+    let mut code = com1_payload32(message);
+    code.pop(); // drop hlt
+    code.extend_from_slice(&[0xb0, 0x00, 0xe6, 0xf4]); // mov al, 0; out 0xf4, al
+    code
+}
+
+fn put_u16(image: &mut [u8], offset: usize, value: u16) {
+    image[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(image: &mut [u8], offset: usize, value: u32) {
+    image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn synthetic_bzimage(protected: &[u8], init_size: u32) -> Vec<u8> {
+    let setup_sects = 1usize;
+    let setup_size = (setup_sects + 1) * 512;
+    let mut image = vec![0u8; setup_size + protected.len()];
+    image[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
+    image[0x1f1] = setup_sects as u8;
+    image[0x202..0x206].copy_from_slice(b"HdrS");
+    put_u16(&mut image, 0x206, 0x020f);
+    image[0x211] = 0x01;
+    put_u32(&mut image, 0x214, 0x0010_0000);
+    put_u32(&mut image, 0x22c, 0x37ff_ffff);
+    put_u32(&mut image, 0x238, 2048);
+    put_u32(&mut image, 0x260, init_size);
+    image[setup_size..].copy_from_slice(protected);
+    image
+}
+
+#[test]
+fn quick_mode_boots_bzimage() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM CLI test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("rhetsim-cli-x86-bzimage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let marker = b"RHETSIM_CLI_BZIMAGE_OK\n";
+    let image = synthetic_bzimage(&com1_payload32_debug_exit(marker), 0x20_0000);
+    let kernel_path = dir.join("fake.bzImage");
+    std::fs::write(&kernel_path, image).expect("write bzImage");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+        .arg("-machine")
+        .arg("x86-kvm")
+        .arg("-kernel")
+        .arg(&kernel_path)
+        .args(["-m", "16M", "-append", "console=ttyS0", "-nographic"])
+        .output()
+        .expect("run rhetsim-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "rhetsim-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.as_slice(), marker.as_slice());
+}
+
 #[test]
 fn quick_mode_requires_kernel() {
     let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))

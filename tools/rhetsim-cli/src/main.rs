@@ -160,9 +160,11 @@ fn print_usage() {
     eprintln!("  --list-units         List available unit kinds and exit");
     eprintln!();
     eprintln!("x86 KVM quick mode (-machine x86-kvm):");
-    eprintln!("  -kernel <path>       Flat payload (required)");
-    eprintln!("  -m <size>            Guest memory size (default: 64M)");
-    eprintln!("  --mode <mode>        real16 (default), protected32 or long64");
+    eprintln!("  -kernel <path>       Flat payload or Linux bzImage (required)");
+    eprintln!("  -initrd <path>       Initrd for bzImage boot");
+    eprintln!("  -append <args>       Kernel command line for bzImage boot");
+    eprintln!("  -m <size>            Guest memory (default: 64M flat, 512M bzImage)");
+    eprintln!("  --mode <mode>        Flat payload mode: real16 (default), protected32, long64");
     eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
     eprintln!("  --entry <hex>        Entry address (default: load address)");
     eprintln!("  --stack <hex>        Real-mode stack pointer (default: 0x8000)");
