@@ -171,10 +171,10 @@ fn print_usage() {
     eprintln!("  --virtio-console     Attach a virtio-console device (hvc0, stdin/stdout)");
     eprintln!("  --virtio-rng         Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  --virtio-net         Attach a virtio-net NIC");
+    eprintln!("  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),");
     eprintln!(
-        "  --net-backend <spec> virtio-net backend: null, loopback, socket-connect:HOST:PORT,"
+        "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]"
     );
-    eprintln!("                       socket-listen:HOST:PORT or tap[:NAME]");
     eprintln!("  --mode <mode>        Flat payload mode: real16 (default), protected32, long64");
     eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
     eprintln!("  --entry <hex>        Entry address (default: load address)");
@@ -192,7 +192,9 @@ fn print_usage() {
     eprintln!("  config.virtio_console  Attach a virtio-console device (hvc0, stdin/stdout)");
     eprintln!("  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
-    eprintln!("  config.net_backend   virtio-net backend (null, loopback, socket-*, tap[:NAME])");
+    eprintln!(
+        "  config.net_backend   virtio-net backend (null, loopback, user, socket-*, tap[:NAME])"
+    );
     eprintln!("  config.console       Mirror COM1 to stdout (default: on)");
     eprintln!("  bzImage manifests default to --time 10000000000 --quantum 100000000");
 }

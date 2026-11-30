@@ -8,7 +8,10 @@
 //! - `socket-connect:HOST:PORT` / `socket-listen:HOST:PORT` exchange raw
 //!   Ethernet frames over TCP, each framed by a 32-bit big-endian length;
 //! - `tap[:NAME]` exchanges frames through a Linux TAP device (requires
-//!   CAP_NET_ADMIN).
+//!   CAP_NET_ADMIN);
+//! - `user` (or `slirp`) is a SLIRP-style user-mode network: DHCP, ARP,
+//!   DNS proxy and TCP NAT behind 10.0.2.2/10.0.2.3, with 10.0.2.2 forwarded
+//!   to the host loopback.
 //!
 //! The RX queue is only consumed when a frame is available, so guest buffers
 //! stay queued otherwise. Socket/TAP readers call an [`RxKicker`] so a vCPU
@@ -37,6 +40,9 @@ const SOCKET_SLEEP: Duration = Duration::from_millis(20);
 
 pub use rhetsim_virtio::{NullKicker, RxKicker};
 
+mod user;
+pub use user::UserBackend;
+
 /// Packet backend for the virtio-net device.
 pub trait NetBackend: Send {
     /// Send one Ethernet frame to the backend.
@@ -52,6 +58,7 @@ pub enum NetBackendKind {
     SocketConnect(String),
     SocketListen(String),
     Tap(Option<String>),
+    User,
 }
 
 impl NetBackendKind {
@@ -62,6 +69,7 @@ impl NetBackendKind {
         match value {
             "null" => Some(Self::Null),
             "loopback" => Some(Self::Loopback),
+            "user" | "slirp" => Some(Self::User),
             "tap" => Some(Self::Tap(None)),
             _ => {
                 if let Some(address) = value.strip_prefix("socket-connect:") {
@@ -80,7 +88,7 @@ impl NetBackendKind {
     pub fn needs_kick(&self) -> bool {
         matches!(
             self,
-            Self::SocketConnect(_) | Self::SocketListen(_) | Self::Tap(_)
+            Self::SocketConnect(_) | Self::SocketListen(_) | Self::Tap(_) | Self::User
         )
     }
 
@@ -91,6 +99,7 @@ impl NetBackendKind {
             Self::SocketConnect(address) => Ok(Box::new(SocketBackend::connect(&address, kicker)?)),
             Self::SocketListen(address) => Ok(Box::new(SocketBackend::listen(&address, kicker)?)),
             Self::Tap(name) => Ok(Box::new(TapBackend::new(name.as_deref(), kicker)?)),
+            Self::User => Ok(Box::new(UserBackend::new(kicker)?)),
         }
     }
 }
@@ -707,6 +716,8 @@ mod tests {
             NetBackendKind::parse("tap"),
             Some(NetBackendKind::Tap(None))
         );
+        assert_eq!(NetBackendKind::parse("user"), Some(NetBackendKind::User));
+        assert_eq!(NetBackendKind::parse("slirp"), Some(NetBackendKind::User));
         assert_eq!(NetBackendKind::parse("bogus"), None);
     }
 

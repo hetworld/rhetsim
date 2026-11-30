@@ -7,3 +7,4 @@ edition = "2021"
 rhetsim-core = { workspace = true }
 rhetsim-virtio = { path = "../../virtio/rhetsim-virtio" }
 libc = { workspace = true }
+libslirp-sys = "4.2.1"
