@@ -590,8 +590,11 @@ pub(crate) fn boot_riscv_linux(
     } else {
         mttcg::MttcgMode::Safe
     };
-    if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
-        warn!(target: "boot", "MTTCG fast mode is not implemented yet; using safe mode");
+    if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast && !cfg!(target_arch = "x86_64") {
+        warn!(
+            target: "boot",
+            "MTTCG fast mode is only validated on x86-64; using safe mode"
+        );
         mttcg_mode = mttcg::MttcgMode::Safe;
     }
     if mttcg.enabled && !mttcg_active {
@@ -617,7 +620,25 @@ pub(crate) fn boot_riscv_linux(
     let entry_pc = fw_result.entry.unwrap_or(fw_addr);
 
     // MTTCG safe mode routes every guest access through the locked bus, so
-    // the direct-DRAM fast path is disabled until the fast mode lands.
+    // the direct-DRAM fast path is disabled there. Fast mode uses a raw
+    // shared DRAM buffer plus the direct pointer.
+    if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
+        match dram.enable_mttcg_raw() {
+            Some(dm) => info!(
+                target: "boot",
+                "MTTCG fast mode: raw DRAM at 0x{:08X} ({} MiB)",
+                dm.base(),
+                dm.size() / (1024 * 1024)
+            ),
+            None => {
+                warn!(
+                    target: "boot",
+                    "DRAM buffer is not 8-byte aligned; falling back to MTTCG safe mode"
+                );
+                mttcg_mode = mttcg::MttcgMode::Safe;
+            }
+        }
+    }
     let use_direct_dram = !mttcg_active || mttcg_mode == mttcg::MttcgMode::Fast;
     let direct_dram = if use_direct_dram {
         Some(dram.host_info())

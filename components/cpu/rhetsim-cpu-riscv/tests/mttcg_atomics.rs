@@ -92,9 +92,17 @@ fn program_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-fn run_atomics(words: &[u32], jit: bool) -> u64 {
+fn run_atomics(words: &[u32], jit: bool, raw: bool) -> u64 {
     let dram = Arc::new(Dram::with_base("dram", MEM_SIZE, MEM_BASE));
     dram.write_bulk(0, &program_bytes(words)).unwrap();
+    let direct = if raw {
+        Some(
+            dram.enable_mttcg_raw()
+                .expect("raw mode needs an aligned DRAM buffer"),
+        )
+    } else {
+        None
+    };
 
     let mut bus = MemBus::new("test-bus");
     bus.map(
@@ -123,6 +131,9 @@ fn run_atomics(words: &[u32], jit: bool) -> u64 {
                 MEM_BASE,
                 RiscvCpuType::default(),
             );
+            if let Some(dm) = direct {
+                cpu.set_dram_direct(dm.ptr(), dm.base(), dm.size());
+            }
             cpu.set_hartid(hart);
             cpu.set_reg(10, hart);
             cpu.set_pc(MEM_BASE);
@@ -152,15 +163,31 @@ fn run_atomics(words: &[u32], jit: bool) -> u64 {
 #[test]
 fn mttcg_amo_add_is_atomic() {
     for _ in 0..10 {
-        assert_eq!(run_atomics(&amo_program(2000), true), 4000);
-        assert_eq!(run_atomics(&amo_program(2000), false), 4000);
+        assert_eq!(run_atomics(&amo_program(2000), true, false), 4000);
+        assert_eq!(run_atomics(&amo_program(2000), false, false), 4000);
     }
 }
 
 #[test]
 fn mttcg_lr_sc_is_atomic() {
     for _ in 0..10 {
-        assert_eq!(run_atomics(&lrsc_program(1000), true), 2000);
-        assert_eq!(run_atomics(&lrsc_program(1000), false), 2000);
+        assert_eq!(run_atomics(&lrsc_program(1000), true, false), 2000);
+        assert_eq!(run_atomics(&lrsc_program(1000), false, false), 2000);
+    }
+}
+
+#[test]
+fn mttcg_fast_amo_add_is_atomic() {
+    for _ in 0..10 {
+        assert_eq!(run_atomics(&amo_program(2000), true, true), 4000);
+        assert_eq!(run_atomics(&amo_program(2000), false, true), 4000);
+    }
+}
+
+#[test]
+fn mttcg_fast_lr_sc_is_atomic() {
+    for _ in 0..10 {
+        assert_eq!(run_atomics(&lrsc_program(1000), true, true), 2000);
+        assert_eq!(run_atomics(&lrsc_program(1000), false, true), 2000);
     }
 }

@@ -434,9 +434,6 @@ pub(crate) fn run_mttcg_boot(
     if num_harts < 2 {
         return Err("MTTCG requires at least two harts".to_string());
     }
-    if mode != MttcgMode::Safe {
-        return Err("MTTCG fast mode is not implemented yet".to_string());
-    }
 
     let clock = clint.shared_clock();
     let fence_epoch = Arc::new(AtomicU64::new(0));
