@@ -1,10 +1,18 @@
 //! Legacy PCI host bridge (0xCF8/0xCFC configuration access).
 //!
 //! This is the bus-side half of a PCI machine: 256-byte type-0 config space,
-//! one 32-bit memory BAR per function, BAR sizing/assignment and MMIO
-//! dispatch. Device models (virtio-pci etc.) implement [`PciFunction`].
+//! one 32- or 64-bit memory BAR per function, BAR sizing/assignment, ECAM
+//! (MMCONFIG) access and MMIO dispatch. Device models (virtio-pci etc.)
+//! implement [`PciFunction`].
 
 use rhetsim_core::error::OmniError;
+
+/// Base address of the PCIe ECAM region (bus 0 configuration space).
+pub const ECAM_BASE: u64 = 0xE000_0000;
+/// Number of 1 MiB ECAM bus windows implemented.
+pub const ECAM_BUSES: u64 = 1;
+/// Size of the ECAM region in bytes.
+pub const ECAM_SIZE: u64 = ECAM_BUSES << 20;
 
 /// A PCI function attached to the host bridge.
 pub trait PciFunction: Send {
@@ -19,22 +27,47 @@ pub trait PciFunction: Send {
     fn poll_rx(&mut self) {}
 }
 
-/// A 256-byte type-0 configuration space with one 32-bit MMIO BAR0.
+/// A 256-byte type-0 configuration space with one memory BAR0.
 pub struct PciConfig {
     data: [u8; 256],
     bar0_size: u32,
+    bar0_64: bool,
     bar0_probing: bool,
+    bar1_probing: bool,
 }
 
 impl PciConfig {
-    /// Create a type-0 function. `class_code` is the 24-bit class word with
-    /// the programming interface in its low byte (as in config space).
+    /// Create a type-0 function with a 32-bit BAR0. `class_code` is the
+    /// 24-bit class word with the programming interface in its low byte (as
+    /// in config space).
     pub fn new(
         vendor_id: u16,
         device_id: u16,
         revision: u8,
         class_code: u32,
         bar0_size: u32,
+    ) -> Self {
+        Self::with_bar(vendor_id, device_id, revision, class_code, bar0_size, false)
+    }
+
+    /// Create a type-0 function with a 64-bit memory BAR0 (BAR0 + BAR1).
+    pub fn new_64(
+        vendor_id: u16,
+        device_id: u16,
+        revision: u8,
+        class_code: u32,
+        bar0_size: u32,
+    ) -> Self {
+        Self::with_bar(vendor_id, device_id, revision, class_code, bar0_size, true)
+    }
+
+    fn with_bar(
+        vendor_id: u16,
+        device_id: u16,
+        revision: u8,
+        class_code: u32,
+        bar0_size: u32,
+        bar0_64: bool,
     ) -> Self {
         let mut data = [0u8; 256];
         data[0x00..0x02].copy_from_slice(&vendor_id.to_le_bytes());
@@ -43,10 +76,14 @@ impl PciConfig {
         data[0x09..0x0c].copy_from_slice(&class_code.to_le_bytes()[..3]);
         data[0x0e] = 0; // header type 0
         data[0x3d] = 0; // no INTx pin; MSI-X only
+        let type_bits = if bar0_64 { 0x4u32 } else { 0 };
+        data[0x10..0x14].copy_from_slice(&type_bits.to_le_bytes());
         Self {
             data,
             bar0_size,
+            bar0_64,
             bar0_probing: false,
+            bar1_probing: false,
         }
     }
 
@@ -58,7 +95,14 @@ impl PciConfig {
         if self.bar0_size == 0 || self.bar0_probing {
             return 0;
         }
-        (self.read_u32(0x10) & !(self.bar0_size - 1) & !0xf) as u64
+        let size_mask = self.bar0_size - 1;
+        let low = (self.read_u32(0x10) & !size_mask & !0xf) as u64;
+        let high = if self.bar0_64 {
+            (self.read_u32(0x14) as u64) << 32
+        } else {
+            0
+        };
+        low | high
     }
 
     pub fn msix_control(&self) -> u16 {
@@ -73,11 +117,14 @@ impl PciConfig {
     pub fn read(&self, offset: usize, size: usize) -> u32 {
         let mut value = 0u32;
         for index in 0..size.min(4) {
-            let byte = if offset + index >= 0x10 && offset + index < 0x14 && self.bar0_probing {
+            let position = offset + index;
+            let byte = if (0x10..0x14).contains(&position) && self.bar0_probing {
                 let mask = self.bar0_mask();
-                ((mask >> (8 * (offset + index - 0x10))) & 0xff) as u8
+                ((mask >> (8 * (position - 0x10))) & 0xff) as u8
+            } else if (0x14..0x18).contains(&position) && self.bar0_64 && self.bar1_probing {
+                0
             } else {
-                self.data.get(offset + index).copied().unwrap_or(0xff)
+                self.data.get(position).copied().unwrap_or(0xff)
             };
             value |= (byte as u32) << (8 * index);
         }
@@ -92,7 +139,17 @@ impl PciConfig {
                 self.bar0_probing = false;
                 let size_mask = self.bar0_size.saturating_sub(1);
                 let base = value & !size_mask & !0xf;
-                self.data[0x10..0x14].copy_from_slice(&base.to_le_bytes());
+                let type_bits = if self.bar0_64 { 0x4u32 } else { 0 };
+                self.data[0x10..0x14].copy_from_slice(&(base | type_bits).to_le_bytes());
+            }
+            return;
+        }
+        if offset == 0x14 && size == 4 && self.bar0_64 {
+            if value == 0xffff_ffff {
+                self.bar1_probing = true;
+            } else {
+                self.bar1_probing = false;
+                self.data[0x14..0x18].copy_from_slice(&value.to_le_bytes());
             }
             return;
         }
@@ -112,7 +169,12 @@ impl PciConfig {
         if self.bar0_size == 0 {
             0
         } else {
-            !(self.bar0_size - 1) & 0xffff_fff0
+            let mask = !(self.bar0_size - 1) & 0xffff_fff0;
+            if self.bar0_64 {
+                mask | 0x4
+            } else {
+                mask
+            }
         }
     }
 
@@ -182,6 +244,61 @@ impl PciHost {
         Some((bus, device, function, register))
     }
 
+    fn decode_ecam(addr: u64, len: usize) -> Option<((u8, u8, u8), usize)> {
+        let offset = addr.checked_sub(ECAM_BASE)?;
+        let end = offset.checked_add(len as u64)?;
+        if end > ECAM_SIZE {
+            return None;
+        }
+        let register = (offset & 0xfff) as usize;
+        if register + len > 0x1000 {
+            return None;
+        }
+        let bus = ((offset >> 20) & 0xff) as u8;
+        let device = ((offset >> 15) & 0x1f) as u8;
+        let function = ((offset >> 12) & 0x07) as u8;
+        Some(((bus, device, function), register))
+    }
+
+    /// Handle an ECAM (MMCONFIG) read; returns false outside the window.
+    pub fn ecam_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+        let Some((bdf, register)) = Self::decode_ecam(addr, data.len()) else {
+            return false;
+        };
+        let mut offset = 0;
+        while offset < data.len() {
+            let size = (data.len() - offset).min(4);
+            let value = self
+                .device(bdf)
+                .map_or(0xffff_ffff, |dev| dev.config_read(register + offset, size));
+            for (index, byte) in data[offset..offset + size].iter_mut().enumerate() {
+                *byte = (value >> (8 * index.min(3))) as u8;
+            }
+            offset += size;
+        }
+        true
+    }
+
+    /// Handle an ECAM (MMCONFIG) write; returns false outside the window.
+    pub fn ecam_write(&mut self, addr: u64, data: &[u8]) -> bool {
+        let Some((bdf, register)) = Self::decode_ecam(addr, data.len()) else {
+            return false;
+        };
+        let mut offset = 0;
+        while offset < data.len() {
+            let size = (data.len() - offset).min(4);
+            let mut value = 0u32;
+            for (index, byte) in data[offset..offset + size].iter().enumerate() {
+                value |= (*byte as u32) << (8 * index.min(3));
+            }
+            if let Some(dev) = self.device(bdf) {
+                dev.config_write(register + offset, size, value);
+            }
+            offset += size;
+        }
+        true
+    }
+
     /// Handle a legacy config-space I/O read.
     pub fn io_read(&mut self, port: u16, data: &mut [u8]) -> bool {
         if (0xcf8..=0xcff).contains(&port) {
@@ -237,6 +354,9 @@ impl PciHost {
     }
 
     pub fn mmio_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
+        if self.ecam_read(addr, data) {
+            return true;
+        }
         for device in self.devices.iter_mut() {
             if let Some((base, size)) = device.bar0() {
                 if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
@@ -248,6 +368,9 @@ impl PciHost {
     }
 
     pub fn mmio_write(&mut self, addr: u64, data: &[u8]) -> bool {
+        if self.ecam_write(addr, data) {
+            return true;
+        }
         for device in self.devices.iter_mut() {
             if let Some((base, size)) = device.bar0() {
                 if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
@@ -322,5 +445,32 @@ mod tests {
         assert_eq!(config.read(0x02, 2), 0x1042);
         assert_eq!(config.read(0x0b, 1), 0x01); // mass storage base class
         assert_eq!(config.read(0x09, 1), 0x00);
+    }
+
+    #[test]
+    fn bar64_sizing_and_assignment() {
+        let mut config = PciConfig::new_64(0x1af4, 0x1042, 1, 0x010000, 0x4000);
+        config.write(0x10, 4, 0xffff_ffff);
+        assert_eq!(config.read(0x10, 4), 0xffff_c004);
+        config.write(0x14, 4, 0xffff_ffff);
+        assert_eq!(config.read(0x14, 4), 0);
+        config.write(0x10, 4, 0x8000_0000);
+        config.write(0x14, 4, 0x0000_0001);
+        assert_eq!(config.bar0_base(), 0x1_8000_0000);
+        assert_eq!(config.read(0x10, 4) & 0xf, 0x4);
+    }
+
+    #[test]
+    fn ecam_config_access() {
+        let mut host = PciHost::new();
+        let mut id = [0u8; 4];
+        assert!(host.ecam_read(ECAM_BASE, &mut id));
+        assert_eq!(u32::from_le_bytes(id) & 0xffff, 0x8086);
+        assert!(host.ecam_write(ECAM_BASE + 4, &[0x02, 0x00]));
+        let mut command = [0u8; 2];
+        assert!(host.ecam_read(ECAM_BASE + 4, &mut command));
+        assert_eq!(command, [0x02, 0x00]);
+        let mut outside = [0u8; 4];
+        assert!(!host.ecam_read(ECAM_BASE + ECAM_SIZE, &mut outside));
     }
 }
