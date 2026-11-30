@@ -7,13 +7,15 @@ use crate::jit::{FastTlbEntry, HelperContext, JitCpuState, JitEngine, FAST_TLB_S
 use crate::mmu;
 use crate::pmp;
 use crate::profile::RiscvCpuType;
+use crate::smp::AtomicMonitor;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace as trace_cat;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::IrqLineSource;
-use rhetsim_core::mem::MemAccessSize;
+use rhetsim_core::mem::{access_mask, apply_atomic_op, AtomicOp, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 enum MemBackend {
@@ -25,6 +27,19 @@ enum MemBackend {
     Bus {
         bus: Arc<MemBus>,
     },
+}
+
+/// Opt-in MTTCG context. Present only when the hart runs under a free-running
+/// runtime with a shared clock.
+struct MttcgContext {
+    /// CLINT `mtime` atomic; the `time` CSR and Sstc read it.
+    clock: Arc<AtomicU64>,
+    /// Bumped by every FENCE.I; remote changes invalidate this hart's JIT the
+    /// next time it polls interrupts.
+    fence_epoch: Arc<AtomicU64>,
+    last_fence_epoch: u64,
+    /// Serializes AMO/LR/SC across harts.
+    monitor: Arc<AtomicMonitor>,
 }
 
 /// RISC-V 本地中断输入线。
@@ -54,6 +69,21 @@ fn priv_name(mode: u8) -> &'static str {
     }
 }
 
+fn amo_op(funct5: u8) -> AtomicOp {
+    match funct5 {
+        0x01 => AtomicOp::Swap,
+        0x00 => AtomicOp::Add,
+        0x04 => AtomicOp::Xor,
+        0x0C => AtomicOp::And,
+        0x08 => AtomicOp::Or,
+        0x10 => AtomicOp::Min,
+        0x14 => AtomicOp::Max,
+        0x18 => AtomicOp::MinU,
+        0x1C => AtomicOp::MaxU,
+        _ => AtomicOp::Add,
+    }
+}
+
 pub struct RiscvCpu {
     id: UnitId,
     cpu_type: RiscvCpuType,
@@ -73,6 +103,7 @@ pub struct RiscvCpu {
     /// retiring instructions (and without incrementing `minstret`).
     idle_time: u64,
     backend: MemBackend,
+    mttcg: Option<MttcgContext>,
     csr: CsrFile,
     reservation: Option<u64>,
     priv_mode: u8,
@@ -120,6 +151,7 @@ impl RiscvCpu {
                 uart_output: Vec::new(),
                 uart_addr: 0,
             },
+            mttcg: None,
             csr: CsrFile::new_with_type(0, cpu_type),
             reservation: None,
             priv_mode: csr::PRV_M,
@@ -162,6 +194,7 @@ impl RiscvCpu {
             wfi_pulse: false,
             idle_time: 0,
             backend: MemBackend::Bus { bus },
+            mttcg: None,
             csr: CsrFile::new_with_type(0, cpu_type),
             reservation: None,
             priv_mode: csr::PRV_M,
@@ -219,11 +252,39 @@ impl RiscvCpu {
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         if enabled {
             if self.jit.is_none() {
-                self.jit = Some(JitEngine::new_for(self.cpu_type));
+                let mut jit = JitEngine::new_for(self.cpu_type);
+                if self.mttcg.is_some() {
+                    jit.set_mttcg(true);
+                }
+                self.jit = Some(jit);
             }
         } else {
             self.jit = None;
         }
+    }
+
+    /// Enable opt-in MTTCG on this hart. Must be called before the hart starts
+    /// executing so generated blocks use the MTTCG fence semantics.
+    pub fn enable_mttcg(
+        &mut self,
+        clock: Arc<AtomicU64>,
+        fence_epoch: Arc<AtomicU64>,
+        monitor: Arc<AtomicMonitor>,
+    ) {
+        let last_fence_epoch = fence_epoch.load(Ordering::Acquire);
+        self.mttcg = Some(MttcgContext {
+            clock,
+            fence_epoch,
+            last_fence_epoch,
+            monitor,
+        });
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_mttcg(true);
+        }
+    }
+
+    pub fn is_mttcg(&self) -> bool {
+        self.mttcg.is_some()
     }
 
     pub fn jit_enabled(&self) -> bool {
@@ -291,7 +352,10 @@ impl RiscvCpu {
 
     /// Virtual time observed by the `time` CSR and the Sstc comparator.
     pub fn time(&self) -> u64 {
-        self.insn_count.saturating_add(self.idle_time)
+        match &self.mttcg {
+            Some(ctx) => ctx.clock.load(Ordering::Acquire),
+            None => self.insn_count.saturating_add(self.idle_time),
+        }
     }
 
     /// Whether the hart executed WFI and is waiting for an interrupt.
@@ -329,6 +393,43 @@ impl RiscvCpu {
     /// to be a NOP, so a runtime with no wake source resumes the hart.
     pub fn resume_from_wfi(&mut self) {
         self.wfi = false;
+    }
+
+    /// Drop local translated code after a FENCE.I and publish the change so
+    /// other harts invalidate their caches at the next interrupt poll.
+    fn fence_i(&mut self) {
+        if let Some(ctx) = &mut self.mttcg {
+            let next = ctx
+                .fence_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            ctx.last_fence_epoch = next;
+        }
+        if let Some(jit) = self.jit.as_mut() {
+            jit.invalidate_all();
+        }
+    }
+
+    /// A remote FENCE.I bumps the shared epoch; drop this hart's cached blocks
+    /// when the epoch changed since the last interrupt poll.
+    fn maybe_invalidate_remote_code(&mut self) {
+        let current = match &self.mttcg {
+            Some(ctx) => ctx.fence_epoch.load(Ordering::Acquire),
+            None => return,
+        };
+        let stale = match &self.mttcg {
+            Some(ctx) => current != ctx.last_fence_epoch,
+            None => false,
+        };
+        if !stale {
+            return;
+        }
+        if let Some(ctx) = &mut self.mttcg {
+            ctx.last_fence_epoch = current;
+        }
+        if let Some(jit) = self.jit.as_mut() {
+            jit.invalidate_all();
+        }
     }
 
     pub fn csr(&self) -> &CsrFile {
@@ -474,6 +575,36 @@ impl RiscvCpu {
                 let _ = bus.write(addr, access_size, val, 0);
             }
         }
+    }
+
+    // ── Atomic physical memory access (MTTCG AMO/LR/SC) ───────
+
+    fn phys_atomic_load(&self, addr: u64, size: MemAccessSize) -> u64 {
+        match &self.backend {
+            MemBackend::Flat { .. } => self.phys_read(addr, size as usize),
+            MemBackend::Bus { bus } => bus.atomic_load(addr, size, 0).unwrap_or(0),
+        }
+    }
+
+    fn phys_atomic_rmw(&mut self, addr: u64, size: MemAccessSize, op: AtomicOp, src: u64) -> u64 {
+        if let MemBackend::Bus { bus } = &self.backend {
+            return bus.atomic_rmw(addr, size, op, src, 0).unwrap_or(0);
+        }
+        let old = self.phys_read(addr, size as usize);
+        let new = apply_atomic_op(old, src, size, op);
+        self.phys_write(addr, size as usize, new);
+        old
+    }
+
+    fn phys_atomic_cas(&mut self, addr: u64, size: MemAccessSize, expected: u64, new: u64) -> u64 {
+        if let MemBackend::Bus { bus } = &self.backend {
+            return bus.atomic_cas(addr, size, expected, new, 0).unwrap_or(0);
+        }
+        let old = self.phys_read(addr, size as usize);
+        if old == (expected & access_mask(size)) {
+            self.phys_write(addr, size as usize, new);
+        }
+        old
     }
 
     // ── Virtual → Physical translation ────────────────────────
@@ -863,9 +994,7 @@ impl RiscvCpu {
                 self.pc = state.exit_pc;
                 self.pc += 4;
                 self.insn_count += 1;
-                if let Some(jit) = self.jit.as_mut() {
-                    jit.invalidate_all();
-                }
+                self.fence_i();
             }
             11 => {
                 // EBREAK
@@ -879,6 +1008,14 @@ impl RiscvCpu {
                 if let Some((cause, tval)) = self.jit_fault.take() {
                     self.take_trap(cause, tval);
                 }
+            }
+            13 => {
+                // FENCE — emitted as an exit only in MTTCG mode so the guest
+                // barrier becomes a host SeqCst fence.
+                self.pc = state.exit_pc;
+                self.insn_count += 1;
+                self.pc += 4;
+                std::sync::atomic::fence(Ordering::SeqCst);
             }
             _ => {
                 self.pc = state.pc;
@@ -2354,7 +2491,14 @@ impl RiscvCpu {
             Instruction::Ebreak => {
                 self.take_trap(3, self.pc);
             }
-            Instruction::Fence | Instruction::FenceI => {
+            Instruction::Fence => {
+                if self.mttcg.is_some() {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+                self.pc += self.insn_size;
+            }
+            Instruction::FenceI => {
+                self.fence_i();
                 self.pc += self.insn_size;
             }
             Instruction::Unknown(_) => {
@@ -2447,6 +2591,63 @@ impl RiscvCpu {
     fn exec_amo(&mut self, funct5: u8, funct3: u8, rd: u8, rs2: u8, pa: u64) {
         let src2 = self.regs[rs2 as usize];
         let is_word = funct3 == 2;
+
+        if let Some(monitor) = self.mttcg.as_ref().map(|ctx| Arc::clone(&ctx.monitor)) {
+            let size = if is_word {
+                MemAccessSize::U32
+            } else {
+                MemAccessSize::U64
+            };
+            let hart = self.csr.mhartid;
+            match funct5 {
+                0x02 => {
+                    // LR: load and register a reservation.
+                    let raw = self.phys_atomic_load(pa, size);
+                    let val = if is_word {
+                        raw as i32 as i64 as u64
+                    } else {
+                        raw
+                    };
+                    monitor.lock().reserve(hart, pa, size as u8, raw);
+                    self.set_rd(rd, val);
+                }
+                0x03 => {
+                    // SC: succeed only if the reservation is still valid and
+                    // the compare-exchange matches the value loaded by LR.
+                    let mut state = monitor.lock();
+                    let success = match state.check_reservation(hart, pa, size as u8) {
+                        Some(expected) => {
+                            let old = self.phys_atomic_cas(pa, size, expected, src2);
+                            if old == expected {
+                                state.sc_done();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    };
+                    state.clear(hart);
+                    drop(state);
+                    self.set_rd(rd, if success { 0 } else { 1 });
+                }
+                _ => {
+                    let op = amo_op(funct5);
+                    let mut state = monitor.lock();
+                    let raw_old = self.phys_atomic_rmw(pa, size, op, src2);
+                    state.amo_done();
+                    drop(state);
+                    let old = if is_word {
+                        raw_old as i32 as i64 as u64
+                    } else {
+                        raw_old
+                    };
+                    self.set_rd(rd, old);
+                }
+            }
+            self.reservation = None;
+            return;
+        }
 
         match funct5 {
             0x02 => {
@@ -2616,6 +2817,7 @@ impl ExecutionBackend for RiscvCpu {
         let mut next_irq_check = 0u64;
         while executed < budget_ns && !self.halted {
             if executed >= next_irq_check {
+                self.maybe_invalidate_remote_code();
                 self.check_interrupt();
                 if self.halted {
                     break;

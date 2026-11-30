@@ -8,8 +8,10 @@ pub mod jit;
 pub mod mmu;
 pub mod pmp;
 pub mod profile;
+pub mod smp;
 
 pub use cpu::{RiscvCpu, RiscvIrqLine};
 pub use profile::{CpuProfile, IsaExtensions, RiscvCpuType};
+pub use smp::AtomicMonitor;
 
 pub fn register() {}

@@ -32,6 +32,7 @@ const EXIT_AMO: u64 = 9;
 const EXIT_FENCEI: u64 = 10;
 const EXIT_EBREAK: u64 = 11;
 const EXIT_FAULT: u64 = 12;
+const EXIT_FENCE: u64 = 13;
 
 #[repr(C)]
 pub struct JitCpuState {
@@ -367,6 +368,9 @@ pub struct JitEngine {
     /// Executions that ran in the interpreter because the block was still cold.
     tier_skips: u64,
     compressed: bool,
+    /// MTTCG mode: guest FENCE becomes a block exit so the interpreter emits
+    /// a host store/load barrier.
+    smp: bool,
 }
 
 unsafe impl Send for JitEngine {}
@@ -545,7 +549,18 @@ impl JitEngine {
             hot_threshold: hot_threshold_from_env(),
             tier_skips: 0,
             compressed: cpu_type.has_compressed(),
+            smp: false,
         }
+    }
+
+    /// Switch FENCE lowering to the MTTCG (host barrier) form. Invalidates
+    /// cached blocks because the lowering changes.
+    pub fn set_mttcg(&mut self, enabled: bool) {
+        if self.smp == enabled {
+            return;
+        }
+        self.smp = enabled;
+        self.invalidate_all();
     }
 
     /// (compiled blocks, block executions, cache invalidations)
@@ -721,7 +736,7 @@ impl JitEngine {
                     | Instruction::Amo { .. }
                     | Instruction::FenceI
                     | Instruction::Unknown(_)
-            );
+            ) || (self.smp && matches!(insn, Instruction::Fence));
 
             // Start a fresh block at every CSR instruction: it is executed by
             // the interpreter after the block exits, and counter reads after
@@ -1490,7 +1505,15 @@ impl JitEngine {
 
                     Instruction::TheadSync => { /* no architectural state */ }
                     Instruction::Thead { .. } => return None,
-                    Instruction::Fence => { /* no-op */ }
+                    Instruction::Fence => {
+                        if self.smp {
+                            emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_FENCE, idx, 0);
+                            builder.ins().jump(exit_block, &[]);
+                            let nb = builder.create_block();
+                            builder.switch_to_block(nb);
+                            builder.seal_block(nb);
+                        }
+                    }
                     Instruction::Unknown(_) => {
                         emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_TRAP, idx + 1, 0);
                         builder.ins().jump(exit_block, &[]);

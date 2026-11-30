@@ -578,16 +578,26 @@ pub(crate) fn boot_riscv_linux(
         }
     }
 
-    if mttcg.enabled {
-        let jit_disabled = diag.trace_enabled(TraceCategory::Exec)
-            || diag.trace_enabled(TraceCategory::Cpu)
-            || args.iter().any(|a| a == "--no-jit");
-        let mode = mttcg.effective_mode(!jit_disabled);
+    let jit_disabled = diag.trace_enabled(TraceCategory::Exec)
+        || diag.trace_enabled(TraceCategory::Cpu)
+        || args.iter().any(|a| a == "--no-jit");
+    let mttcg_active = mttcg.enabled
+        && num_harts > 1
+        && !diag.trace_enabled(TraceCategory::Exec)
+        && !diag.trace_enabled(TraceCategory::Cpu);
+    let mut mttcg_mode = if mttcg_active {
+        mttcg.effective_mode(!jit_disabled)
+    } else {
+        mttcg::MttcgMode::Safe
+    };
+    if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
+        warn!(target: "boot", "MTTCG fast mode is not implemented yet; using safe mode");
+        mttcg_mode = mttcg::MttcgMode::Safe;
+    }
+    if mttcg.enabled && !mttcg_active {
         warn!(
             target: "boot",
-            "MTTCG requested (mode={}, slice={}); the free-running runner is not wired into this branch yet, using the sequential loop",
-            mode.as_str(),
-            mttcg.slice
+            "MTTCG requires at least two harts and no exec/cpu trace; using the sequential loop"
         );
     }
 
@@ -606,9 +616,18 @@ pub(crate) fn boot_riscv_linux(
 
     let entry_pc = fw_result.entry.unwrap_or(fw_addr);
 
-    let (dram_ptr, dram_host_base, dram_sz) = dram.host_info();
+    // MTTCG safe mode routes every guest access through the locked bus, so
+    // the direct-DRAM fast path is disabled until the fast mode lands.
+    let use_direct_dram = !mttcg_active || mttcg_mode == mttcg::MttcgMode::Fast;
+    let direct_dram = if use_direct_dram {
+        Some(dram.host_info())
+    } else {
+        None
+    };
     for (hart, cpu) in cpus.iter_mut().enumerate() {
-        cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
+        if let Some((dram_ptr, dram_host_base, dram_sz)) = direct_dram {
+            cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
+        }
         cpu.set_reg(10, hart as u64); // a0 = hartid
         cpu.set_reg(11, dtb_addr); // a1 = DTB
         cpu.set_pc(entry_pc);
@@ -682,101 +701,125 @@ pub(crate) fn boot_riscv_linux(
         None
     };
 
-    let batch = 10_000u64;
     let mut total_steps = 0u64;
     let mut idle_ticks = 0u64;
-    let mut idle_rounds = 0u64;
-    let mut next_progress = 10_000_000u64;
     let mut all_output = Vec::new();
-    let mut idle_batches = 0u32;
-    let mut last_uart_len = 0usize;
 
-    while cpus.iter().any(|c| !c.is_halted())
-        && total_steps < max_steps
-        && !stop.load(Ordering::Relaxed)
-    {
-        // Parked harts must not execute the guest idle loop. When every
-        // non-halted hart is parked, advance virtual time to the next timer
-        // deadline (paced to real time interactively) or wait for input.
-        let all_idle = cpus
-            .iter()
-            .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
-        let mut tick_time = true;
-        if all_idle {
-            let mtime_before = clint.mtime();
-            let outcome = idle_wait(&clint, &mut cpus, interactive);
-            idle_ticks += clint.mtime() - mtime_before;
-            match outcome {
-                IdleOutcome::Woke => {
-                    // idle_wait advanced time to the wake event (or an
-                    // external IRQ woke a hart); do not tick again or a newly
-                    // armed timer deadline could be skipped into the past.
-                    tick_time = false;
-                }
-                IdleOutcome::Continue => {
-                    idle_rounds += 1;
-                    if !interactive && idle_rounds > IDLE_BATCH_ROUNDS {
-                        warn!(target: "boot", "all harts idle with no reachable timer; stopping");
-                        break;
+    if mttcg_active {
+        let stats = match mttcg::run_mttcg_boot(
+            &mut cpus,
+            clint.clone(),
+            plic.clone(),
+            uart.clone(),
+            stop.clone(),
+            max_steps,
+            interactive,
+            &mttcg,
+            mttcg_mode,
+            &mut console_out,
+            &mut all_output,
+        ) {
+            Ok(stats) => stats,
+            Err(err) => {
+                error!(target: "boot", "MTTCG failed: {err}");
+                std::process::exit(1);
+            }
+        };
+        total_steps = stats.steps;
+        idle_ticks = stats.idle_ticks;
+    } else {
+        let batch = 10_000u64;
+        let mut idle_rounds = 0u64;
+        let mut next_progress = 10_000_000u64;
+        let mut idle_batches = 0u32;
+        let mut last_uart_len = 0usize;
+
+        while cpus.iter().any(|c| !c.is_halted())
+            && total_steps < max_steps
+            && !stop.load(Ordering::Relaxed)
+        {
+            // Parked harts must not execute the guest idle loop. When every
+            // non-halted hart is parked, advance virtual time to the next timer
+            // deadline (paced to real time interactively) or wait for input.
+            let all_idle = cpus
+                .iter()
+                .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
+            let mut tick_time = true;
+            if all_idle {
+                let mtime_before = clint.mtime();
+                let outcome = idle_wait(&clint, &mut cpus, interactive);
+                idle_ticks += clint.mtime() - mtime_before;
+                match outcome {
+                    IdleOutcome::Woke => {
+                        // idle_wait advanced time to the wake event (or an
+                        // external IRQ woke a hart); do not tick again or a newly
+                        // armed timer deadline could be skipped into the past.
+                        tick_time = false;
                     }
+                    IdleOutcome::Continue => {
+                        idle_rounds += 1;
+                        if !interactive && idle_rounds > IDLE_BATCH_ROUNDS {
+                            warn!(target: "boot", "all harts idle with no reachable timer; stopping");
+                            break;
+                        }
+                        continue;
+                    }
+                    IdleOutcome::NoSource => {
+                        // WFI is architecturally allowed to be a NOP.
+                        for cpu in cpus.iter_mut() {
+                            cpu.resume_from_wfi();
+                        }
+                    }
+                }
+            }
+
+            if tick_time {
+                clint.tick(batch);
+                for cpu in cpus.iter_mut() {
+                    if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
+                        // Time passes for a parked hart; its timer may now fire.
+                        cpu.advance_idle_time(batch);
+                        cpu.wake_from_wfi();
+                    }
+                }
+            }
+
+            let mut iter_steps = 0u64;
+            for cpu in cpus.iter_mut() {
+                if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
                     continue;
                 }
-                IdleOutcome::NoSource => {
-                    // WFI is architecturally allowed to be a NOP.
-                    for cpu in cpus.iter_mut() {
-                        cpu.resume_from_wfi();
+                iter_steps += cpu.exec(batch).unwrap();
+            }
+            total_steps += iter_steps;
+            idle_rounds = 0;
+
+            if !interactive {
+                let out = uart.take_output();
+                if !out.is_empty() {
+                    if let Some(writer) = console_out.as_mut() {
+                        writer.write_all(&out).unwrap_or_else(|e| {
+                            error!(target: "console", "Failed to write UART output: {e}");
+                            std::process::exit(1);
+                        });
+                        let _ = writer.flush();
                     }
+                    all_output.extend_from_slice(&out);
+                }
+                if all_output
+                    .windows(INIT_OK_MARKER.len())
+                    .any(|w| w == INIT_OK_MARKER)
+                {
+                    info!(target: "boot", "initramfs /init reached; stopping early");
+                    break;
                 }
             }
-        }
 
-        if tick_time {
-            clint.tick(batch);
-            for cpu in cpus.iter_mut() {
-                if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
-                    // Time passes for a parked hart; its timer may now fire.
-                    cpu.advance_idle_time(batch);
-                    cpu.wake_from_wfi();
-                }
-            }
-        }
-
-        let mut iter_steps = 0u64;
-        for cpu in cpus.iter_mut() {
-            if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
-                continue;
-            }
-            iter_steps += cpu.exec(batch).unwrap();
-        }
-        total_steps += iter_steps;
-        idle_rounds = 0;
-
-        if !interactive {
-            let out = uart.take_output();
-            if !out.is_empty() {
-                if let Some(writer) = console_out.as_mut() {
-                    writer.write_all(&out).unwrap_or_else(|e| {
-                        error!(target: "console", "Failed to write UART output: {e}");
-                        std::process::exit(1);
-                    });
-                    let _ = writer.flush();
-                }
-                all_output.extend_from_slice(&out);
-            }
-            if all_output
-                .windows(INIT_OK_MARKER.len())
-                .any(|w| w == INIT_OK_MARKER)
-            {
-                info!(target: "boot", "initramfs /init reached; stopping early");
-                break;
-            }
-        }
-
-        if !interactive {
-            if total_steps >= next_progress {
-                let cpu0 = &mut cpus[0];
-                cpu0.sync_interrupts();
-                debug!(target: "boot", steps = total_steps, harts = num_harts,
+            if !interactive {
+                if total_steps >= next_progress {
+                    let cpu0 = &mut cpus[0];
+                    cpu0.sync_interrupts();
+                    debug!(target: "boot", steps = total_steps, harts = num_harts,
                     pc = format_args!("0x{:X}", cpu0.pc()),
                     mode = cpu0.priv_mode(), uart_bytes = all_output.len(),
                     mip = format_args!("0x{:X}", cpu0.csr().mip),
@@ -789,29 +832,30 @@ pub(crate) fn boot_riscv_linux(
                     stimecmp = format_args!("0x{:X}", cpu0.csr().stimecmp),
                     timer_pending = clint.timer_pending(0),
                     "progress");
-                if let Some(cpu1) = cpus.get(1) {
-                    debug!(target: "boot", hart1_pc = format_args!("0x{:X}", cpu1.pc()),
+                    if let Some(cpu1) = cpus.get(1) {
+                        debug!(target: "boot", hart1_pc = format_args!("0x{:X}", cpu1.pc()),
                         hart1_mode = cpu1.priv_mode(),
                         hart1_mip = format_args!("0x{:X}", cpu1.csr().mip),
                         "hart1");
+                    }
+                    next_progress += 10_000_000;
                 }
-                next_progress += 10_000_000;
-            }
 
-            if num_harts == 1
-                && all_output.len() > 1000
-                && cpus[0].priv_mode() == csr::PRV_M
-                && all_output.len() == last_uart_len
-            {
-                idle_batches += 1;
-                if idle_batches > 100 {
-                    warn!(target: "boot", "CPU idle in M-mode for 100 idle polls, stopping.");
-                    break;
+                if num_harts == 1
+                    && all_output.len() > 1000
+                    && cpus[0].priv_mode() == csr::PRV_M
+                    && all_output.len() == last_uart_len
+                {
+                    idle_batches += 1;
+                    if idle_batches > 100 {
+                        warn!(target: "boot", "CPU idle in M-mode for 100 idle polls, stopping.");
+                        break;
+                    }
+                } else {
+                    idle_batches = 0;
                 }
-            } else {
-                idle_batches = 0;
+                last_uart_len = all_output.len();
             }
-            last_uart_len = all_output.len();
         }
     }
 
