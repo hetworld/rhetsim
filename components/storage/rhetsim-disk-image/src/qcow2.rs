@@ -6,7 +6,7 @@
 //! persisted on virtio flush and on drop. Compressed clusters (raw DEFLATE,
 //! as written by `qemu-img convert -c`) are decompressed on read.
 
-use super::{BlockDevice, SECTOR_SIZE};
+use crate::{BlockDevice, SECTOR_SIZE};
 use flate2::read::DeflateDecoder;
 use rhetsim_core::error::{OmniError, OmniResult};
 use std::fs::{File, OpenOptions};

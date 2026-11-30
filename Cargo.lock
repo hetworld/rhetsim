@@ -695,6 +695,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-disk-image"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rhetsim-core",
+]
+
+[[package]]
 name = "rhetsim-fdt"
 version = "0.1.0"
 dependencies = [
@@ -835,8 +843,8 @@ dependencies = [
 name = "rhetsim-virtio-blk"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "rhetsim-core",
+ "rhetsim-disk-image",
  "rhetsim-virtio",
 ]
 

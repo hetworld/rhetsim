@@ -24,6 +24,7 @@ members = [
     "components/virtio/rhetsim-virtio",
     "components/net/rhetsim-virtio-net",
     "components/storage/rhetsim-virtio-blk",
+    "components/storage/rhetsim-disk-image",
     "components/char/rhetsim-virtio-console",
     "components/char/rhetsim-virtio-rng",
     "components/io/rhetsim-io-dma",
