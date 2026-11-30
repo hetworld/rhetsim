@@ -205,7 +205,7 @@ fn run_bzimage(
     let bzimage = BzImage::parse(payload).map_err(|error| error.to_string())?;
     let mut cpu = KvmCpu::new_with_irqchip("cpu0", memory, CpuMode::Protected32)
         .map_err(|error| error.to_string())?;
-    cpu.set_max_exits(crate::parse_opt(args, "--max-exits", 1_000_000));
+    cpu.set_max_exits(crate::parse_opt(args, "--max-exits", 0));
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
     let boot = bzimage
         .load(

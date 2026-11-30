@@ -7,7 +7,7 @@
 //! * one vCPU, started in 16-bit real mode, 32-bit protected mode or 64-bit
 //!   long mode;
 //! * one guest-memory slot backed by a page-aligned host buffer;
-//! * port I/O exits are routed back to the host (COM1 is captured);
+//! * COM1 is a 16550-compatible UART with interrupt-driven transmit on IRQ4;
 //! * MMIO exits are routed to an optional `MemBus`;
 //! * an optional in-kernel irqchip (PIC/IOAPIC/LAPIC) with MSI and GSI
 //!   injection.
@@ -19,6 +19,7 @@
 //! The real-mode entry point matches where an x86 boot loader starts, so the
 //! same lifecycle can grow into the Linux bzImage boot path later.
 
+use crate::uart::Serial8250;
 use kvm_bindings::{
     kvm_msi, kvm_msr_entry, kvm_pit_config, kvm_segment, kvm_userspace_memory_region, Msrs,
     KVM_MAX_CPUID_ENTRIES,
@@ -41,6 +42,8 @@ pub const DEFAULT_ENTRY: u64 = 0x1000;
 pub const DEFAULT_STACK: u64 = 0x8000;
 /// COM1 data port captured by this backend.
 pub const COM1_PORT: u16 = 0x3f8;
+/// ISA IRQ line used by COM1.
+const COM1_IRQ: u32 = 4;
 
 /// Guest address of the flat GDT used by protected mode (three entries).
 pub const GDT_ADDR: u64 = 0x800;
@@ -254,7 +257,10 @@ pub struct KvmCpu {
     entry: u64,
     stack: u64,
     halted: bool,
-    output: Vec<u8>,
+    /// 16550-compatible COM1 model.
+    uart: Serial8250,
+    /// Bytes already mirrored to stdout by the console mode.
+    console_written: usize,
     max_exits: u64,
     /// Mirror COM1 bytes to stdout while the guest runs (CLI manifest mode).
     console: bool,
@@ -368,7 +374,8 @@ impl KvmCpu {
             entry: DEFAULT_ENTRY,
             stack: DEFAULT_STACK,
             halted: false,
-            output: Vec::new(),
+            uart: Serial8250::new(),
+            console_written: 0,
             max_exits: MAX_EXITS,
             console: false,
             mode,
@@ -551,7 +558,8 @@ impl KvmCpu {
     /// Reset the vCPU into its configured mode at `entry` with `stack`.
     fn reset_hart(&mut self) -> OmniResult<()> {
         self.halted = false;
-        self.output.clear();
+        self.uart.reset();
+        self.console_written = 0;
         match self.mode {
             CpuMode::Real16 => self.reset_real16(),
             CpuMode::Protected32 => self.reset_protected32(),
@@ -702,7 +710,7 @@ impl KvmCpu {
         let mut exits = 0u64;
         loop {
             exits += 1;
-            if exits > self.max_exits {
+            if self.max_exits != 0 && exits > self.max_exits {
                 return Err(OmniError::Timeout(format!(
                     "x86 vCPU exceeded {} exits without halting",
                     self.max_exits
@@ -711,11 +719,13 @@ impl KvmCpu {
             let exit = self.vcpu.run().map_err(|e| kvm_err("KVM_RUN", e))?;
             match exit {
                 VcpuExit::IoOut(port, data) => {
-                    if port == COM1_PORT {
-                        self.output.extend_from_slice(data);
-                        if self.console {
-                            let _ = std::io::stdout().write_all(data);
+                    if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
+                        let offset = (port - COM1_PORT) as u8;
+                        for &byte in data {
+                            self.uart.write(offset, byte);
                         }
+                        self.update_uart_irq()?;
+                        self.flush_console();
                     }
                     if self.stop_io_port == Some(port) {
                         return Ok(exits);
@@ -729,9 +739,15 @@ impl KvmCpu {
                     }
                 }
                 VcpuExit::IoIn(port, data) => {
-                    // Report "transmitter empty" for the COM1 line-status
-                    // register; everything else reads as zero for now.
-                    data.fill(if port == COM1_PORT + 5 { 0x60 } else { 0 });
+                    if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
+                        let offset = (port - COM1_PORT) as u8;
+                        for byte in data.iter_mut() {
+                            *byte = self.uart.read(offset);
+                        }
+                        self.update_uart_irq()?;
+                    } else {
+                        data.fill(0);
+                    }
                 }
                 VcpuExit::MmioRead(addr, data) => self.mmio_read(addr, data)?,
                 VcpuExit::MmioWrite(addr, data) => self.mmio_write(addr, data)?,
@@ -818,13 +834,14 @@ impl KvmCpu {
             .map_err(|e| kvm_err("set general registers", e))?;
 
         self.halted = false;
-        self.output.clear();
+        self.uart.reset();
+        self.console_written = 0;
         Ok(())
     }
 
     /// Bytes written to COM1 so far.
     pub fn output(&self) -> &[u8] {
-        &self.output
+        self.uart.output()
     }
 
     fn mmio_read(&self, addr: u64, data: &mut [u8]) -> OmniResult<()> {
@@ -856,6 +873,42 @@ impl KvmCpu {
     /// Mirror COM1 output to stdout as the guest runs.
     pub fn set_console(&mut self, enabled: bool) {
         self.console = enabled;
+        if enabled {
+            self.console_written = self.uart.output().len();
+        }
+    }
+
+    /// Push new UART output to stdout when console mode is enabled.
+    fn flush_console(&mut self) {
+        if !self.console {
+            return;
+        }
+        let output = self.uart.output();
+        if output.len() > self.console_written {
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(&output[self.console_written..]);
+            let _ = stdout.flush();
+            self.console_written = output.len();
+        }
+    }
+
+    /// Inject a COM1 interrupt as an edge pulse.
+    ///
+    /// Holding IRQ4 high until the guest acknowledges it caused a
+    /// timing-dependent early-boot hang (the level could be asserted before
+    /// the PIC/IDT were ready). A short assert/deassert pulse is closer to an
+    /// ISA edge-triggered line and cannot leave a stuck level behind.
+    fn update_uart_irq(&mut self) -> OmniResult<()> {
+        if !self.irqchip || !self.uart.irq_asserted() {
+            return Ok(());
+        }
+        self._vm
+            .set_irq_line(COM1_IRQ, true)
+            .map_err(|e| kvm_err("set UART IRQ line", e))?;
+        self._vm
+            .set_irq_line(COM1_IRQ, false)
+            .map_err(|e| kvm_err("clear UART IRQ line", e))?;
+        Ok(())
     }
 }
 
