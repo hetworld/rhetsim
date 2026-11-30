@@ -168,8 +168,11 @@ per device: `null` drops traffic, `loopback` returns transmitted frames to the
 RX queue, the `socket-*` modes exchange length-prefixed frames over TCP, and
 `tap[:NAME]` bridges to a Linux TAP interface (the interface must be configured
 externally and creating it requires `CAP_NET_ADMIN`). Socket and TAP readers
-wake the vCPU so RX packets are delivered while the guest is idle. Raw images
-are accessed in place and qcow2 overlays are persisted, so an ext4 rootfs on
+wake the vCPU so RX packets are delivered while the guest is idle. When MSI-X
+is disabled (for example with `pci=nomsi`), virtio functions fall back to
+INTA# through the ACPI `_PRT`, which routes devices 1-4 to GSIs 17-20. Raw
+images are accessed in place and qcow2 overlays are persisted, so an ext4
+rootfs on
 `/dev/vda` keeps its writes across runs. There is no PCI hotplug or HPET;
 qcow2 v2/v3 images must be uncompressed, unencrypted and
 self-contained (no backing files). A reboot request stops the run instead of
@@ -192,7 +195,8 @@ unavailable.
   and heterogeneous topologies use manifest mode.
 - x86 KVM requires host `/dev/kvm`; it models COM1, the legacy PIC/IOAPIC/PIT,
   ACPI and a CF8/CFC + MCFG/ECAM PCI host bridge with 64-bit BARs and MSI-X
-  virtio devices, but not hotplug or HPET. A raw or qcow2 ext4 image can be the root
+  virtio devices (INTx fallback through `_PRT`), but not hotplug or HPET. A
+  raw or qcow2 ext4 image can be the root
   filesystem; qcow2 writes go to a `<image>.cow` overlay. ACPI reboot requests
   end the run instead of restarting the guest. virtio-net supports null,
   loopback, TCP socket and TAP backends; TAP needs `CAP_NET_ADMIN` and the

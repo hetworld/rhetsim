@@ -156,7 +156,9 @@ virtio-pci（MSI-X）设备：基于宿主
 `null` 丢弃报文，`loopback` 把发送帧回送到 RX 队列，`socket-*` 通过 TCP 交换长度
 前缀帧，`tap[:NAME]` 桥接到 Linux TAP 接口（接口需外部配置，创建需要
 `CAP_NET_ADMIN`）。socket/TAP 读线程会唤醒 vCPU，客户机空闲时也能收到 RX
-报文。raw 镜像就地读写、qcow2 覆盖层会持久化，`/dev/vda` 上的 ext4 rootfs
+报文。MSI-X 被禁用时（例如 `pci=nomsi`），virtio 设备通过 INTA# 和 ACPI
+`_PRT` 回退到 INTx，设备 1–4 分别路由到 GSI 17–20。raw 镜像就地读写、
+qcow2 覆盖层会持久化，`/dev/vda` 上的 ext4 rootfs
 写入可跨多次运行保留。没有 PCI 热插拔或 HPET；qcow2
 v2/v3 镜像必须未压缩、未加密且不依赖 backing file。客户机请求重启时会结束
 本次运行，不会重新引导。`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
@@ -172,7 +174,7 @@ v2/v3 镜像必须未压缩、未加密且不依赖 backing file。客户机请�
   拓扑请使用 manifest 模式。
 - x86 KVM 需要宿主机 `/dev/kvm`；当前建模 COM1、传统 PIC/IOAPIC/PIT、ACPI
   以及 CF8/CFC + MCFG/ECAM PCI host bridge、64 位 BAR 和 MSI-X virtio
-  设备，不支持热插拔或 HPET。raw 或 qcow2 ext4 镜像可作为 rootfs，qcow2 写入进入
+  设备（INTx 经 `_PRT` 回退），不支持热插拔或 HPET。raw 或 qcow2 ext4 镜像可作为 rootfs，qcow2 写入进入
   `<镜像>.cow` 覆盖层。ACPI 重启请求会结束本次运行，而不是重新启动客户机。
   virtio-net 支持 null、loopback、TCP socket 和 TAP 后端；TAP 需要
   `CAP_NET_ADMIN`，socket 后端没有认证，也不支持 QEMU vnet 头。

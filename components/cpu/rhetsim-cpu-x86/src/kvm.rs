@@ -738,6 +738,12 @@ impl MsiSender for KvmMsiSender {
             .map_err(|e| kvm_err("signal MSI-X", e))?;
         Ok(())
     }
+
+    fn set_irq_line(&self, gsi: u32, level: bool) -> OmniResult<()> {
+        self.vm
+            .set_irq_line(gsi, level)
+            .map_err(|e| kvm_err("set IRQ line", e))
+    }
 }
 
 impl KvmCpu {
