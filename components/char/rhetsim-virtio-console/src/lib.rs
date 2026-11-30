@@ -1,0 +1,196 @@
+//! virtio-console device backend.
+//!
+//! A single-port console: queue 0 is the receive queue (host to guest) and
+//! queue 1 is the transmit queue (guest to host). Transmit buffers are
+//! written to the configured host output; host input is not wired yet, so
+//! the receive queue keeps its buffers queued.
+
+use rhetsim_core::error::OmniResult;
+use rhetsim_core::mem::GuestMem;
+use rhetsim_virtio::{VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1};
+use std::io::Write;
+
+const VIRTQ_DESC_F_WRITE: u16 = 2;
+const VIRTIO_CONSOLE_F_SIZE: u64 = 1 << 0;
+const VIRTIO_CONSOLE_COLS: u16 = 80;
+const VIRTIO_CONSOLE_ROWS: u16 = 24;
+const RX_QUEUE: u16 = 0;
+const TX_QUEUE: u16 = 1;
+
+/// virtio-console (device ID 3, single port, no multiport/control queue).
+pub struct VirtioConsole {
+    output: Box<dyn Write + Send>,
+}
+
+impl VirtioConsole {
+    /// Mirror guest console output to the host's standard output.
+    pub fn new() -> Self {
+        Self::with_output(Box::new(std::io::stdout()))
+    }
+
+    pub fn with_output(output: Box<dyn Write + Send>) -> Self {
+        Self { output }
+    }
+}
+
+impl Default for VirtioConsole {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtioBackend for VirtioConsole {
+    fn device_type(&self) -> u16 {
+        3
+    }
+
+    fn class_code(&self) -> u32 {
+        0x07_80_00
+    }
+
+    fn features(&self) -> u64 {
+        VIRTIO_F_VERSION_1 | VIRTIO_CONSOLE_F_SIZE
+    }
+
+    fn num_queues(&self) -> u16 {
+        2
+    }
+
+    fn config_read(&self, offset: u64) -> u8 {
+        match offset {
+            0..=3 => (1u32 >> (offset * 8)) as u8, // max_nr_ports
+            4..=5 => (VIRTIO_CONSOLE_COLS >> ((offset - 4) * 8)) as u8,
+            6..=7 => (VIRTIO_CONSOLE_ROWS >> ((offset - 6) * 8)) as u8,
+            _ => 0,
+        }
+    }
+
+    fn handle(
+        &mut self,
+        queue: u16,
+        chain: &[VirtioDesc],
+        mem: &dyn GuestMem,
+    ) -> OmniResult<Option<u32>> {
+        match queue {
+            RX_QUEUE => Ok(None),
+            TX_QUEUE => {
+                for desc in chain {
+                    if desc.flags & VIRTQ_DESC_F_WRITE != 0 {
+                        continue;
+                    }
+                    let data = mem.read_guest(desc.addr, desc.len as usize)?;
+                    let _ = self.output.write_all(&data);
+                }
+                let _ = self.output.flush();
+                Ok(Some(0))
+            }
+            _ => Ok(Some(0)),
+        }
+    }
+
+    fn reset(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhetsim_core::error::OmniError;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    struct TestMem {
+        data: Mutex<Vec<u8>>,
+    }
+
+    impl TestMem {
+        fn new(size: usize) -> Self {
+            Self {
+                data: Mutex::new(vec![0; size]),
+            }
+        }
+    }
+
+    impl GuestMem for TestMem {
+        fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+            let data = self.data.lock().unwrap();
+            let start = addr as usize;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| OmniError::InvalidConfig("guest read overflow".into()))?;
+            data.get(start..end)
+                .map(|slice| slice.to_vec())
+                .ok_or(OmniError::AddressNotMapped(addr))
+        }
+
+        fn write_guest(&self, addr: u64, bytes: &[u8]) -> OmniResult<()> {
+            let mut data = self.data.lock().unwrap();
+            let start = addr as usize;
+            let end = start
+                .checked_add(bytes.len())
+                .ok_or_else(|| OmniError::InvalidConfig("guest write overflow".into()))?;
+            let slice = data
+                .get_mut(start..end)
+                .ok_or(OmniError::AddressNotMapped(addr))?;
+            slice.copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn descriptor(addr: u64, len: u32, writable: bool) -> VirtioDesc {
+        VirtioDesc {
+            addr,
+            len,
+            flags: if writable { VIRTQ_DESC_F_WRITE } else { 0 },
+        }
+    }
+
+    #[test]
+    fn config_and_features() {
+        let console = VirtioConsole::new();
+        assert_eq!(console.device_type(), 3);
+        assert_eq!(
+            console.features(),
+            VIRTIO_F_VERSION_1 | VIRTIO_CONSOLE_F_SIZE
+        );
+        assert_eq!(console.num_queues(), 2);
+        assert_eq!(console.config_read(0), 1);
+        assert_eq!(console.config_read(1), 0);
+        assert_eq!(console.config_read(4), 80);
+        assert_eq!(console.config_read(6), 24);
+    }
+
+    #[test]
+    fn transmit_is_written_to_the_sink() {
+        let sink = SharedSink::default();
+        let mut console = VirtioConsole::with_output(Box::new(sink.clone()));
+        let mem = TestMem::new(0x2000);
+        mem.write_guest(0x1000, b"hello").unwrap();
+        mem.write_guest(0x1010, b" world").unwrap();
+        let chain = [descriptor(0x1000, 5, false), descriptor(0x1010, 6, false)];
+        assert_eq!(console.handle(1, &chain, &mem).unwrap(), Some(0));
+        assert_eq!(&*sink.0.lock().unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn receive_queue_keeps_buffers_queued() {
+        let mut console = VirtioConsole::with_output(Box::new(SharedSink::default()));
+        let mem = TestMem::new(0x2000);
+        let chain = [descriptor(0x1000, 64, true)];
+        assert_eq!(console.handle(0, &chain, &mem).unwrap(), None);
+        assert_eq!(mem.read_guest(0x1000, 4).unwrap(), vec![0; 4]);
+    }
+}

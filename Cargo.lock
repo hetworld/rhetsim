@@ -645,6 +645,7 @@ dependencies = [
  "rhetsim-core",
  "rhetsim-virtio",
  "rhetsim-virtio-blk",
+ "rhetsim-virtio-console",
  "rhetsim-virtio-net",
 ]
 
@@ -794,6 +795,14 @@ dependencies = [
 
 [[package]]
 name = "rhetsim-virtio-blk"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "rhetsim-virtio",
+]
+
+[[package]]
+name = "rhetsim-virtio-console"
 version = "0.1.0"
 dependencies = [
  "rhetsim-core",

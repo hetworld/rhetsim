@@ -28,7 +28,7 @@ rhetsim-bus-pci
         ↑
 rhetsim-virtio            (virtqueue + virtio-pci transport)
         ↑
-rhetsim-virtio-net / rhetsim-virtio-blk
+rhetsim-virtio-net / rhetsim-virtio-blk / rhetsim-virtio-console
         ↑
 rhetsim-cpu-x86           (KVM glue: PIO/MMIO routing, MSI sender,
                            guest-memory adapter)

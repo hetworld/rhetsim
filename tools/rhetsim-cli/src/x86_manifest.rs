@@ -128,6 +128,10 @@ fn create_bzimage(
         cpu.add_virtio_blk_file(&path)
             .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
     }
+    if config_bool(&desc.config, &["virtio_console"]).unwrap_or(false) {
+        cpu.add_virtio_console()
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
     let net_setting = config_str(&desc.config, &["virtio_net"]);
     let net_enabled =
         config_bool(&desc.config, &["virtio_net", "net"]).unwrap_or(false) || net_setting.is_some();

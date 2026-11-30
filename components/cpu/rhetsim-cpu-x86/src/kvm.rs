@@ -32,8 +32,9 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
-use rhetsim_virtio::VirtioPci;
+use rhetsim_virtio::{VirtioBackend, VirtioPci};
 use rhetsim_virtio_blk::VirtioBlk;
+use rhetsim_virtio_console::VirtioConsole;
 use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
@@ -932,13 +933,22 @@ impl KvmCpu {
     }
 
     fn attach_virtio_blk(&mut self, blk: VirtioBlk) -> OmniResult<()> {
+        self.attach_virtio(Box::new(blk))
+    }
+
+    /// Attach a virtio-console device; guest output is mirrored to stdout.
+    pub fn add_virtio_console(&mut self) -> OmniResult<()> {
+        self.attach_virtio(Box::new(VirtioConsole::new()))
+    }
+
+    fn attach_virtio(&mut self, backend: Box<dyn VirtioBackend>) -> OmniResult<()> {
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
         });
         let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
         let bdf = bus.next_bdf();
-        bus.add_device(Box::new(VirtioPci::new(bdf, Box::new(blk), mem, msi)));
+        bus.add_device(Box::new(VirtioPci::new(bdf, backend, mem, msi)));
         Ok(())
     }
 
@@ -954,14 +964,7 @@ impl KvmCpu {
         }
         let kicker: Arc<dyn RxKicker> = self.rx.clone();
         let net = VirtioNet::with_kind([0x52, 0x54, 0x00, 0x12, 0x34, 0x56], kind, kicker)?;
-        let mem: Arc<dyn GuestMem> = self.mem.clone();
-        let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
-            vm: Arc::clone(&self.vm),
-        });
-        let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
-        let bdf = bus.next_bdf();
-        bus.add_device(Box::new(VirtioPci::new(bdf, Box::new(net), mem, msi)));
-        Ok(())
+        self.attach_virtio(Box::new(net))
     }
 
     /// Treat a write to `port` as a guest exit (a minimal debug-exit device).

@@ -167,6 +167,7 @@ fn print_usage() {
     eprintln!("  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)");
     eprintln!("  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)");
     eprintln!("  --virtio-blk <path>  Attach a virtio-blk disk (raw or qcow2; qcow2 writes to <path>.cow)");
+    eprintln!("  --virtio-console     Attach a virtio-console device (hvc0, output to stdout)");
     eprintln!("  --virtio-net         Attach a virtio-net NIC");
     eprintln!(
         "  --net-backend <spec> virtio-net backend: null, loopback, socket-connect:HOST:PORT,"
@@ -186,6 +187,7 @@ fn print_usage() {
     eprintln!("  config.cmdline       Kernel command line (alias: config.append)");
     eprintln!("  config.acpi          Install ACPI tables (default: on for bzImage)");
     eprintln!("  config.virtio_blk    Disk image for virtio-blk: raw, or qcow2 via <path>.cow (alias: disk)");
+    eprintln!("  config.virtio_console  Attach a virtio-console device (hvc0)");
     eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
     eprintln!("  config.net_backend   virtio-net backend (null, loopback, socket-*, tap[:NAME])");
     eprintln!("  config.console       Mirror COM1 to stdout (default: on)");

@@ -229,6 +229,10 @@ fn run_bzimage(
         cpu.add_virtio_blk_file(std::path::Path::new(&path))
             .map_err(|error| format!("virtio-blk image '{path}': {error}"))?;
     }
+    if args.iter().any(|arg| arg == "--virtio-console") {
+        cpu.add_virtio_console()
+            .map_err(|error| error.to_string())?;
+    }
     let net_backend = crate::parse_str_opt(args, "--net-backend");
     if args.iter().any(|arg| arg == "--virtio-net") {
         let kind = match net_backend.as_deref() {
