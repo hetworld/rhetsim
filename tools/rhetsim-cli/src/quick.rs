@@ -29,6 +29,9 @@ pub struct QuickConfig {
     pub cpu: Option<String>,
     pub memory: u64,
     pub smp: usize,
+    /// Optional socket count for a generated `/cpus/cpu-map`; `None` keeps
+    /// the flat topology (no cpu-map node).
+    pub sockets: Option<usize>,
     pub firmware: Option<String>,
     pub kernel: Option<String>,
     pub initrd: Option<String>,
@@ -47,6 +50,7 @@ impl Default for QuickConfig {
             cpu: None,
             memory: 64 * 1024 * 1024,
             smp: 2,
+            sockets: None,
             firmware: None,
             kernel: None,
             initrd: None,
@@ -155,7 +159,9 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             }
             "-smp" | "--smp" => {
                 let value = take_value(args, &mut index, inline, flag)?;
-                config.smp = parse_smp(&value)?;
+                let (smp, sockets) = parse_smp(&value)?;
+                config.smp = smp;
+                config.sockets = sockets;
             }
             "-bios" | "--bios" | "-firmware" | "--firmware" => {
                 config.firmware = Some(take_value(args, &mut index, inline, flag)?);
@@ -219,14 +225,56 @@ fn take_value(
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-fn parse_smp(value: &str) -> Result<usize, String> {
-    let smp: usize = value
+fn parse_smp(value: &str) -> Result<(usize, Option<usize>), String> {
+    let mut parts = value.split(',');
+    let first = parts.next().unwrap_or_default();
+    let (cpus, mut sockets) = match first.split_once('=') {
+        Some(("cpus", count)) => (count, None),
+        Some((key, _)) => {
+            return Err(format!(
+                "unsupported -smp key '{key}' (expected cpus or sockets)"
+            ))
+        }
+        None => (first, None),
+    };
+    let smp: usize = cpus
         .parse()
         .map_err(|_| format!("invalid -smp value '{value}'"))?;
+    for part in parts {
+        let (key, raw) = part
+            .split_once('=')
+            .ok_or_else(|| format!("invalid -smp option '{part}' (expected key=value)"))?;
+        match key {
+            "sockets" => {
+                let count: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid -smp sockets value '{raw}'"))?;
+                if count == 0 {
+                    return Err("-smp sockets must be at least 1".to_string());
+                }
+                if sockets.replace(count).is_some() {
+                    return Err("-smp sockets specified more than once".to_string());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported -smp option '{other}' (only sockets is supported)"
+                ))
+            }
+        }
+    }
     if !(1..=64).contains(&smp) {
         return Err(format!("-smp must be between 1 and 64, got {smp}"));
     }
-    Ok(smp)
+    if let Some(sockets) = sockets {
+        if sockets > smp {
+            return Err(format!("-smp sockets={sockets} exceeds the {smp} CPUs"));
+        }
+        if !smp.is_multiple_of(sockets) {
+            return Err(format!("-smp {smp} is not divisible by sockets={sockets}"));
+        }
+    }
+    Ok((smp, sockets))
 }
 
 fn parse_size(value: &str) -> Result<u64, String> {
@@ -293,13 +341,22 @@ pub fn build_manifest(config: &QuickConfig) -> Result<Manifest, String> {
     ];
 
     let mut initiators = Vec::with_capacity(config.smp);
+    let cores_per_socket = match config.sockets {
+        Some(sockets) if sockets > 0 && config.smp.is_multiple_of(sockets) => {
+            Some(config.smp / sockets)
+        }
+        Some(_) => {
+            return Err("-smp sockets must be non-zero and divide the hart count".to_string())
+        }
+        None => None,
+    };
     for index in 0..config.smp {
         let id = format!("rv-core{index}");
-        units.push(unit(
-            &id,
-            "rhetsim-cpu-riscv",
-            json!({ "mem_base": DRAM_BASE, "cpu_type": profile }),
-        ));
+        let mut cpu_config = json!({ "mem_base": DRAM_BASE, "cpu_type": profile });
+        if let Some(cores_per_socket) = cores_per_socket {
+            cpu_config["socket"] = json!(index / cores_per_socket);
+        }
+        units.push(unit(&id, "rhetsim-cpu-riscv", cpu_config));
         initiators.push(id);
     }
 
@@ -744,5 +801,49 @@ mod tests {
             };
             assert_eq!(config.cpu_profile().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn parses_smp_with_sockets() {
+        assert_eq!(parse_smp("4").unwrap(), (4, None));
+        assert_eq!(parse_smp("cpus=4").unwrap(), (4, None));
+        assert_eq!(parse_smp("4,sockets=2").unwrap(), (4, Some(2)));
+        assert_eq!(parse_smp("cpus=4,sockets=2").unwrap(), (4, Some(2)));
+        assert_eq!(parse_smp("4,sockets=1").unwrap(), (4, Some(1)));
+        assert!(parse_smp("4,sockets=3").is_err());
+        assert!(parse_smp("4,sockets=0").is_err());
+        assert!(parse_smp("4,sockets=2,sockets=1").is_err());
+        assert!(parse_smp("4,sockets=2,cores=2").is_err());
+        assert!(parse_smp("4,bogus=2").is_err());
+        assert!(parse_smp("0").is_err());
+    }
+
+    #[test]
+    fn assigns_sockets_in_manifest() {
+        let config = parse(&[
+            "rhetsim-cli".to_string(),
+            "-smp".to_string(),
+            "4,sockets=2".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(config.sockets, Some(2));
+        let manifest = build_manifest(&config).expect("build");
+        let cpu_sockets: Vec<u64> = manifest
+            .units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-cpu-riscv")
+            .map(|unit| unit.config["socket"].as_u64().expect("socket"))
+            .collect();
+        assert_eq!(cpu_sockets, vec![0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn default_manifest_has_no_socket_config() {
+        let manifest = build_manifest(&QuickConfig::default()).expect("build");
+        assert!(manifest
+            .units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-cpu-riscv")
+            .all(|unit| unit.config.get("socket").is_none()));
     }
 }

@@ -20,7 +20,7 @@ rhetsim-cli -machine virt -cpu rv64imac -m 64M -smp 2 \
 | `-machine <virt\|advanced\|k230\|visionfive2>` | 预设（默认 `virt`） |
 | `-cpu <profile>` | CPU 配置档；覆盖预设 |
 | `-m <size>` | DRAM 大小（`64M`、`128M`、`1G`…；默认 64M） |
-| `-smp <n>` | hart 数量（默认 2） |
+| `-smp <n>[,sockets=<n>]` | hart 数量（默认 2）；`sockets=S` 生成 S 个 socket 的 cpu-map |
 | `-bios`、`-firmware` | OpenSBI/固件镜像 |
 | `-kernel`、`-initrd` | Linux 镜像和 initrd |
 | `-dtb <path>` | 外部 DTB（默认生成） |
@@ -52,6 +52,7 @@ rhetsim-cli -machine virt -cpu rv64imac -m 64M -smp 2 \
 | 节点 | 来源 |
 |---|---|
 | `/cpus/cpu@N` | 每个 `rhetsim-cpu-riscv` 一个；`riscv,isa` 来自 CPU 配置档 |
+| `/cpus/cpu-map` | CPU 单元声明 socket 时生成 socketN/cluster0/coreN；否则不生成 |
 | `/memory@base` | `rhetsim-mem-dram` 的 base/size |
 | `/soc/clint@base` | `rhetsim-intc-clint`，每 hart 的软件/定时器中断 |
 | `/soc/interrupt-controller@base` | `rhetsim-intc-plic`，M/S context |
@@ -61,12 +62,31 @@ rhetsim-cli -machine virt -cpu rv64imac -m 64M -smp 2 \
 `--print-dtb` 查看生成的 DTS；`--dtb-out` 写出 DTB，配合
 `--print-manifest` 输出的扁平 manifest 即可在 manifest 模式下启动。
 
+## CPU socket 分组
+
+manifest 模式下，`rhetsim-cpu-riscv` 单元可以在 `[units.config]` 里声明
+`socket = <id>`。要求所有 CPU 都声明或者都不声明，id 从 0 开始连续。声明后
+`DtbBuilder` 会生成标准的 `/cpus/cpu-map`：
+
+- 多 socket → `cpu-map/socketN/cluster0/coreN`，每个 core 的 `cpu` 属性指向
+  对应 `cpu@N` 的 phandle；
+- 单 socket → `cpu-map/cluster0/coreN`（binding 约定的单 socket 形式）；
+- 完全没有 `socket` → 不生成 `cpu-map`，Linux 保持扁平 fallback 拓扑。
+
+Linux 会把该层级映射为 `physical_package_id`（socket）、`cluster_id` 和
+`core_id`；设备树 binding 没有 die 层级。快速模式用
+`-smp <n>,sockets=<n>` 暴露同样的布局（n 必须能被 sockets 整除），并按连续
+区间把 CPU 分配到 socket。目前只建模 socket 分组，`cores=` 和 `threads=`
+会被拒绝。manifest 模式显式传入 `-dtb` 时使用该设备树；要带上 cpu-map 需要
+用同一 manifest 重新生成 DTB（`--dtb-out`）。
+
 ## 限制
 
 - 预设复用参考 virt board 的设备图；`k230`、`visionfive2` 目前是 SoC 组合，
   还不是完整板级模型。
-- `-smp` 必须与客户内核的 `CONFIG_NR_CPUS` 一致；仓库提供的内核启动 2 个
-  hart。
+- `-smp` 不得超过客户内核的 `CONFIG_NR_CPUS`。rhetsim-dev-platform 的内核
+  使用平台最大值（64），`scripts/build-smp-kernel.sh` 构建的共享基准内核也
+  使用同样的上限，因此 1–64 hart 都无需重建内核。
 - 快速模式覆盖 DRAM、CLINT、PLIC、UART；PCIe、virtio、复位/电源总线和异构
   拓扑请使用 manifest 模式。
 

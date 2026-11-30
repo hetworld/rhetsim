@@ -142,7 +142,7 @@ fn print_usage() {
     eprintln!("  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)");
     eprintln!("  -cpu <profile>       CPU profile (default: from -machine)");
     eprintln!("  -m <size>            Memory size (64M, 128M, 1G; default: 64M)");
-    eprintln!("  -smp <n>             Number of harts (default: 2)");
+    eprintln!("  -smp <n>[,sockets=<n>]  Number of harts (default: 2); sockets adds a cpu-map");
     eprintln!("  -bios <path>         Firmware image (alias: -firmware)");
     eprintln!("  -kernel <path>       Kernel image");
     eprintln!("  -initrd <path>       Initrd image");

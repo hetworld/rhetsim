@@ -106,6 +106,7 @@ impl<'a> DtbBuilder<'a> {
         let units = self.collect_units()?;
         let cpu_count = units.cpus.len();
         let isa = self.common_isa(&units.cpus)?;
+        let cpu_sockets = self.cpu_sockets(&units.cpus)?;
 
         let mut next_phandle = 1u32;
         let mut alloc_phandle = || {
@@ -116,6 +117,17 @@ impl<'a> DtbBuilder<'a> {
             Ok::<u32, DtbError>(phandle)
         };
         let plic_phandle = alloc_phandle()?;
+        // CPU phandles only exist when a cpu-map references the CPU nodes.
+        let cpu_phandles = match &cpu_sockets {
+            Some(_) => {
+                let mut phandles = Vec::with_capacity(cpu_count);
+                for _ in 0..cpu_count {
+                    phandles.push(alloc_phandle()?);
+                }
+                Some(phandles)
+            }
+            None => None,
+        };
         let mut cpu_intc_phandles = Vec::with_capacity(cpu_count);
         for _ in 0..cpu_count {
             cpu_intc_phandles.push(alloc_phandle()?);
@@ -159,6 +171,9 @@ impl<'a> DtbBuilder<'a> {
             node.set_property(Property::string("compatible", "riscv"));
             node.set_property(Property::string("riscv,isa", isa));
             node.set_property(Property::string("mmu-type", "riscv,sv39"));
+            if let Some(phandles) = &cpu_phandles {
+                node.set_property(Property::cells("phandle", &[phandles[index]]));
+            }
 
             let mut intc = Node::new("interrupt-controller");
             intc.set_property(Property::cells("#address-cells", &[0]));
@@ -169,6 +184,9 @@ impl<'a> DtbBuilder<'a> {
             node.add_child(intc);
 
             cpus.add_child(node);
+        }
+        if let (Some(sockets), Some(phandles)) = (&cpu_sockets, &cpu_phandles) {
+            cpus.add_child(build_cpu_map(sockets, phandles));
         }
         root.add_child(cpus);
 
@@ -328,6 +346,71 @@ impl<'a> DtbBuilder<'a> {
         }
         common.ok_or_else(|| DtbError::invalid("manifest has no CPU profiles"))
     }
+
+    /// Read the optional per-CPU `socket` config key.
+    ///
+    /// Returns one socket id per CPU in manifest order, or `None` when no CPU
+    /// declares one. A partial declaration is rejected so the generated
+    /// `cpu-map` always covers every hart; ids must be contiguous from 0
+    /// because the device-tree binding names the nodes `socket0..socketN`.
+    fn cpu_sockets(&self, cpus: &[&UnitDesc]) -> Result<Option<Vec<u32>>, DtbError> {
+        let mut sockets = Vec::with_capacity(cpus.len());
+        let mut unassigned = Vec::new();
+        for cpu in cpus {
+            match cpu.config.get("socket") {
+                None | Some(serde_json::Value::Null) => {
+                    sockets.push(None);
+                    unassigned.push(cpu.id.as_str());
+                }
+                Some(value) => {
+                    let socket = value.as_u64().ok_or_else(|| {
+                        DtbError::invalid(format!(
+                            "CPU unit '{}' has a 'socket' value that is not an unsigned integer",
+                            cpu.id
+                        ))
+                    })?;
+                    let socket = u32::try_from(socket).map_err(|_| {
+                        DtbError::invalid(format!(
+                            "CPU unit '{}' has a 'socket' value that does not fit u32",
+                            cpu.id
+                        ))
+                    })?;
+                    sockets.push(Some(socket));
+                }
+            }
+        }
+        if unassigned.len() == cpus.len() {
+            return Ok(None);
+        }
+        if let Some(id) = unassigned.first() {
+            return Err(DtbError::invalid(format!(
+                "CPU unit '{id}' has no 'socket' but other CPUs declare one; \
+                 set 'socket' on every CPU or on none"
+            )));
+        }
+        let sockets: Vec<u32> = sockets.into_iter().flatten().collect();
+        let socket_count = sockets
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |max| max as usize + 1);
+        if socket_count > cpus.len() {
+            return Err(DtbError::invalid(format!(
+                "CPU socket ids imply {socket_count} sockets but there are only {} CPUs",
+                cpus.len()
+            )));
+        }
+        let mut seen = vec![false; socket_count];
+        for socket in &sockets {
+            seen[*socket as usize] = true;
+        }
+        if let Some(gap) = seen.iter().position(|seen| !seen) {
+            return Err(DtbError::invalid(format!(
+                "CPU sockets must be numbered contiguously from 0; socket {gap} has no CPU"
+            )));
+        }
+        Ok(Some(sockets))
+    }
 }
 
 struct PlatformUnits<'a> {
@@ -384,6 +467,42 @@ fn reg_cells(base: u64, size: u64) -> Vec<u32> {
     let base = u64_cells(base);
     let size = u64_cells(size);
     vec![base[0], base[1], size[0], size[1]]
+}
+
+/// Build the `/cpus/cpu-map` node for socket-level grouping.
+///
+/// Multi-socket trees use the binding's `socketN/clusterN/coreN` hierarchy;
+/// a single socket puts `cluster0` directly under `cpu-map`, the canonical
+/// single-socket form. Each hart is modelled as one core.
+fn build_cpu_map(sockets: &[u32], cpu_phandles: &[u32]) -> Node {
+    let socket_count = sockets
+        .iter()
+        .copied()
+        .max()
+        .map_or(0, |max| max as usize + 1);
+    let multi_socket = socket_count > 1;
+    let mut cpu_map = Node::new("cpu-map");
+    for socket in 0..socket_count {
+        let mut cluster = Node::new("cluster0");
+        let mut core_id = 0u32;
+        for (cpu, socket_id) in sockets.iter().enumerate() {
+            if *socket_id as usize != socket {
+                continue;
+            }
+            let mut core = Node::new(format!("core{core_id}"));
+            core.set_property(Property::cells("cpu", &[cpu_phandles[cpu]]));
+            cluster.add_child(core);
+            core_id += 1;
+        }
+        if multi_socket {
+            let mut socket_node = Node::new(format!("socket{socket}"));
+            socket_node.add_child(cluster);
+            cpu_map.add_child(socket_node);
+        } else {
+            cpu_map.add_child(cluster);
+        }
+    }
+    cpu_map
 }
 
 /// Convenience for callers that have a DTB file rather than bytes.
@@ -484,5 +603,150 @@ mod tests {
             chosen.cells("linux,initrd-start"),
             Some(vec![0, 0x8100_0000])
         );
+    }
+
+    /// Reference manifest with the CPU units replaced by `sockets.len()`
+    /// socket-assigned harts; CLINT/PLIC are widened to match.
+    fn socketed_manifest(sockets: &[u32]) -> Manifest {
+        let mut manifest = load_from_file(&reference("riscv-virt.toml")).expect("load manifest");
+        let cpu_template = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-cpu-riscv")
+            .expect("cpu template")
+            .clone();
+        manifest
+            .units
+            .retain(|unit| unit.kind != "rhetsim-cpu-riscv");
+        for (index, socket) in sockets.iter().enumerate() {
+            let mut cpu = cpu_template.clone();
+            cpu.id = format!("rv-core{index}");
+            cpu.config["socket"] = serde_json::json!(*socket);
+            manifest.units.push(cpu);
+        }
+        let cpu_count = sockets.len() as u64;
+        for unit in &mut manifest.units {
+            match unit.kind.as_str() {
+                "rhetsim-intc-clint" => unit.config["num_harts"] = serde_json::json!(cpu_count),
+                "rhetsim-intc-plic" => {
+                    unit.config["num_contexts"] = serde_json::json!(cpu_count * 2)
+                }
+                _ => {}
+            }
+        }
+        manifest
+    }
+
+    fn build_with_sockets(sockets: &[u32]) -> Fdt {
+        let manifest = socketed_manifest(sockets);
+        let bytes = DtbBuilder::new(&manifest, &RiscvProfileSource)
+            .expect("builder")
+            .build()
+            .expect("build DTB");
+        Fdt::parse(&bytes).expect("parse generated DTB")
+    }
+
+    fn build_error(manifest: &Manifest) -> String {
+        DtbBuilder::new(manifest, &RiscvProfileSource)
+            .expect("builder")
+            .build()
+            .expect_err("expected DTB error")
+            .to_string()
+    }
+
+    #[test]
+    fn builds_multi_socket_cpu_map() {
+        let fdt = build_with_sockets(&[0, 0, 1, 1]);
+        for path in [
+            "/cpus/cpu-map/socket0/cluster0/core0",
+            "/cpus/cpu-map/socket0/cluster0/core1",
+            "/cpus/cpu-map/socket1/cluster0/core0",
+            "/cpus/cpu-map/socket1/cluster0/core1",
+        ] {
+            assert!(fdt.find(path).is_some(), "missing {path}");
+        }
+        // Core ids restart per socket and the socket nodes replace the
+        // single-socket cluster directly under cpu-map.
+        assert!(fdt.find("/cpus/cpu-map/socket0/cluster0/core2").is_none());
+        assert!(fdt.find("/cpus/cpu-map/cluster0").is_none());
+
+        let cpu0_phandle = fdt
+            .find("/cpus/cpu@0")
+            .expect("cpu0")
+            .cells("phandle")
+            .expect("cpu0 phandle")[0];
+        assert_eq!(
+            fdt.find("/cpus/cpu-map/socket0/cluster0/core0")
+                .expect("socket0 core0")
+                .cells("cpu"),
+            Some(vec![cpu0_phandle])
+        );
+        let cpu2_phandle = fdt
+            .find("/cpus/cpu@2")
+            .expect("cpu2")
+            .cells("phandle")
+            .expect("cpu2 phandle")[0];
+        assert_eq!(
+            fdt.find("/cpus/cpu-map/socket1/cluster0/core0")
+                .expect("socket1 core0")
+                .cells("cpu"),
+            Some(vec![cpu2_phandle])
+        );
+    }
+
+    #[test]
+    fn single_socket_puts_cluster_under_cpu_map() {
+        let fdt = build_with_sockets(&[0, 0]);
+        assert!(fdt.find("/cpus/cpu-map/cluster0/core0").is_some());
+        assert!(fdt.find("/cpus/cpu-map/cluster0/core1").is_some());
+        assert!(fdt.find("/cpus/cpu-map/socket0").is_none());
+    }
+
+    #[test]
+    fn flat_manifest_has_no_cpu_map() {
+        let fdt = build("riscv-virt.toml");
+        assert!(fdt.find("/cpus/cpu-map").is_none());
+        assert!(fdt
+            .find("/cpus/cpu@0")
+            .expect("cpu0")
+            .cells("phandle")
+            .is_none());
+    }
+
+    #[test]
+    fn rejects_partial_socket_assignment() {
+        let mut manifest = socketed_manifest(&[0, 0]);
+        let cpu = manifest
+            .units
+            .iter_mut()
+            .find(|unit| unit.id == "rv-core1")
+            .expect("rv-core1");
+        cpu.config
+            .as_object_mut()
+            .expect("cpu config object")
+            .remove("socket");
+        let error = build_error(&manifest);
+        assert!(error.contains("rv-core1"), "{error}");
+        assert!(error.contains("has no 'socket'"), "{error}");
+    }
+
+    #[test]
+    fn rejects_non_contiguous_socket_ids() {
+        let error = build_error(&socketed_manifest(&[0, 2, 0, 2]));
+        assert!(error.contains("contiguously"), "{error}");
+        assert!(error.contains("socket 1"), "{error}");
+    }
+
+    #[test]
+    fn rejects_non_integer_socket_id() {
+        let mut manifest = socketed_manifest(&[0, 0]);
+        let cpu = manifest
+            .units
+            .iter_mut()
+            .find(|unit| unit.id == "rv-core0")
+            .expect("rv-core0");
+        cpu.config["socket"] = serde_json::json!("zero");
+        let error = build_error(&manifest);
+        assert!(error.contains("unsigned integer"), "{error}");
     }
 }
