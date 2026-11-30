@@ -643,6 +643,8 @@ dependencies = [
  "libc",
  "rhetsim-bus-pci",
  "rhetsim-core",
+ "rhetsim-virtio",
+ "rhetsim-virtio-net",
 ]
 
 [[package]]
@@ -787,6 +789,14 @@ version = "0.1.0"
 dependencies = [
  "rhetsim-bus-pci",
  "rhetsim-core",
+]
+
+[[package]]
+name = "rhetsim-virtio-net"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "rhetsim-virtio",
 ]
 
 [[package]]

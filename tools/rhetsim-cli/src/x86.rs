@@ -225,6 +225,10 @@ fn run_bzimage(
         )
         .map_err(|error| error.to_string())?;
 
+    if args.iter().any(|arg| arg == "--virtio-net") {
+        cpu.add_virtio_net().map_err(|error| error.to_string())?;
+    }
+
     info!(
         target: "x86-kvm",
         "Booting bzImage at {:#x} (boot_params {:#x}, {} vCPU(s), memory {} MiB, initrd {})",

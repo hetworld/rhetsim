@@ -123,6 +123,11 @@ fn create_bzimage(
         )
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
 
+    if config_bool(&desc.config, &["virtio_net", "net"]).unwrap_or(false) {
+        cpu.add_virtio_net()
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
+
     let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
     cpu.set_console(console);
     if let Some(bus) = bus {

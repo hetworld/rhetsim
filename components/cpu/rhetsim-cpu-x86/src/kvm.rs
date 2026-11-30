@@ -29,8 +29,11 @@ use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::mem::MemAccessSize;
+use rhetsim_core::irq::{MsiDesc, MsiSender};
+use rhetsim_core::mem::{GuestMem, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_virtio::VirtioPci;
+use rhetsim_virtio_net::VirtioNet;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,6 +179,15 @@ impl Drop for GuestMemory {
     }
 }
 
+impl GuestMem for GuestMemory {
+    fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+        GuestMemory::read(self, addr, len)
+    }
+
+    fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
+        GuestMemory::write(self, addr, data)
+    }
+}
 
 /// State shared by the per-vCPU threads of an SMP VM.
 struct SmpShared {
@@ -618,6 +630,29 @@ pub struct KvmCpu {
     pm_start: Instant,
 }
 
+/// MSI-X message injection through `KVM_SIGNAL_MSI`.
+struct KvmMsiSender {
+    vm: Arc<VmFd>,
+}
+
+impl MsiSender for KvmMsiSender {
+    fn send_msi(&self, desc: &MsiDesc) -> OmniResult<()> {
+        let msi = kvm_msi {
+            address_lo: desc.addr as u32,
+            address_hi: (desc.addr >> 32) as u32,
+            data: desc.data,
+            flags: 0,
+            devid: 0,
+            pad: [0; 12],
+        };
+        let _ret = self
+            .vm
+            .signal_msi(msi)
+            .map_err(|e| kvm_err("signal MSI-X", e))?;
+        Ok(())
+    }
+}
+
 impl KvmCpu {
     /// Whether `/dev/kvm` can be opened on this host.
     pub fn available() -> bool {
@@ -798,6 +833,24 @@ impl KvmCpu {
     /// Attach the MemBus used to service MMIO exits.
     pub fn set_bus(&mut self, bus: Arc<MemBus>) {
         self.bus = Some(bus);
+    }
+
+    /// Attach a virtio-net device. TX packets are dropped and no RX packets
+    /// are produced, which is enough for driver/stack probing and tests.
+    pub fn add_virtio_net(&mut self) -> OmniResult<()> {
+        let mem: Arc<dyn GuestMem> = self.mem.clone();
+        let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
+            vm: Arc::clone(&self.vm),
+        });
+        let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        let bdf = bus.next_bdf();
+        bus.add_device(Box::new(VirtioPci::new(
+            bdf,
+            Box::new(VirtioNet::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])),
+            mem,
+            msi,
+        )));
+        Ok(())
     }
 
     /// Treat a write to `port` as a guest exit (a minimal debug-exit device).

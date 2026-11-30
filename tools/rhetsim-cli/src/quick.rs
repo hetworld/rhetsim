@@ -190,7 +190,7 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--print-dtb" => {
                 config.print_dtb = true;
             }
-            "--batch" | "--no-jit" | "--mttcg" => {}
+            "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" => {}
             "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
             | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
             | "--mttcg-clock" | "--mttcg-slice" | "--load-addr" | "--entry" | "--stack"
