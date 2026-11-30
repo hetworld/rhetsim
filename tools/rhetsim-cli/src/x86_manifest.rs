@@ -123,6 +123,13 @@ fn create_bzimage(
         )
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
 
+    if let Some(path) = config_str(&desc.config, &["virtio_blk", "disk"]) {
+        let path = resolve(manifest_dir, path);
+        let disk = std::fs::read(&path)
+            .map_err(|error| format!("read virtio-blk image '{}': {error}", path.display()))?;
+        cpu.add_virtio_blk(disk)
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
     if config_bool(&desc.config, &["virtio_net", "net"]).unwrap_or(false) {
         cpu.add_virtio_net()
             .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;

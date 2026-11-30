@@ -19,16 +19,16 @@
 //!   7. Writes 0xCAFEBABE to PCIe BAR0, reads back
 //!   8. Stores all results to DRAM, halts via SVC
 
+use rhetsim_bus_pci::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_cpu_arm::cpu::ArmCpu;
 use rhetsim_intc_gicv3::Gicv3;
 use rhetsim_io_dma::DmaEngine;
-use rhetsim_bus_pci::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_io_uart::Uart;
-use rhetsim_virtio::VirtioConsole;
 use rhetsim_mem_dram::Dram;
+use rhetsim_virtio::VirtioConsole;
 use std::sync::Arc;
 
 const DRAM_BASE: u64 = 0x0000_0000;

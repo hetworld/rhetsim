@@ -33,6 +33,7 @@ use rhetsim_core::irq::{MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_virtio::VirtioPci;
+use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_net::VirtioNet;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
@@ -833,6 +834,23 @@ impl KvmCpu {
     /// Attach the MemBus used to service MMIO exits.
     pub fn set_bus(&mut self, bus: Arc<MemBus>) {
         self.bus = Some(bus);
+    }
+
+    /// Attach a virtio-blk device backed by a raw disk image in host memory.
+    pub fn add_virtio_blk(&mut self, disk: Vec<u8>) -> OmniResult<()> {
+        let mem: Arc<dyn GuestMem> = self.mem.clone();
+        let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
+            vm: Arc::clone(&self.vm),
+        });
+        let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        let bdf = bus.next_bdf();
+        bus.add_device(Box::new(VirtioPci::new(
+            bdf,
+            Box::new(VirtioBlk::new(disk)),
+            mem,
+            msi,
+        )));
+        Ok(())
     }
 
     /// Attach a virtio-net device. TX packets are dropped and no RX packets

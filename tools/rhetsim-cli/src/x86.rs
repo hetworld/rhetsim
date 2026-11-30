@@ -225,6 +225,12 @@ fn run_bzimage(
         )
         .map_err(|error| error.to_string())?;
 
+    if let Some(path) = crate::parse_str_opt(args, "--virtio-blk") {
+        let disk = std::fs::read(&path)
+            .map_err(|error| format!("read virtio-blk image '{path}': {error}"))?;
+        cpu.add_virtio_blk(disk)
+            .map_err(|error| error.to_string())?;
+    }
     if args.iter().any(|arg| arg == "--virtio-net") {
         cpu.add_virtio_net().map_err(|error| error.to_string())?;
     }

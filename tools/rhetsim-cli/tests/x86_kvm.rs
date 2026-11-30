@@ -443,7 +443,7 @@ fn pci_enum_payload(expected: u32) -> Vec<u8> {
     code.extend_from_slice(&0x8000_0800u32.to_le_bytes());
     code.extend_from_slice(&[0xba, 0xf8, 0x0c, 0x00, 0x00, 0xef]); // mov edx,0xcf8; out dx,eax
     code.extend_from_slice(&[0xba, 0xfc, 0x0c, 0x00, 0x00, 0xed]); // mov edx,0xcfc; in eax,dx
-    code.push(0x3d); // cmp eax, 0x10421af4 (virtio-blk)
+    code.push(0x3d); // cmp eax, expected vendor/device
     code.extend_from_slice(&expected.to_le_bytes());
     code.extend_from_slice(&[0xb0, b'F']); // mov al,'F'
     code.extend_from_slice(&[0x75, 0x02]); // jne +2 (skip mov al,'P')
@@ -460,7 +460,8 @@ fn manifest_mode_enumerates_virtio_net() {
         return;
     }
 
-    let dir = std::env::temp_dir().join(format!("rhetsim-cli-x86-virtio-net-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("rhetsim-cli-x86-virtio-net-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let image = synthetic_bzimage(&pci_enum_payload(0x1041_1af4), 0x20_0000);
     std::fs::write(dir.join("fake.bzImage"), image).expect("write bzImage");
@@ -477,6 +478,52 @@ backend = "kvm"
 memory_size = 33554432
 payload = "fake.bzImage"
 virtio_net = true
+cmdline = "console=ttyS0"
+"#,
+    )
+    .expect("write manifest");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+        .arg(dir.join("platform.toml"))
+        .args(["--time", "200000000"])
+        .output()
+        .expect("run rhetsim-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "rhetsim-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.as_slice(), b"P");
+}
+
+#[test]
+fn manifest_mode_enumerates_virtio_blk() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM manifest virtio-blk test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("rhetsim-cli-x86-virtio-blk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let image = synthetic_bzimage(&pci_enum_payload(0x1042_1af4), 0x20_0000);
+    std::fs::write(dir.join("fake.bzImage"), image).expect("write bzImage");
+    std::fs::write(dir.join("disk.img"), vec![0u8; 4096]).expect("write disk");
+    std::fs::write(
+        dir.join("platform.toml"),
+        r#"name = "x86-kvm-virtio-blk"
+
+[[units]]
+id = "cpu0"
+kind = "rhetsim-cpu-x86"
+backend = "kvm"
+
+[units.config]
+memory_size = 33554432
+payload = "fake.bzImage"
+virtio_blk = "disk.img"
 cmdline = "console=ttyS0"
 "#,
     )

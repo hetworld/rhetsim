@@ -103,6 +103,8 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   irqchip 和 PIT 启动。
 - `--boot-timeout <秒>` 限制 SMP 启动时长（默认 120s）；通过 ACPI S5 关机的
   客户机会提前结束。
+- `--virtio-blk <镜像>` 通过现代 virtio-pci 挂载原始磁盘镜像；
+  `--virtio-net` 挂载 virtio-net 网卡（当前 TX 丢弃、暂无 RX 后端）。
 - `--uart-log` 把 COM1 输出写入文件；`--max-exits` 用于扁平负载的退出上限。
 
 manifest 模式使用 `rhetsim-cpu-x86` 单元：
@@ -120,6 +122,8 @@ initrd = "initramfs.cpio"
 cmdline = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr"
 vcpus = 2
 acpi = true
+virtio_blk = "disk.img"    # 别名：disk；原始镜像，512 字节扇区
+virtio_net = true          # 别名：net
 console = true
 ```
 
@@ -128,9 +132,12 @@ console = true
 `mode/load_addr/entry/stack` 只适用于扁平负载，`vcpus` 只适用于 bzImage。
 
 当前模型覆盖 COM1（16550 + IRQ4）、内核内 PIC/IOAPIC/LAPIC 和 PIT、ACPI
-PM timer/SMI_CMD、S5 关机以及 FADT 复位寄存器（0xCF9）。没有 PCI、virtio、
-HPET 或块设备 rootfs；客户机请求重启时会结束本次运行，不会重新引导。
-`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
+PM timer/SMI_CMD、S5 关机以及 FADT 复位寄存器（0xCF9）。PCI host bridge
+使用传统 0xCF8/0xCFC 配置机制，挂载现代 virtio-pci（MSI-X）设备：基于宿主
+内存原始镜像的 virtio-blk，以及接受 TX 但暂不投递的 virtio-net。磁盘镜像
+加载到宿主内存，客户机写入不会回写到文件。没有 ECAM、
+64 位 BAR、PCI 热插拔、HPET 或块设备 rootfs；客户机请求重启时会结束本次
+运行，不会重新引导。`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
 
 ## 限制
 
@@ -141,9 +148,10 @@ HPET 或块设备 rootfs；客户机请求重启时会结束本次运行，不�
   使用同样的上限，因此 1–64 hart 都无需重建内核。
 - 快速模式覆盖 DRAM、CLINT、PLIC、UART；PCIe、virtio、复位/电源总线和异构
   拓扑请使用 manifest 模式。
-- x86 KVM 需要宿主机 `/dev/kvm`；当前只建模 COM1、传统 PIC/IOAPIC/PIT 和
-  ACPI，不支持 PCI、virtio、HPET 或块设备 rootfs。ACPI 重启请求会结束本次
-  运行，而不是重新启动客户机。
+- x86 KVM 需要宿主机 `/dev/kvm`；当前建模 COM1、传统 PIC/IOAPIC/PIT、ACPI
+  以及 CF8/CFC PCI host bridge 和 MSI-X virtio 设备，不支持 ECAM、64 位
+  BAR、热插拔、HPET 或块设备 rootfs。ACPI 重启请求会结束本次运行，而不是
+  重新启动客户机；virtio-net 暂无 RX 后端。
 
 ## 实现位置
 

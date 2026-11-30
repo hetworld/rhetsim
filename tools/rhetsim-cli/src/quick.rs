@@ -194,7 +194,7 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
             | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
             | "--mttcg-clock" | "--mttcg-slice" | "--load-addr" | "--entry" | "--stack"
-            | "--max-exits" | "--mode" | "--boot-timeout" => {
+            | "--max-exits" | "--mode" | "--boot-timeout" | "--virtio-blk" => {
                 if inline.is_none() {
                     index += 1;
                 }
