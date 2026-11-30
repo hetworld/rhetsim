@@ -398,6 +398,7 @@ impl RiscvCpu {
     /// Drop local translated code after a FENCE.I and publish the change so
     /// other harts invalidate their caches at the next interrupt poll.
     fn fence_i(&mut self) {
+        let mttcg = self.mttcg.is_some();
         if let Some(ctx) = &mut self.mttcg {
             let next = ctx
                 .fence_epoch
@@ -406,7 +407,14 @@ impl RiscvCpu {
             ctx.last_fence_epoch = next;
         }
         if let Some(jit) = self.jit.as_mut() {
-            jit.invalidate_all();
+            if mttcg {
+                // Cross-hart stores can dirty code pages this hart did not
+                // write; the full flush plus the shared epoch keeps those
+                // coherent.
+                jit.invalidate_all();
+            } else {
+                jit.invalidate_dirty_pages();
+            }
         }
     }
 
@@ -456,6 +464,15 @@ impl RiscvCpu {
 
     pub fn set_dram_direct(&mut self, ptr: *mut u8, base: u64, size: u64) {
         self.dram_host_ptr = Some((ptr, base, size));
+        self.set_code_map_range(base, size);
+    }
+
+    /// Configure the guest physical range used for page-level FENCE.I
+    /// invalidation. Safe mode calls this without a direct DRAM pointer.
+    pub fn set_code_map_range(&mut self, base: u64, size: u64) {
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_code_range(base, size);
+        }
     }
 
     /// 连接一条本地中断输入线。未连接的线不参与 `mip` 同步。
@@ -545,6 +562,11 @@ impl RiscvCpu {
     }
 
     fn phys_write(&mut self, addr: u64, size: usize, val: u64) {
+        if let Some(jit) = self.jit.as_mut() {
+            // Stores to pages with translated code must be visible to the next
+            // FENCE.I so only those blocks are invalidated.
+            jit.mark_store_page(addr);
+        }
         match &mut self.backend {
             MemBackend::Flat {
                 memory,
@@ -785,9 +807,15 @@ impl RiscvCpu {
                 return 1;
             }
         };
-        Self::fill_fast_tlb(&mut cpu.write_fast_tlb, va, pa, cpu.dram_host_ptr);
+        if !cpu.is_code_page(pa) {
+            Self::fill_fast_tlb(&mut cpu.write_fast_tlb, va, pa, cpu.dram_host_ptr);
+        }
         cpu.phys_write(pa, size, val);
         0
+    }
+
+    fn is_code_page(&self, pa: u64) -> bool {
+        self.jit.as_ref().is_some_and(|jit| jit.is_code_page(pa))
     }
 
     fn jit_cbo_zero(cpu_ptr: *mut u8, base: u64, fault_out: *mut u64) -> u64 {
@@ -817,12 +845,20 @@ impl RiscvCpu {
         };
 
         if self.dram_host_ptr.is_none() {
-            if let MemBackend::Flat { memory, .. } = &self.backend {
-                self.dram_host_ptr = Some((
+            let flat_range = if let MemBackend::Flat { memory, .. } = &self.backend {
+                Some((
                     memory.as_ptr() as *mut u8,
                     self.mem_base,
                     memory.len() as u64,
-                ));
+                ))
+            } else {
+                None
+            };
+            if let Some((ptr, base, size)) = flat_range {
+                self.dram_host_ptr = Some((ptr, base, size));
+                if let Some(jit) = self.jit.as_mut() {
+                    jit.set_code_range(base, size);
+                }
             }
         }
 
@@ -857,16 +893,18 @@ impl RiscvCpu {
         let priv_mode = self.priv_mode;
         let satp = self.csr.satp;
 
-        let fetch_fn = |pc: u64| -> Result<u64, (u64, u64)> {
+        let mut fetch_fn = |pc: u64, pages: &mut Vec<u64>| -> Result<u64, (u64, u64)> {
             let cpu = unsafe { &mut *(self_ptr as *mut RiscvCpu) };
             let pa = match cpu.translate(pc, mmu::AccessType::Fetch, 2) {
                 Ok(pa) => pa,
                 Err(fault) => return Err((fault.cause, fault.tval)),
             };
+            pages.push(pa >> 12);
             let lo = cpu.phys_read(pa, 2) as u16;
             if lo & 0x3 != 0x3 {
                 Ok(lo as u64)
             } else {
+                pages.push((pa + 2) >> 12);
                 if !pmp::check(
                     &cpu.csr,
                     cpu.effective_priv(mmu::AccessType::Fetch),
@@ -882,7 +920,7 @@ impl RiscvCpu {
         };
 
         let jit = unsafe { &mut *jit };
-        let ok = jit.execute(&mut state, &mut helper_ctx, priv_mode, satp, &fetch_fn);
+        let ok = jit.execute(&mut state, &mut helper_ctx, priv_mode, satp, &mut fetch_fn);
         if !ok {
             return false;
         }
@@ -2498,13 +2536,7 @@ impl RiscvCpu {
                 self.pc += self.insn_size;
             }
             Instruction::FenceI => {
-                // The sequential path keeps the historical behavior: FENCE.I
-                // executed by the interpreter does not flush the JIT cache
-                // (compiled FENCE.I exits still do). MTTCG needs the flush and
-                // the shared epoch so remote harts drop stale blocks.
-                if self.mttcg.is_some() {
-                    self.fence_i();
-                }
+                self.fence_i();
                 self.pc += self.insn_size;
             }
             Instruction::Unknown(_) => {

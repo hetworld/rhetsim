@@ -604,6 +604,12 @@ pub(crate) fn boot_riscv_linux(
         );
     }
 
+    // Page-level FENCE.I invalidation needs the DRAM physical range even in
+    // MTTCG safe mode, where no direct DRAM pointer is installed.
+    for cpu in cpus.iter_mut() {
+        cpu.set_code_map_range(dram_base, dram_size as u64);
+    }
+
     // Firmware, kernel and DTB are shared in DRAM; load them through hart 0.
     let fw_result = load_image(&mut cpus[0], &fw_data, fw_addr, dram_base, "Firmware");
     let _kernel_result = load_image(&mut cpus[0], &kernel_data, kernel_addr, dram_base, "Kernel");

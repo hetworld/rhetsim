@@ -72,6 +72,10 @@ const _: () = {
 
 pub type JitBlockFn = unsafe extern "C" fn(*mut JitCpuState, *mut u8);
 
+/// Fetches the instruction word at `pc` and appends the guest physical page of
+/// the fetch to the page list (for page-level FENCE.I invalidation).
+pub type FetchFn<'a> = dyn FnMut(u64, &mut Vec<u64>) -> Result<u64, (u64, u64)> + 'a;
+
 extern "C" fn helper_load(mem_ctx: *mut u8, addr: u64, size: u64) -> u64 {
     let ctx = unsafe { &mut *(mem_ctx as *mut HelperContext) };
     ctx.fault = 0;
@@ -236,6 +240,96 @@ const _: () = {
     assert!(std::mem::offset_of!(HelperContext, fault) == 40);
 };
 
+/// Guest physical pages containing translated code, plus pages written since
+/// the last FENCE.I. One map per JIT engine (per hart), so no atomics.
+struct CodePageMap {
+    base_page: u64,
+    pages: usize,
+    code: Vec<u64>,
+    dirty: Vec<u64>,
+}
+
+impl CodePageMap {
+    fn new() -> Self {
+        Self {
+            base_page: 0,
+            pages: 0,
+            code: Vec::new(),
+            dirty: Vec::new(),
+        }
+    }
+
+    fn configure(&mut self, base: u64, size: u64) {
+        self.base_page = base >> 12;
+        self.pages = (size.div_ceil(0x1000)) as usize;
+        let words = self.pages.div_ceil(64);
+        self.code = vec![0u64; words];
+        self.dirty = vec![0u64; words];
+    }
+
+    fn configured(&self) -> bool {
+        self.pages != 0
+    }
+
+    fn index(&self, page: u64) -> Option<usize> {
+        if !self.configured() || page < self.base_page {
+            return None;
+        }
+        let rel = (page - self.base_page) as usize;
+        (rel < self.pages).then_some(rel)
+    }
+
+    fn page_of(&self, pa: u64) -> Option<usize> {
+        self.index(pa >> 12)
+    }
+
+    fn is_code(&self, pa: u64) -> bool {
+        self.page_of(pa)
+            .is_some_and(|rel| self.code[rel / 64] & (1u64 << (rel % 64)) != 0)
+    }
+
+    /// Mark pages that now contain translated code. Returns whether any page
+    /// became code for the first time.
+    fn mark_code(&mut self, pages: &[u64]) -> bool {
+        let mut changed = false;
+        for &page in pages {
+            if let Some(rel) = self.index(page) {
+                let word = rel / 64;
+                let bit = 1u64 << (rel % 64);
+                if self.code[word] & bit == 0 {
+                    self.code[word] |= bit;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// A store to a code page must take the slow path so the page is recorded.
+    fn mark_store(&mut self, pa: u64) {
+        if let Some(rel) = self.page_of(pa) {
+            let word = rel / 64;
+            let bit = 1u64 << (rel % 64);
+            if self.code[word] & bit != 0 {
+                self.dirty[word] |= bit;
+            }
+        }
+    }
+
+    fn is_dirty_page(&self, page: u64) -> bool {
+        self.index(page)
+            .is_some_and(|rel| self.dirty[rel / 64] & (1u64 << (rel % 64)) != 0)
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.dirty.iter().any(|&word| word != 0)
+    }
+
+    fn clear_dirty(&mut self) {
+        self.dirty.fill(0);
+    }
+}
+
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 struct TbKey {
     pc: u64,
@@ -318,6 +412,11 @@ struct TranslationBlock {
     guest_pc: u64,
     guest_end_pc: u64,
     insn_count: u64,
+    /// Guest physical page numbers containing the block's instructions. A
+    /// block is at most 512 bytes, so it spans at most two pages; `page_count`
+    /// zero means "unknown" and forces invalidation on any dirty page.
+    pages: [u64; 2],
+    page_count: u8,
 }
 
 /// Number of slots in the direct-mapped fast TB cache.
@@ -371,6 +470,9 @@ pub struct JitEngine {
     /// MTTCG mode: guest FENCE becomes a block exit so the interpreter emits
     /// a host store/load barrier.
     smp: bool,
+    /// Guest physical pages with translated code and pages written since the
+    /// last FENCE.I.
+    code_pages: CodePageMap,
 }
 
 unsafe impl Send for JitEngine {}
@@ -550,6 +652,7 @@ impl JitEngine {
             tier_skips: 0,
             compressed: cpu_type.has_compressed(),
             smp: false,
+            code_pages: CodePageMap::new(),
         }
     }
 
@@ -603,6 +706,70 @@ impl JitEngine {
         self.invalidations += 1;
         self.blocks.clear();
         self.fast_tb_cache.fill(None);
+        self.code_pages.clear_dirty();
+    }
+
+    /// Configure the guest physical range covered by the code-page map. Must be
+    /// called before code executes; without it FENCE.I falls back to a full
+    /// JIT flush.
+    pub fn set_code_range(&mut self, base: u64, size: u64) {
+        self.code_pages.configure(base, size);
+    }
+
+    /// Whether a guest physical address lies in a page this hart has compiled
+    /// code for. Stores to such pages must take the slow path so they mark the
+    /// page dirty before the next FENCE.I.
+    pub fn is_code_page(&self, pa: u64) -> bool {
+        self.code_pages.is_code(pa)
+    }
+
+    /// Record a store to a code page. Called from the CPU's physical write
+    /// path (interpreter and JIT slow stores).
+    pub fn mark_store_page(&mut self, pa: u64) {
+        self.code_pages.mark_store(pa);
+    }
+
+    fn mark_code_pages(&mut self, tb: &TranslationBlock) -> bool {
+        let pages = &tb.pages[..tb.page_count as usize];
+        self.code_pages.mark_code(pages)
+    }
+
+    /// FENCE.I: invalidate only the translated blocks whose instruction pages
+    /// were written since the last fence. Falls back to a full flush when the
+    /// code-page map is not configured.
+    pub fn invalidate_dirty_pages(&mut self) {
+        if !self.code_pages.configured() {
+            self.invalidate_all();
+            return;
+        }
+        if !self.code_pages.any_dirty() {
+            return;
+        }
+        let mut remove = Vec::new();
+        for (key, entry) in &self.blocks {
+            if let BlockEntry::Compiled(tb) = entry {
+                let pages = &tb.pages[..tb.page_count as usize];
+                // An unknown page set is treated as overlapping every dirty
+                // page; such blocks should not occur (a compiled block fetched
+                // at least one instruction).
+                let stale = pages.is_empty()
+                    || pages
+                        .iter()
+                        .any(|&page| self.code_pages.is_dirty_page(page));
+                if stale {
+                    remove.push(*key);
+                }
+            }
+        }
+        self.code_pages.clear_dirty();
+        if remove.is_empty() {
+            return;
+        }
+        for key in remove {
+            self.blocks.remove(&key);
+        }
+        self.fast_tb_cache.fill(None);
+        self.invalidations += 1;
     }
 
     pub fn execute(
@@ -611,7 +778,7 @@ impl JitEngine {
         helper_ctx: &mut HelperContext,
         priv_mode: u8,
         satp: u64,
-        fetch_fn: &dyn Fn(u64) -> Result<u64, (u64, u64)>,
+        fetch_fn: &mut FetchFn<'_>,
     ) -> bool {
         let key = TbKey {
             pc: state.pc,
@@ -668,8 +835,19 @@ impl JitEngine {
                         match compiled {
                             Some(tb) => {
                                 self.compiles += 1;
+                                let new_code = self.mark_code_pages(&tb);
                                 self.blocks.insert(key, BlockEntry::Compiled(tb));
                                 self.fast_tb_cache[index] = Some(FastTbEntry { key, tb });
+                                if new_code {
+                                    // A page that just became code must stop
+                                    // using the fast store path before the new
+                                    // block runs, so its stores mark it dirty.
+                                    unsafe {
+                                        for slot in 0..FAST_TLB_SIZE {
+                                            (*helper_ctx.write_tlb.add(slot)).tag = u64::MAX;
+                                        }
+                                    }
+                                }
                                 tb
                             }
                             None => {
@@ -694,13 +872,14 @@ impl JitEngine {
     fn compile_block(
         &mut self,
         start_pc: u64,
-        fetch_fn: &dyn Fn(u64) -> Result<u64, (u64, u64)>,
+        fetch_fn: &mut FetchFn<'_>,
     ) -> Option<TranslationBlock> {
         let mut insns = Vec::new();
+        let mut fetch_pages = Vec::new();
         let mut pc = start_pc;
         let max_insns = 128;
 
-        while let Ok(raw) = fetch_fn(pc) {
+        while let Ok(raw) = fetch_fn(pc, &mut fetch_pages) {
             let half = raw as u16;
             if half == 0 {
                 break;
@@ -1547,11 +1726,32 @@ impl JitEngine {
 
         let code_ptr = self.module.get_finalized_function(func_id);
 
+        let mut distinct_pages = [0u64; 4];
+        let mut distinct_count = 0usize;
+        for &page in &fetch_pages {
+            if distinct_count < distinct_pages.len()
+                && !distinct_pages[..distinct_count].contains(&page)
+            {
+                distinct_pages[distinct_count] = page;
+                distinct_count += 1;
+            }
+        }
+        // A block is at most 512 bytes and spans at most two pages. Anything
+        // else (or no recorded page) is marked unknown and conservatively
+        // invalidated on any dirty page.
+        let (pages, page_count) = if distinct_count <= 2 {
+            ([distinct_pages[0], distinct_pages[1]], distinct_count as u8)
+        } else {
+            ([0, 0], 0)
+        };
+
         Some(TranslationBlock {
             code: unsafe { std::mem::transmute::<*const u8, JitBlockFn>(code_ptr) },
             guest_pc: start_pc,
             guest_end_pc: end_pc,
             insn_count,
+            pages,
+            page_count,
         })
     }
 }
