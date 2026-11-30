@@ -15,3 +15,7 @@ kvm-bindings = { workspace = true, optional = true }
 [[test]]
 name = "kvm_smoke"
 required-features = ["kvm"]
+
+[[test]]
+name = "protected_mmio"
+required-features = ["kvm"]

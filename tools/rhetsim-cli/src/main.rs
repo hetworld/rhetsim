@@ -160,8 +160,9 @@ fn print_usage() {
     eprintln!("  --list-units         List available unit kinds and exit");
     eprintln!();
     eprintln!("x86 KVM quick mode (-machine x86-kvm):");
-    eprintln!("  -kernel <path>       Flat real-mode payload (required)");
+    eprintln!("  -kernel <path>       Flat payload (required)");
     eprintln!("  -m <size>            Guest memory size (default: 64M)");
+    eprintln!("  --mode <mode>        real16 (default) or protected32");
     eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
     eprintln!("  --entry <hex>        Entry address (default: load address)");
     eprintln!("  --stack <hex>        Real-mode stack pointer (default: 0x8000)");
@@ -1318,10 +1319,7 @@ fn create_unit(
                 .get("payload")
                 .and_then(|value| value.as_str())
                 .ok_or_else(|| {
-                    format!(
-                        "x86 CPU '{}' requires config.payload (flat real-mode image)",
-                        desc.id
-                    )
+                    format!("x86 CPU '{}' requires config.payload (flat image)", desc.id)
                 })?;
             let payload_path = if Path::new(payload).is_absolute() {
                 Path::new(payload).to_path_buf()
@@ -1334,18 +1332,60 @@ fn create_unit(
             let load_addr = cfg_u64(&desc.config, "load_addr", 0x1000);
             let entry = cfg_u64(&desc.config, "entry", load_addr);
             let stack = cfg_u64(&desc.config, "stack", 0x8000);
+            let mode = match desc.config.get("mode").and_then(|value| value.as_str()) {
+                None | Some("real16") | Some("real") => rhetsim_cpu_x86::CpuMode::Real16,
+                Some("protected32") | Some("prot32") | Some("p32") => {
+                    rhetsim_cpu_x86::CpuMode::Protected32
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "x86 CPU '{}': unknown mode '{other}' (expected real16 or protected32)",
+                        desc.id
+                    ))
+                }
+            };
             let load_end = load_addr
                 .checked_add(image.len() as u64)
                 .ok_or_else(|| format!("x86 CPU '{}': payload range overflows", desc.id))?;
-            if load_addr >= 0x1_0000
-                || entry >= 0x1_0000
-                || stack >= 0x1_0000
-                || load_end > 0x1_0000
-            {
-                return Err(format!(
-                    "x86 CPU '{}': real-mode addresses must stay below 0x10000",
-                    desc.id
-                ));
+            match mode {
+                rhetsim_cpu_x86::CpuMode::Real16 => {
+                    if load_addr >= 0x1_0000
+                        || entry >= 0x1_0000
+                        || stack >= 0x1_0000
+                        || load_end > 0x1_0000
+                    {
+                        return Err(format!(
+                            "x86 CPU '{}': real-mode addresses must stay below 0x10000",
+                            desc.id
+                        ));
+                    }
+                }
+                rhetsim_cpu_x86::CpuMode::Protected32 => {
+                    if load_addr >= 0x1_0000_0000
+                        || entry >= 0x1_0000_0000
+                        || stack >= 0x1_0000_0000
+                    {
+                        return Err(format!(
+                            "x86 CPU '{}': protected32 addresses must fit in 32 bits",
+                            desc.id
+                        ));
+                    }
+                    if load_end > memory_size as u64 {
+                        return Err(format!(
+                            "x86 CPU '{}': payload exceeds guest memory",
+                            desc.id
+                        ));
+                    }
+                    if load_addr < rhetsim_cpu_x86::GDT_ADDR + rhetsim_cpu_x86::GDT_SIZE
+                        && load_end > rhetsim_cpu_x86::GDT_ADDR
+                    {
+                        return Err(format!(
+                            "x86 CPU '{}': payload overlaps the protected-mode GDT at {:#x}",
+                            desc.id,
+                            rhetsim_cpu_x86::GDT_ADDR
+                        ));
+                    }
+                }
             }
             if entry as usize >= memory_size || stack as usize >= memory_size {
                 return Err(format!(
@@ -1353,12 +1393,15 @@ fn create_unit(
                     desc.id
                 ));
             }
-            let mut cpu = rhetsim_cpu_x86::KvmCpu::new(&desc.id, memory_size)
+            let mut cpu = rhetsim_cpu_x86::KvmCpu::new_with_mode(&desc.id, memory_size, mode)
                 .map_err(|error| error.to_string())?;
             cpu.load(load_addr, &image)
                 .map_err(|error| error.to_string())?;
             cpu.set_entry(entry, stack)
                 .map_err(|error| error.to_string())?;
+            if let Some(bus) = bus {
+                cpu.set_bus(bus);
+            }
             let console = desc
                 .config
                 .get("console")

@@ -4,11 +4,11 @@
 //! interpreter, guest code runs on the host's hardware virtualization engine.
 //! The initial version is deliberately small:
 //!
-//! * one vCPU, started in 16-bit real mode;
+//! * one vCPU, started in 16-bit real mode or 32-bit protected mode;
 //! * one guest-memory slot backed by a page-aligned host buffer;
 //! * port I/O exits are routed back to the host (COM1 is captured);
-//! * MMIO is acknowledged but not routed to a bus yet, and interrupts are not
-//!   delivered.
+//! * MMIO exits are routed to an optional `MemBus`;
+//! * interrupts are not delivered yet.
 //!
 //! The real-mode entry point matches where an x86 boot loader starts, so the
 //! same lifecycle can grow into the Linux bzImage boot path later.
@@ -16,10 +16,13 @@
 use kvm_bindings::{kvm_segment, kvm_userspace_memory_region, KVM_MAX_CPUID_ENTRIES};
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use rhetsim_core::backend::execution::ExecutionBackend;
+use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::mem::MemAccessSize;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
+use std::sync::Arc;
 
 /// Host page size used for the KVM memory slot.
 pub const PAGE_SIZE: usize = 4096;
@@ -30,12 +33,29 @@ pub const DEFAULT_STACK: u64 = 0x8000;
 /// COM1 data port captured by this backend.
 pub const COM1_PORT: u16 = 0x3f8;
 
+/// Guest address of the flat GDT used by protected mode (three entries).
+pub const GDT_ADDR: u64 = 0x800;
+/// Size of the flat GDT in bytes.
+pub const GDT_SIZE: u64 = 24;
+/// MemBus initiator id for KVM MMIO accesses.
+const MMIO_INITIATOR: u32 = 0;
+
 /// VMX requires a three-page TSS area outside guest RAM.
 const TSS_ADDR: usize = 0xfffb_d000;
 /// VMX identity-map page, also outside guest RAM.
 const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 /// Guard against a payload that never halts or keeps trapping.
 const MAX_EXITS: u64 = 1_000_000;
+
+/// Initial privilege/mode of the vCPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuMode {
+    /// 16-bit real mode, the x86 reset/boot-loader state.
+    #[default]
+    Real16,
+    /// 32-bit protected mode with flat code/data segments and no paging.
+    Protected32,
+}
 
 fn kvm_err(context: &str, err: impl std::fmt::Display) -> OmniError {
     OmniError::Internal(format!("kvm: {context}: {err}"))
@@ -124,6 +144,43 @@ fn real_mode_segment(seg_type: u8) -> kvm_segment {
     }
 }
 
+fn protected_mode_segment(selector: u16, seg_type: u8) -> kvm_segment {
+    kvm_segment {
+        base: 0,
+        limit: 0xffff_ffff,
+        selector,
+        type_: seg_type,
+        present: 1,
+        dpl: 0,
+        db: 1,
+        s: 1,
+        l: 0,
+        g: 1,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    }
+}
+
+/// Encode a flat GDT descriptor (base 0, 4 KiB granularity).
+fn gdt_entry(access: u8, flags: u8, limit: u32) -> u64 {
+    let limit_low = (limit & 0xffff) as u64;
+    let access = (access as u64) << 40;
+    let limit_flags = (((limit >> 16) & 0xf) as u64) << 48;
+    let flags = (flags as u64) << 52;
+    limit_low | access | limit_flags | flags
+}
+
+fn mmio_size(len: usize) -> Option<MemAccessSize> {
+    match len {
+        1 => Some(MemAccessSize::U8),
+        2 => Some(MemAccessSize::U16),
+        4 => Some(MemAccessSize::U32),
+        8 => Some(MemAccessSize::U64),
+        _ => None,
+    }
+}
+
 /// A KVM x86 vCPU.
 pub struct KvmCpu {
     id: UnitId,
@@ -139,6 +196,10 @@ pub struct KvmCpu {
     max_exits: u64,
     /// Mirror COM1 bytes to stdout while the guest runs (CLI manifest mode).
     console: bool,
+    /// Initial execution mode used by `reset`.
+    mode: CpuMode,
+    /// Optional device bus for MMIO exits.
+    bus: Option<Arc<MemBus>>,
 }
 
 impl KvmCpu {
@@ -147,8 +208,14 @@ impl KvmCpu {
         Kvm::new().is_ok()
     }
 
-    /// Create a vCPU with `memory_size` bytes of guest RAM at physical 0.
+    /// Create a vCPU with `memory_size` bytes of guest RAM at physical 0,
+    /// starting in 16-bit real mode.
     pub fn new(id: &str, memory_size: usize) -> OmniResult<Self> {
+        Self::new_with_mode(id, memory_size, CpuMode::Real16)
+    }
+
+    /// Create a vCPU with an explicit initial execution mode.
+    pub fn new_with_mode(id: &str, memory_size: usize, mode: CpuMode) -> OmniResult<Self> {
         let kvm = Kvm::new().map_err(|e| kvm_err("open /dev/kvm", e))?;
         let vm = kvm.create_vm().map_err(|e| kvm_err("create VM", e))?;
         if kvm.check_extension(Cap::SetTssAddr) {
@@ -191,6 +258,8 @@ impl KvmCpu {
             output: Vec::new(),
             max_exits: MAX_EXITS,
             console: false,
+            mode,
+            bus: None,
         };
         cpu.reset_hart()?;
         Ok(cpu)
@@ -208,8 +277,29 @@ impl KvmCpu {
         self.reset_hart()
     }
 
-    /// Put the vCPU into 16-bit real mode at `entry` with `stack`.
+    /// Change the initial execution mode and reset the vCPU.
+    pub fn set_mode(&mut self, mode: CpuMode) -> OmniResult<()> {
+        self.mode = mode;
+        self.reset_hart()
+    }
+
+    /// Attach the MemBus used to service MMIO exits.
+    pub fn set_bus(&mut self, bus: Arc<MemBus>) {
+        self.bus = Some(bus);
+    }
+
+    /// Reset the vCPU into its configured mode at `entry` with `stack`.
     fn reset_hart(&mut self) -> OmniResult<()> {
+        self.halted = false;
+        self.output.clear();
+        match self.mode {
+            CpuMode::Real16 => self.reset_real16(),
+            CpuMode::Protected32 => self.reset_protected32(),
+        }
+    }
+
+    /// Put the vCPU into 16-bit real mode at `entry` with `stack`.
+    fn reset_real16(&mut self) -> OmniResult<()> {
         let mut sregs = self
             .vcpu
             .get_sregs()
@@ -229,7 +319,42 @@ impl KvmCpu {
         self.vcpu
             .set_sregs(&sregs)
             .map_err(|e| kvm_err("set segment registers", e))?;
+        self.set_flat_regs()
+    }
 
+    /// Put the vCPU into 32-bit protected mode with flat segments.
+    fn reset_protected32(&mut self) -> OmniResult<()> {
+        // GDT: null, 32-bit code (selector 0x08), 32-bit data (selector 0x10).
+        let mut gdt = [0u8; 24];
+        gdt[8..16].copy_from_slice(&gdt_entry(0x9b, 0xc, 0x000f_ffff).to_le_bytes());
+        gdt[16..24].copy_from_slice(&gdt_entry(0x93, 0xc, 0x000f_ffff).to_le_bytes());
+        self.mem.write(GDT_ADDR, &gdt)?;
+
+        let mut sregs = self
+            .vcpu
+            .get_sregs()
+            .map_err(|e| kvm_err("get segment registers", e))?;
+        sregs.cs = protected_mode_segment(0x8, 0xb);
+        sregs.ds = protected_mode_segment(0x10, 0x3);
+        sregs.es = protected_mode_segment(0x10, 0x3);
+        sregs.fs = protected_mode_segment(0x10, 0x3);
+        sregs.gs = protected_mode_segment(0x10, 0x3);
+        sregs.ss = protected_mode_segment(0x10, 0x3);
+        sregs.gdt.base = GDT_ADDR;
+        sregs.gdt.limit = 0x17;
+        sregs.cr0 |= 1; // set CR0.PE
+        sregs.cr0 &= !(1 << 31); // clear CR0.PG
+        sregs.cr4 = 0;
+        sregs.efer = 0;
+        sregs.cr3 = 0;
+        sregs.cr8 = 0;
+        self.vcpu
+            .set_sregs(&sregs)
+            .map_err(|e| kvm_err("set segment registers", e))?;
+        self.set_flat_regs()
+    }
+
+    fn set_flat_regs(&mut self) -> OmniResult<()> {
         let mut regs = self
             .vcpu
             .get_regs()
@@ -240,9 +365,6 @@ impl KvmCpu {
         self.vcpu
             .set_regs(&regs)
             .map_err(|e| kvm_err("set general registers", e))?;
-
-        self.halted = false;
-        self.output.clear();
         Ok(())
     }
 
@@ -277,8 +399,8 @@ impl KvmCpu {
                     // register; everything else reads as zero for now.
                     data.fill(if port == COM1_PORT + 5 { 0x60 } else { 0 });
                 }
-                VcpuExit::MmioRead(_addr, data) => data.fill(0),
-                VcpuExit::MmioWrite(_addr, _data) => {}
+                VcpuExit::MmioRead(addr, data) => self.mmio_read(addr, data)?,
+                VcpuExit::MmioWrite(addr, data) => self.mmio_write(addr, data)?,
                 VcpuExit::Hlt => {
                     self.halted = true;
                     if self.console {
@@ -310,6 +432,22 @@ impl KvmCpu {
     /// Bytes written to COM1 so far.
     pub fn output(&self) -> &[u8] {
         &self.output
+    }
+
+    fn mmio_read(&self, addr: u64, data: &mut [u8]) -> OmniResult<()> {
+        let bus = self.bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
+        let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
+        let value = bus.read(addr, size, MMIO_INITIATOR)?;
+        data.copy_from_slice(&value.to_le_bytes()[..data.len()]);
+        Ok(())
+    }
+
+    fn mmio_write(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
+        let bus = self.bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
+        let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
+        let mut bytes = [0u8; 8];
+        bytes[..data.len()].copy_from_slice(data);
+        bus.write(addr, size, u64::from_le_bytes(bytes), MMIO_INITIATOR)
     }
 
     /// Whether the guest halted.
