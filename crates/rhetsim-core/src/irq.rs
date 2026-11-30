@@ -98,4 +98,11 @@ pub struct MsiDesc {
 pub trait MsiSender: Send + Sync {
     /// 发送一个 MSI 描述符
     fn send_msi(&self, desc: &MsiDesc) -> OmniResult<()>;
+
+    /// 拉高/拉低一条传统 INTx 中断线（GSI）。
+    ///
+    /// 只使用 MSI/MSI-X 的设备可以保留默认实现。
+    fn set_irq_line(&self, _gsi: u32, _level: bool) -> OmniResult<()> {
+        Ok(())
+    }
 }
