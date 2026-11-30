@@ -34,7 +34,7 @@ use rhetsim_core::mem::{GuestMem, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_virtio::{VirtioBackend, VirtioPci};
 use rhetsim_virtio_blk::VirtioBlk;
-use rhetsim_virtio_console::VirtioConsole;
+use rhetsim_virtio_console::{ConsoleInput, VirtioConsole};
 use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
 use rhetsim_virtio_rng::VirtioRng;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -206,6 +206,8 @@ struct SmpShared {
     pm_start: Instant,
     stop: AtomicBool,
     halted: AtomicBool,
+    /// The stop was a reset (reboot) rather than a poweroff.
+    reset: AtomicBool,
     error: Mutex<Option<String>>,
     /// `pthread_t` of every vCPU thread, used to interrupt blocked KVM_RUNs.
     threads: Mutex<Vec<libc::pthread_t>>,
@@ -238,17 +240,32 @@ fn smp_pm_write(shared: &SmpShared, port: u16, value: u32) -> bool {
         }
         return false;
     }
-    shutdown_requested(port, value)
+    if !shutdown_requested(port, value) {
+        return false;
+    }
+    if is_reset(port, value) {
+        shared.reset.store(true, Ordering::Relaxed);
+    }
+    true
 }
 
 /// Whether a PM/legacy I/O write asks the guest to power off or reset.
 ///
 /// ACPI poweroff writes SLP_TYP (0 for our `\_S5`) plus SLP_EN to
 /// PM1_CNT; the FADT reset register and the keyboard controller are the
-/// usual reboot paths. Both terminate the run for now.
+/// usual reboot paths.
 fn shutdown_requested(port: u16, value: u32) -> bool {
     match port {
         0x604 => value & (1 << 13) != 0 && (value >> 10) & 0x7 == 0,
+        0xcf9 => value & 0x02 != 0,
+        0x64 => value == 0xfe,
+        _ => false,
+    }
+}
+
+/// Whether the shutdown request is a reset (reboot) rather than a poweroff.
+fn is_reset(port: u16, value: u32) -> bool {
+    match port {
         0xcf9 => value & 0x02 != 0,
         0x64 => value == 0xfe,
         _ => false,
@@ -620,6 +637,8 @@ pub struct KvmCpu {
     entry: u64,
     stack: u64,
     halted: bool,
+    /// The guest reset the machine instead of powering off.
+    reset_requested: bool,
     /// Run `exec` for its budget instead of until the guest halts.
     ///
     /// Set by a bzImage boot, whose guest has no natural halt and would
@@ -880,6 +899,7 @@ impl KvmCpu {
             entry: DEFAULT_ENTRY,
             stack: DEFAULT_STACK,
             halted: false,
+            reset_requested: false,
             budgeted_exec: false,
             budget_debt_ns: 0,
             uart: Arc::new(Mutex::new(Serial8250::new())),
@@ -947,6 +967,16 @@ impl KvmCpu {
     pub fn add_virtio_console(&mut self) -> OmniResult<()> {
         install_stop_signal();
         self.attach_virtio(Box::new(VirtioConsole::with_stdin(self.rx.clone())))
+    }
+
+    /// Attach a virtio-console over a caller-owned stdin queue.
+    ///
+    /// A reboot loop keeps one [`ConsoleInput`] (and its stdin reader) across
+    /// VMs and only replaces the vCPU kicker.
+    pub fn add_virtio_console_with_input(&mut self, input: Arc<ConsoleInput>) -> OmniResult<()> {
+        install_stop_signal();
+        input.set_kicker(self.rx.clone());
+        self.attach_virtio(Box::new(VirtioConsole::with_shared_stdin(input)))
     }
 
     /// Attach a virtio-rng device backed by the host's `/dev/urandom`.
@@ -1121,6 +1151,7 @@ impl KvmCpu {
     /// Reset the vCPU into its configured mode at `entry` with `stack`.
     fn reset_hart(&mut self) -> OmniResult<()> {
         self.halted = false;
+        self.reset_requested = false;
         self.budgeted_exec = false;
         self.budget_debt_ns = 0;
         self.uart()?.reset();
@@ -1425,6 +1456,7 @@ impl KvmCpu {
             pm_start: self.pm_start,
             stop: AtomicBool::new(false),
             halted: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
             error: Mutex::new(None),
             threads: Mutex::new(vec![0; self.vcpus.len()]),
         });
@@ -1497,6 +1529,7 @@ impl KvmCpu {
         }
         self.vcpus = restored;
         self.halted = shared.halted.load(Ordering::Relaxed);
+        self.reset_requested = shared.reset.load(Ordering::Relaxed);
 
         let final_chunk = match shared.uart.lock() {
             Ok(uart) => {
@@ -1629,6 +1662,11 @@ impl KvmCpu {
         self.halted
     }
 
+    /// Whether the guest asked for a reset (reboot) instead of a poweroff.
+    pub fn reset_requested(&self) -> bool {
+        self.reset_requested
+    }
+
     /// Override the exit guard (mainly for tests).
     pub fn set_max_exits(&mut self, max_exits: u64) {
         self.max_exits = max_exits;
@@ -1658,6 +1696,9 @@ impl KvmCpu {
             return false;
         }
         let shutdown = shutdown_requested(port, value);
+        if shutdown {
+            self.reset_requested = is_reset(port, value);
+        }
         if shutdown && std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
             eprintln!("x86 guest shutdown requested via port {port:#x}");
         }
