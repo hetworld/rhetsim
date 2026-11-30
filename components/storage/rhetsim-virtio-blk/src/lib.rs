@@ -1,13 +1,19 @@
 //! virtio-blk device backend.
 //!
-//! Serves a raw disk image through a [`BlockDevice`]. The default backend is
-//! an in-memory image (`MemoryDisk`, writes are volatile); a file-backed
-//! [`RawFileDisk`] persists guest writes and is used for rootfs images.
+//! Serves a raw or qcow2 disk image through a [`BlockDevice`]. The default
+//! backend is an in-memory image (`MemoryDisk`, writes are volatile); a
+//! file-backed [`RawFileDisk`] persists guest writes and is used for rootfs
+//! images. qcow2 images are opened read-only behind a [`CowDisk`] overlay.
+
+mod qcow2;
+
+pub use qcow2::{cow_overlay_path, CowDisk, Qcow2Disk};
 
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::GuestMem;
 use rhetsim_virtio::{VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1};
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -160,11 +166,33 @@ impl VirtioBlk {
         }
     }
 
-    /// Create a device over a raw image file (persistent writes).
+    /// Create a device over a raw or qcow2 image file.
+    ///
+    /// Raw images are written in place. qcow2 images stay read-only; guest
+    /// writes go to a `<image>.cow` overlay that persists across runs.
     pub fn from_path(path: &Path) -> OmniResult<Self> {
-        Ok(Self {
-            disk: Box::new(RawFileDisk::open(path)?),
-        })
+        let mut file = File::open(path).map_err(|error| {
+            OmniError::Internal(format!("open disk image '{}': {error}", path.display()))
+        })?;
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic).map_err(|error| {
+            OmniError::InvalidConfig(format!(
+                "disk image '{}' is too short: {error}",
+                path.display()
+            ))
+        })?;
+        drop(file);
+        if u32::from_be_bytes(magic) == qcow2::QCOW2_MAGIC {
+            let base: Box<dyn BlockDevice> = Box::new(Qcow2Disk::open(path)?);
+            let overlay = CowDisk::open(base, &cow_overlay_path(path))?;
+            Ok(Self {
+                disk: Box::new(overlay),
+            })
+        } else {
+            Ok(Self {
+                disk: Box::new(RawFileDisk::open(path)?),
+            })
+        }
     }
 
     pub fn with_device(disk: Box<dyn BlockDevice>) -> Self {

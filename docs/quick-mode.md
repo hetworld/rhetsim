@@ -107,9 +107,11 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   kernel boots through the in-kernel irqchip and PIT.
 - `--boot-timeout <s>` bounds an SMP boot (default 120 s); a guest that powers
   off through ACPI S5 stops earlier.
-- `--virtio-blk <image>` attaches a raw disk image (non-empty, a multiple of
-  512 bytes) through a modern virtio-pci block device; guest writes are
-  persisted back to the file. An ext4 rootfs image can boot without an initrd:
+- `--virtio-blk <image>` attaches a raw or qcow2 disk image through a modern
+  virtio-pci block device. Raw images are written in place (non-empty, a
+  multiple of 512 bytes); qcow2 images are opened read-only and guest writes
+  go to a sibling `<image>.cow` overlay that persists across runs. An ext4
+  rootfs image can boot without an initrd:
   `-append "... root=/dev/vda rw rootwait rootfstype=ext4 init=/init"`.
   `--virtio-net` attaches a virtio-net NIC.
   `--net-backend null` (default) drops all traffic; `loopback` feeds
@@ -134,7 +136,7 @@ initrd = "initramfs.cpio"
 cmdline = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr"
 vcpus = 2
 acpi = true
-virtio_blk = "disk.img"    # alias: disk; raw image, persistent writes
+virtio_blk = "disk.img"    # alias: disk; raw or qcow2 image
 virtio_net = true          # alias: net; string "loopback" selects the backend
 net_backend = "loopback"   # null, loopback, socket-*, or tap[:NAME]
 console = true
@@ -149,17 +151,20 @@ The model covers COM1 (16550 with IRQ4), the in-kernel PIC/IOAPIC/LAPIC and
 PIT, the ACPI PM timer/SMI_CMD, S5 poweroff and the FADT reset register
 (0xCF9). A PCI host bridge with the legacy 0xCF8/0xCFC configuration mechanism
 hosts modern virtio-pci devices (MSI-X): virtio-blk over a raw image file
-(persistent writes, VIRTIO_BLK_F_FLUSH) and a virtio-net NIC with a 12-byte
+(persistent writes) or a qcow2 image (read-only base, persisted `<image>.cow`
+overlay), both with `VIRTIO_BLK_F_FLUSH`, and a virtio-net NIC with a 12-byte
 virtio-net header, TX gathering and RX delivery. The net backend is selected
 per device: `null` drops traffic, `loopback` returns transmitted frames to the
 RX queue, the `socket-*` modes exchange length-prefixed frames over TCP, and
 `tap[:NAME]` bridges to a Linux TAP interface (the interface must be configured
 externally and creating it requires `CAP_NET_ADMIN`). Socket and TAP readers
 wake the vCPU so RX packets are delivered while the guest is idle. Raw images
-are accessed in place, so an ext4 rootfs on `/dev/vda` keeps its writes across
-runs. There is no ECAM, 64-bit BAR, PCI hotplug, HPET or qcow2; a reboot
-request stops the run instead of re-executing the boot image. x86 KVM tests
-skip when `/dev/kvm` is unavailable.
+are accessed in place and qcow2 overlays are persisted, so an ext4 rootfs on
+`/dev/vda` keeps its writes across runs. There is no ECAM, 64-bit BAR, PCI
+hotplug or HPET; qcow2 v2/v3 images must be uncompressed, unencrypted and
+self-contained (no backing files). A reboot request stops the run instead of
+re-executing the boot image. x86 KVM tests skip when `/dev/kvm` is
+unavailable.
 
 ## Limitations
 
@@ -177,11 +182,11 @@ skip when `/dev/kvm` is unavailable.
   and heterogeneous topologies use manifest mode.
 - x86 KVM requires host `/dev/kvm`; it models COM1, the legacy PIC/IOAPIC/PIT,
   ACPI and a CF8/CFC PCI host bridge with MSI-X virtio devices, but not ECAM,
-  64-bit BARs, hotplug or HPET. A raw ext4 image can be the root filesystem;
-  qcow2 images are not supported. ACPI reboot requests end the run instead of
-  restarting the guest. virtio-net supports null, loopback, TCP socket and TAP
-  backends; TAP needs `CAP_NET_ADMIN` and the socket backend has no
-  authentication or QEMU vnet-header support.
+  64-bit BARs, hotplug or HPET. A raw or qcow2 ext4 image can be the root
+  filesystem; qcow2 writes go to a `<image>.cow` overlay. ACPI reboot requests
+  end the run instead of restarting the guest. virtio-net supports null,
+  loopback, TCP socket and TAP backends; TAP needs `CAP_NET_ADMIN` and the
+  socket backend has no authentication or QEMU vnet-header support.
 
 ## Implementation
 
