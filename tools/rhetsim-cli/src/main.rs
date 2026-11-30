@@ -167,7 +167,7 @@ fn print_usage() {
     eprintln!("  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)");
     eprintln!("  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)");
     eprintln!("  --max-reboots <n>    Reboot the guest up to N times on ACPI reset (default: 0)");
-    eprintln!("  --virtio-blk <path>  Attach a virtio-blk disk (raw or qcow2; qcow2 writes to <path>.cow)");
+    eprintln!("  --virtio-blk <path>  Attach a virtio-blk disk, repeatable (raw/qcow2; qcow2 -> <path>.cow)");
     eprintln!("  --virtio-console     Attach a virtio-console device (hvc0, stdin/stdout)");
     eprintln!("  --virtio-rng         Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  --virtio-net         Attach a virtio-net NIC");
@@ -188,7 +188,7 @@ fn print_usage() {
     eprintln!("  config.initrd        Initrd path for bzImage boot");
     eprintln!("  config.cmdline       Kernel command line (alias: config.append)");
     eprintln!("  config.acpi          Install ACPI tables (default: on for bzImage)");
-    eprintln!("  config.virtio_blk    Disk image for virtio-blk: raw, or qcow2 via <path>.cow (alias: disk)");
+    eprintln!("  config.virtio_blk    Disk image(s) for virtio-blk: string or array (alias: disk)");
     eprintln!("  config.virtio_console  Attach a virtio-console device (hvc0, stdin/stdout)");
     eprintln!("  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
@@ -1189,6 +1189,28 @@ fn find_target_base(manifest: &Manifest, unit_id: &str) -> Option<u64> {
 
 fn parse_str_opt(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+/// Collect every occurrence of `flag`, accepting both `--flag value` and
+/// `--flag=value` forms.
+pub(crate) fn parse_str_all(args: &[String], flag: &str) -> Vec<String> {
+    let prefix = format!("{flag}=");
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == flag {
+            if let Some(value) = args.get(index + 1) {
+                values.push(value.clone());
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix(&prefix) {
+            values.push(value.to_string());
+        }
+        index += 1;
+    }
+    values
 }
 
 // ── Generic scheduler path ────────────────────────────────────

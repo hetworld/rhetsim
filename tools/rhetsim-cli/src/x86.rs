@@ -288,7 +288,7 @@ fn build_bzimage_cpu(
         )
         .map_err(|error| error.to_string())?;
 
-    if let Some(path) = crate::parse_str_opt(args, "--virtio-blk") {
+    for path in crate::parse_str_all(args, "--virtio-blk") {
         cpu.add_virtio_blk_file(std::path::Path::new(&path))
             .map_err(|error| format!("virtio-blk image '{path}': {error}"))?;
     }

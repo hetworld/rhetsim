@@ -105,8 +105,8 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   客户机会提前结束。
 - `--max-reboots <n>` 在 ACPI reset 时重建 VM 并最多重启 N 次（默认 0 表示
   结束运行）；console 输入队列和 UART 日志跨重启保留，磁盘镜像会重新打开。
-- `--virtio-blk <镜像>` 通过现代 virtio-pci 挂载 raw 或 qcow2 磁盘镜像。raw
-  镜像就地写入（非空、大小为 512 字节的整数倍）；qcow2 镜像以只读方式打开，
+- `--virtio-blk <镜像>` 通过现代 virtio-pci 挂载 raw 或 qcow2 磁盘镜像；
+  可重复该参数挂载多块磁盘。raw 镜像就地写入（非空、大小为 512 字节的整数倍）；qcow2 镜像以只读方式打开，
   客户机写入进入同目录的 `<镜像>.cow` 覆盖层，可跨多次运行保留。ext4 rootfs
   镜像可无需 initrd 直接启动：`-append "... root=/dev/vda rw rootwait
   rootfstype=ext4 init=/init"`。`--virtio-net` 挂载 virtio-net 网卡。
@@ -135,7 +135,7 @@ initrd = "initramfs.cpio"
 cmdline = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr"
 vcpus = 2
 acpi = true
-virtio_blk = "disk.img"    # 别名：disk；raw 或 qcow2 镜像
+virtio_blk = ["disk.img"]  # 别名：disk；字符串或 raw/qcow2 镜像数组
 virtio_net = true          # 别名：net；字符串 "loopback" 可直接选择后端
 net_backend = "loopback"   # null、loopback、socket-* 或 tap[:NAME]
 virtio_console = true      # 单端口 hvc0，stdin/stdout

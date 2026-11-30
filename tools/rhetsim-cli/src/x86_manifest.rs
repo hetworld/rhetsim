@@ -123,10 +123,12 @@ fn create_bzimage(
         )
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
 
-    if let Some(path) = config_str(&desc.config, &["virtio_blk", "disk"]) {
-        let path = resolve(manifest_dir, path);
-        cpu.add_virtio_blk_file(&path)
-            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    if let Some(paths) = config_str_list(&desc.config, &["virtio_blk", "disk"])? {
+        for path in paths {
+            let path = resolve(manifest_dir, path);
+            cpu.add_virtio_blk_file(&path)
+                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+        }
     }
     if config_bool(&desc.config, &["virtio_console"]).unwrap_or(false) {
         cpu.add_virtio_console()
@@ -319,6 +321,33 @@ fn resolve(manifest_dir: &Path, path: &str) -> PathBuf {
 fn config_str<'a>(config: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| config.get(*key).and_then(|value| value.as_str()))
+}
+
+/// Read a string or an array of strings, for repeatable disk lists.
+fn config_str_list<'a>(
+    config: &'a serde_json::Value,
+    keys: &[&str],
+) -> Result<Option<Vec<&'a str>>, String> {
+    for key in keys {
+        let Some(value) = config.get(*key) else {
+            continue;
+        };
+        return match value {
+            serde_json::Value::String(text) => Ok(Some(vec![text.as_str()])),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .ok_or_else(|| format!("config.{key} entries must be strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            _ => Err(format!(
+                "config.{key} must be a string or an array of strings"
+            )),
+        };
+    }
+    Ok(None)
 }
 
 fn config_bool(config: &serde_json::Value, keys: &[&str]) -> Option<bool> {

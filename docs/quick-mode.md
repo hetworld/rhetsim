@@ -111,7 +111,8 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   an ACPI reset (the default 0 ends the run). The console stdin queue and the
   UART log survive the reboot; disk images are reopened.
 - `--virtio-blk <image>` attaches a raw or qcow2 disk image through a modern
-  virtio-pci block device. Raw images are written in place (non-empty, a
+  virtio-pci block device; repeat the flag to attach several disks. Raw
+  images are written in place (non-empty, a
   multiple of 512 bytes); qcow2 images are opened read-only and guest writes
   go to a sibling `<image>.cow` overlay that persists across runs. An ext4
   rootfs image can boot without an initrd:
@@ -144,7 +145,7 @@ initrd = "initramfs.cpio"
 cmdline = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr"
 vcpus = 2
 acpi = true
-virtio_blk = "disk.img"    # alias: disk; raw or qcow2 image
+virtio_blk = ["disk.img"]  # alias: disk; string or array of raw/qcow2 images
 virtio_net = true          # alias: net; string "loopback" selects the backend
 net_backend = "loopback"   # null, loopback, socket-*, or tap[:NAME]
 virtio_console = true      # single-port hvc0, stdin/stdout
