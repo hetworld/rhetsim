@@ -147,7 +147,8 @@ console = true
 
 当前模型覆盖 COM1（16550 + IRQ4）、内核内 PIC/IOAPIC/LAPIC 和 PIT、ACPI
 PM timer/SMI_CMD、S5 关机以及 FADT 复位寄存器（0xCF9）。PCI host bridge
-使用传统 0xCF8/0xCFC 配置机制，挂载现代 virtio-pci（MSI-X）设备：基于宿主
+使用传统 0xCF8/0xCFC 配置机制和 MCFG/ECAM 窗口，挂载带 64 位 BAR 的现代
+virtio-pci（MSI-X）设备：基于宿主
 文件的 virtio-blk（raw 镜像就地持久化，或 qcow2 只读基镜像 + 持久化
 `<镜像>.cow` 覆盖层，均支持 VIRTIO_BLK_F_FLUSH）；支持 12 字节 virtio-net
 头、TX 聚合和 RX 投递的 virtio-net；TX 输出镜像到 stdout、接收宿主 stdin 的
@@ -156,7 +157,7 @@ PM timer/SMI_CMD、S5 关机以及 FADT 复位寄存器（0xCF9）。PCI host br
 前缀帧，`tap[:NAME]` 桥接到 Linux TAP 接口（接口需外部配置，创建需要
 `CAP_NET_ADMIN`）。socket/TAP 读线程会唤醒 vCPU，客户机空闲时也能收到 RX
 报文。raw 镜像就地读写、qcow2 覆盖层会持久化，`/dev/vda` 上的 ext4 rootfs
-写入可跨多次运行保留。没有 ECAM、64 位 BAR、PCI 热插拔或 HPET；qcow2
+写入可跨多次运行保留。没有 PCI 热插拔或 HPET；qcow2
 v2/v3 镜像必须未压缩、未加密且不依赖 backing file。客户机请求重启时会结束
 本次运行，不会重新引导。`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
 
@@ -170,8 +171,8 @@ v2/v3 镜像必须未压缩、未加密且不依赖 backing file。客户机请�
 - 快速模式覆盖 DRAM、CLINT、PLIC、UART；PCIe、virtio、复位/电源总线和异构
   拓扑请使用 manifest 模式。
 - x86 KVM 需要宿主机 `/dev/kvm`；当前建模 COM1、传统 PIC/IOAPIC/PIT、ACPI
-  以及 CF8/CFC PCI host bridge 和 MSI-X virtio 设备，不支持 ECAM、64 位
-  BAR、热插拔或 HPET。raw 或 qcow2 ext4 镜像可作为 rootfs，qcow2 写入进入
+  以及 CF8/CFC + MCFG/ECAM PCI host bridge、64 位 BAR 和 MSI-X virtio
+  设备，不支持热插拔或 HPET。raw 或 qcow2 ext4 镜像可作为 rootfs，qcow2 写入进入
   `<镜像>.cow` 覆盖层。ACPI 重启请求会结束本次运行，而不是重新启动客户机。
   virtio-net 支持 null、loopback、TCP socket 和 TAP 后端；TAP 需要
   `CAP_NET_ADMIN`，socket 后端没有认证，也不支持 QEMU vnet 头。

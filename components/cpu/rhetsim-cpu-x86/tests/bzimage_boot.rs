@@ -87,7 +87,7 @@ fn synthetic_bzimage_boots_32bit_payload() {
         u32::from_le_bytes(params[0x228..0x22c].try_into().unwrap()),
         CMDLINE_ADDR as u32
     );
-    assert_eq!(params[0x1e8], 3);
+    assert_eq!(params[0x1e8], 4);
     let e820 = |index: usize| {
         let offset = 0x2d0 + index * 20;
         (
@@ -100,6 +100,9 @@ fn synthetic_bzimage_boots_32bit_payload() {
     assert_eq!(e820(0).2, 1);
     assert_eq!(e820(2).0, 0x100000);
     assert_eq!(e820(2).2, 1);
+    assert_eq!(e820(3).0, 0xE000_0000);
+    assert_eq!(e820(3).1, 0x10_0000);
+    assert_eq!(e820(3).2, 2);
     let cmdline = cpu.read_guest(CMDLINE_ADDR, 14).expect("read cmdline");
     assert_eq!(&cmdline, b"console=ttyS0\0");
 
@@ -183,7 +186,7 @@ fn acpi_tables_are_valid() {
     assert_eq!(&rsdp[0..8], b"RSD PTR ");
     assert_eq!(rsdp.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
 
-    let fadt = cpu.read_guest(0x000e_00c0, 268).unwrap();
+    let fadt = cpu.read_guest(0x000e_0100, 268).unwrap();
     assert_eq!(&fadt[0..4], b"FACP");
     assert_eq!(
         u32::from_le_bytes(fadt[0x38..0x3c].try_into().unwrap()),
@@ -222,11 +225,22 @@ fn acpi_tables_are_valid() {
     assert_eq!(fadt[0x80], 0x06); // RESET_VALUE
     assert_eq!(fadt.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
 
-    let dsdt = cpu.read_guest(0x000e_0400, 132).unwrap();
+    let mcfg = cpu.read_guest(0x000e_0e00, 60).unwrap();
+    assert_eq!(&mcfg[0..4], b"MCFG");
+    assert_eq!(
+        u64::from_le_bytes(mcfg[44..52].try_into().unwrap()),
+        0xE000_0000
+    );
+    assert_eq!(mcfg[54], 0); // start bus
+    assert_eq!(mcfg[55], 0); // end bus
+    assert_eq!(mcfg.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+
+    let dsdt = cpu.read_guest(0x000e_0c00, 179).unwrap();
     assert_eq!(&dsdt[0..4], b"DSDT");
-    assert_eq!(u32::from_le_bytes(dsdt[4..8].try_into().unwrap()), 132);
+    assert_eq!(u32::from_le_bytes(dsdt[4..8].try_into().unwrap()), 179);
     assert!(dsdt[36..].windows(4).any(|name| name == b"_S5_"));
     assert!(dsdt[36..].windows(4).any(|name| name == b"PCI0"));
+    assert!(dsdt[36..].contains(&0x8a)); // QWordMemory descriptor
     let end = dsdt.len();
     assert_eq!(
         &dsdt[end - 10..],

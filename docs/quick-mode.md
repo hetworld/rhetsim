@@ -157,7 +157,8 @@ only; `vcpus` is bzImage-only.
 The model covers COM1 (16550 with IRQ4), the in-kernel PIC/IOAPIC/LAPIC and
 PIT, the ACPI PM timer/SMI_CMD, S5 poweroff and the FADT reset register
 (0xCF9). A PCI host bridge with the legacy 0xCF8/0xCFC configuration mechanism
-hosts modern virtio-pci devices (MSI-X): virtio-blk over a raw image file
+and an MCFG/ECAM window hosts modern virtio-pci devices (MSI-X) with 64-bit
+BARs: virtio-blk over a raw image file
 (persistent writes) or a qcow2 image (read-only base, persisted `<image>.cow`
 overlay), both with `VIRTIO_BLK_F_FLUSH`; a virtio-net NIC with a 12-byte
 virtio-net header, TX gathering and RX delivery; a single-port virtio-console
@@ -169,8 +170,8 @@ RX queue, the `socket-*` modes exchange length-prefixed frames over TCP, and
 externally and creating it requires `CAP_NET_ADMIN`). Socket and TAP readers
 wake the vCPU so RX packets are delivered while the guest is idle. Raw images
 are accessed in place and qcow2 overlays are persisted, so an ext4 rootfs on
-`/dev/vda` keeps its writes across runs. There is no ECAM, 64-bit BAR, PCI
-hotplug or HPET; qcow2 v2/v3 images must be uncompressed, unencrypted and
+`/dev/vda` keeps its writes across runs. There is no PCI hotplug or HPET;
+qcow2 v2/v3 images must be uncompressed, unencrypted and
 self-contained (no backing files). A reboot request stops the run instead of
 re-executing the boot image. x86 KVM tests skip when `/dev/kvm` is
 unavailable.
@@ -190,8 +191,8 @@ unavailable.
 - Quick mode covers DRAM, CLINT, PLIC and UART. PCIe, virtio, reset/power buses
   and heterogeneous topologies use manifest mode.
 - x86 KVM requires host `/dev/kvm`; it models COM1, the legacy PIC/IOAPIC/PIT,
-  ACPI and a CF8/CFC PCI host bridge with MSI-X virtio devices, but not ECAM,
-  64-bit BARs, hotplug or HPET. A raw or qcow2 ext4 image can be the root
+  ACPI and a CF8/CFC + MCFG/ECAM PCI host bridge with 64-bit BARs and MSI-X
+  virtio devices, but not hotplug or HPET. A raw or qcow2 ext4 image can be the root
   filesystem; qcow2 writes go to a `<image>.cow` overlay. ACPI reboot requests
   end the run instead of restarting the guest. virtio-net supports null,
   loopback, TCP socket and TAP backends; TAP needs `CAP_NET_ADMIN` and the

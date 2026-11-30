@@ -1,21 +1,25 @@
 //! Minimal ACPI tables for an x86 KVM guest.
 //!
-//! Provides an RSDP (v2), RSDT/XSDT, FADT, MADT, an empty DSDT and a FACS. The
-//! MADT enumerates the local APICs and the in-kernel IOAPIC. The FADT
-//! advertises the SMI_CMD and PM1 blocks backed by the tiny PM model in
-//! `KvmCpu`, which is enough for Linux to enable the ACPI interpreter.
+//! Provides an RSDP (v2), RSDT/XSDT, FADT, MADT, MCFG, a DSDT and a FACS. The
+//! MADT enumerates the local APICs and the in-kernel IOAPIC; the MCFG
+//! describes the PCIe ECAM window; the DSDT gives PCI0 its bus, I/O, 32-bit
+//! and 64-bit MMIO windows. The FADT advertises the SMI_CMD and PM1 blocks
+//! backed by the tiny PM model in `KvmCpu`, which is enough for Linux to
+//! enable the ACPI interpreter.
 
 use crate::KvmCpu;
+use rhetsim_bus_pci::{ECAM_BASE, ECAM_BUSES};
 use rhetsim_core::error::{OmniError, OmniResult};
 
 /// RSDP location (inside the reserved 0xa0000-0xfffff window).
 pub const RSDP_ADDR: u64 = 0x000e_0000;
 const RSDT_ADDR: u64 = 0x000e_0040;
 const XSDT_ADDR: u64 = 0x000e_0080;
-const FADT_ADDR: u64 = 0x000e_00c0;
-const MADT_ADDR: u64 = 0x000e_0200;
-const DSDT_ADDR: u64 = 0x000e_0400;
-const FACS_ADDR: u64 = 0x000e_0500;
+const FADT_ADDR: u64 = 0x000e_0100;
+const MADT_ADDR: u64 = 0x000e_0240;
+const DSDT_ADDR: u64 = 0x000e_0c00;
+const FACS_ADDR: u64 = 0x000e_0d00;
+const MCFG_ADDR: u64 = 0x000e_0e00;
 const IOAPIC_ADDR: u32 = 0xfec0_0000;
 const LOCAL_APIC_ADDR: u32 = 0xfee0_0000;
 
@@ -129,18 +133,32 @@ fn madt(cpu_count: usize) -> Vec<u8> {
     table
 }
 
+fn mcfg() -> Vec<u8> {
+    let mut table = table_header(b"MCFG", 1, 44 + 16);
+    put_u64(&mut table, 44, ECAM_BASE);
+    put_u16(&mut table, 52, 0); // PCI segment group
+    table[54] = 0; // start bus
+    table[55] = (ECAM_BUSES - 1) as u8;
+    finish(&mut table);
+    table
+}
+
 fn dsdt() -> Vec<u8> {
     // Scope(\_SB) { Device(PCI0) { _HID PNP0A03, _UID 0, _CRS: bus 0,
-    // 0xCF8 config ports, a small I/O window and a 256 MiB MMIO window } },
+    // 0xCF8 config ports, a small I/O window, a 256 MiB 32-bit MMIO window
+    // and a 512 MiB 64-bit MMIO window at 0x100000000 } },
     // plus Name(\_S5, Package(2) { 0, 0 }). Compiled from ASL with iasl.
-    const AML: [u8; 96] = [
-        0x10, 0x45, 0x05, 0x5f, 0x53, 0x42, 0x5f, 0x5b, 0x82, 0x4d, 0x04, 0x50, 0x43, 0x49, 0x30,
+    const AML: [u8; 143] = [
+        0x10, 0x44, 0x08, 0x5f, 0x53, 0x42, 0x5f, 0x5b, 0x82, 0x4c, 0x07, 0x50, 0x43, 0x49, 0x30,
         0x08, 0x5f, 0x48, 0x49, 0x44, 0x0c, 0x41, 0xd0, 0x0a, 0x03, 0x08, 0x5f, 0x55, 0x49, 0x44,
-        0x00, 0x08, 0x5f, 0x43, 0x52, 0x53, 0x11, 0x31, 0x0a, 0x2e, 0x88, 0x0d, 0x00, 0x02, 0x0c,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x47, 0x01, 0xf8, 0x0c,
-        0xf8, 0x0c, 0x01, 0x08, 0x47, 0x01, 0x00, 0x10, 0xfe, 0x10, 0x01, 0xff, 0x86, 0x09, 0x00,
-        0x01, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x10, 0x79, 0x00, 0x08, 0x5f, 0x53, 0x35,
-        0x5f, 0x12, 0x04, 0x02, 0x00, 0x00,
+        0x00, 0x08, 0x5f, 0x43, 0x52, 0x53, 0x11, 0x40, 0x06, 0x0a, 0x5c, 0x88, 0x0d, 0x00, 0x02,
+        0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x47, 0x01, 0xf8,
+        0x0c, 0xf8, 0x0c, 0x01, 0x08, 0x47, 0x01, 0x00, 0x10, 0xfe, 0x10, 0x01, 0xff, 0x86, 0x09,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x10, 0x8a, 0x2b, 0x00, 0x00, 0x0c,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0xff, 0xff, 0xff, 0x1f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x79, 0x00, 0x08, 0x5f,
+        0x53, 0x35, 0x5f, 0x12, 0x04, 0x02, 0x00, 0x00,
     ];
     let mut table = table_header(b"DSDT", 2, 36 + AML.len());
     table[36..].copy_from_slice(&AML);
@@ -170,17 +188,20 @@ pub(crate) fn install(cpu: &mut KvmCpu, cpu_count: usize) -> OmniResult<u64> {
     let facs = facs();
     let fadt = fadt(FACS_ADDR as u32, DSDT_ADDR as u32);
     let madt = madt(cpu_count);
+    let mcfg = mcfg();
 
-    let mut rsdt = table_header(b"RSDT", 1, 36 + 3 * 4);
+    let mut rsdt = table_header(b"RSDT", 1, 36 + 4 * 4);
     rsdt_entry(&mut rsdt, 0, FADT_ADDR as u32);
     rsdt_entry(&mut rsdt, 1, MADT_ADDR as u32);
     rsdt_entry(&mut rsdt, 2, DSDT_ADDR as u32);
+    rsdt_entry(&mut rsdt, 3, MCFG_ADDR as u32);
     finish(&mut rsdt);
 
-    let mut xsdt = table_header(b"XSDT", 1, 36 + 3 * 8);
+    let mut xsdt = table_header(b"XSDT", 1, 36 + 4 * 8);
     xsdt_entry(&mut xsdt, 0, FADT_ADDR);
     xsdt_entry(&mut xsdt, 1, MADT_ADDR);
     xsdt_entry(&mut xsdt, 2, DSDT_ADDR);
+    xsdt_entry(&mut xsdt, 3, MCFG_ADDR);
     finish(&mut xsdt);
 
     let mut rsdp = vec![0u8; 36];
@@ -199,6 +220,7 @@ pub(crate) fn install(cpu: &mut KvmCpu, cpu_count: usize) -> OmniResult<u64> {
     cpu.load(FADT_ADDR, &fadt)?;
     cpu.load(MADT_ADDR, &madt)?;
     cpu.load(DSDT_ADDR, &dsdt)?;
+    cpu.load(MCFG_ADDR, &mcfg)?;
     cpu.load(FACS_ADDR, &facs)?;
     Ok(RSDP_ADDR)
 }

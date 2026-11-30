@@ -9,6 +9,7 @@
 //! handles the transition to long mode and the kernel proper.
 
 use crate::KvmCpu;
+use rhetsim_bus_pci::{ECAM_BASE, ECAM_SIZE};
 use rhetsim_core::error::{OmniError, OmniResult};
 
 /// Conventional boot-params (zero page) address.
@@ -248,6 +249,7 @@ impl<'a> BzImage<'a> {
             (0u64, 0x9fc00u64, E820_RAM),
             (0x9fc00, 0x100000 - 0x9fc00, E820_RESERVED),
             (0x100000, memory - 0x100000, E820_RAM),
+            (ECAM_BASE, ECAM_SIZE, E820_RESERVED),
         ];
         boot_params[E820_ENTRIES_OFFSET] = e820.len() as u8;
         for (index, (addr, size, kind)) in e820.iter().enumerate() {
