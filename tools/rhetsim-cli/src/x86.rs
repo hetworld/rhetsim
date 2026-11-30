@@ -13,9 +13,10 @@ use std::io::Write as IoWrite;
 use std::time::Duration;
 use tracing::info;
 
-const DEFAULT_BZIMAGE_CMDLINE: &str = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr";
-const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
-const DEBUG_EXIT_PORT: u16 = 0xf4;
+pub(crate) const DEFAULT_BZIMAGE_CMDLINE: &str =
+    "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr";
+pub(crate) const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
+pub(crate) const DEBUG_EXIT_PORT: u16 = 0xf4;
 
 pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     if config.print_manifest || config.print_dtb || config.dtb_out.is_some() {

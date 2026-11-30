@@ -1,0 +1,307 @@
+//! Manifest-mode x86 KVM unit construction.
+//!
+//! `[[units]] kind = "rhetsim-cpu-x86"` accepts either a flat payload or a
+//! Linux bzImage in `config.payload` (or `config.kernel`). bzImages use the
+//! 32-bit boot protocol with the in-kernel irqchip/PIT and ACPI; `config.vcpus`
+//! selects SMP.
+
+use crate::x86::{DEBUG_EXIT_PORT, DEFAULT_BZIMAGE_CMDLINE, DEFAULT_BZIMAGE_MEMORY};
+use rhetsim_core::backend::execution::BackendKind;
+use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::unit::Unit;
+use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
+use rhetsim_cpu_x86::{CpuMode, KvmCpu};
+use rhetsim_manifest::manifest::UnitDesc;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tracing::info;
+
+/// Whether the manifest contains an x86 unit whose payload is a bzImage.
+///
+/// The CLI uses this to pick scheduler defaults suitable for a Linux boot
+/// (a bzImage needs seconds of guest time, not the flat-payload defaults).
+pub(crate) fn manifest_has_bzimage(units: &[UnitDesc], manifest_dir: &Path) -> bool {
+    units.iter().any(|desc| {
+        if desc.kind != "rhetsim-cpu-x86" {
+            return false;
+        }
+        let Some(path) = config_str(&desc.config, &["payload", "kernel"]) else {
+            return false;
+        };
+        let mut header = [0u8; 0x210];
+        std::fs::File::open(resolve(manifest_dir, path))
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map(|()| BzImage::is_bzimage(&header))
+            .unwrap_or(false)
+    })
+}
+
+pub(crate) fn create(
+    desc: &UnitDesc,
+    manifest_dir: &Path,
+    bus: Option<Arc<MemBus>>,
+) -> Result<Box<dyn Unit>, String> {
+    if desc.backend != BackendKind::Kvm {
+        return Err(format!("x86 CPU '{}' requires backend = \"kvm\"", desc.id));
+    }
+    if !KvmCpu::available() {
+        return Err(format!("x86 CPU '{}': /dev/kvm is not available", desc.id));
+    }
+    let image_path = config_str(&desc.config, &["payload", "kernel"]).ok_or_else(|| {
+        format!(
+            "x86 CPU '{}' requires config.payload (flat image or bzImage)",
+            desc.id
+        )
+    })?;
+    let image_path = resolve(manifest_dir, image_path);
+    let image = std::fs::read(&image_path)
+        .map_err(|error| format!("read x86 payload '{}': {error}", image_path.display()))?;
+
+    if BzImage::is_bzimage(&image) {
+        create_bzimage(desc, manifest_dir, bus, &image)
+    } else {
+        create_flat(desc, bus, &image)
+    }
+}
+
+fn create_bzimage(
+    desc: &UnitDesc,
+    manifest_dir: &Path,
+    bus: Option<Arc<MemBus>>,
+    image: &[u8],
+) -> Result<Box<dyn Unit>, String> {
+    for key in ["mode", "load_addr", "entry", "stack"] {
+        if desc.config.get(key).is_some() {
+            return Err(format!(
+                "x86 CPU '{}': config.{key} is not applicable to bzImage boot",
+                desc.id
+            ));
+        }
+    }
+
+    let vcpus = config_usize(&desc.config, &["vcpus", "cpu_count", "smp"]).unwrap_or(1);
+    if !(1..=64).contains(&vcpus) {
+        return Err(format!(
+            "x86 CPU '{}': vcpus must be between 1 and 64, got {vcpus}",
+            desc.id
+        ));
+    }
+    let memory =
+        config_usize(&desc.config, &["memory_size"]).unwrap_or(DEFAULT_BZIMAGE_MEMORY as usize);
+    let cmdline =
+        config_str(&desc.config, &["cmdline", "append"]).unwrap_or(DEFAULT_BZIMAGE_CMDLINE);
+    let initrd = match config_str(&desc.config, &["initrd"]) {
+        Some(path) => {
+            let path = resolve(manifest_dir, path);
+            let data = std::fs::read(&path)
+                .map_err(|error| format!("read x86 initrd '{}': {error}", path.display()))?;
+            Some(data)
+        }
+        None => None,
+    };
+    let acpi = config_bool(&desc.config, &["acpi"]).unwrap_or(true);
+
+    let bzimage =
+        BzImage::parse(image).map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    let mut cpu = if vcpus > 1 {
+        KvmCpu::new_with_irqchip_smp(&desc.id, memory, CpuMode::Protected32, vcpus)
+    } else {
+        KvmCpu::new_with_irqchip(&desc.id, memory, CpuMode::Protected32)
+    }
+    .map_err(|error| error.to_string())?;
+    cpu.set_io_exit_port(DEBUG_EXIT_PORT);
+    let boot = bzimage
+        .load(
+            &mut cpu,
+            &BzImageOptions {
+                cmdline,
+                initrd: initrd.as_deref(),
+                cpu_count: vcpus,
+                acpi,
+            },
+        )
+        .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+
+    let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
+    cpu.set_console(console);
+    if let Some(bus) = bus {
+        cpu.set_bus(bus);
+    }
+    info!(
+        target: "x86-kvm",
+        "bzImage '{}': {} vCPU(s), {} MiB, entry {:#x}, acpi={}, initrd={}",
+        desc.id,
+        vcpus,
+        memory / (1024 * 1024),
+        boot.entry,
+        acpi,
+        boot.initrd
+            .map(|(addr, size)| format!("{addr:#x}+{size:#x}"))
+            .unwrap_or_else(|| "none".to_string())
+    );
+    Ok(Box::new(cpu))
+}
+
+fn create_flat(
+    desc: &UnitDesc,
+    bus: Option<Arc<MemBus>>,
+    image: &[u8],
+) -> Result<Box<dyn Unit>, String> {
+    for key in ["initrd", "cmdline", "append"] {
+        if desc.config.get(key).is_some() {
+            return Err(format!(
+                "x86 CPU '{}': config.{key} is only valid for a bzImage",
+                desc.id
+            ));
+        }
+    }
+    let vcpus = config_usize(&desc.config, &["vcpus", "cpu_count", "smp"]).unwrap_or(1);
+    if vcpus != 1 {
+        return Err(format!(
+            "x86 CPU '{}': vcpus applies to bzImage boot; flat payloads run one vCPU",
+            desc.id
+        ));
+    }
+
+    let memory_size = config_usize(&desc.config, &["memory_size"]).unwrap_or(16 * 1024 * 1024);
+    let load_addr = config_u64(&desc.config, "load_addr", 0x1000);
+    let entry = config_u64(&desc.config, "entry", load_addr);
+    let stack = config_u64(&desc.config, "stack", 0x8000);
+    let mode = match desc.config.get("mode").and_then(|value| value.as_str()) {
+        None | Some("real16") | Some("real") => CpuMode::Real16,
+        Some("protected32") | Some("prot32") | Some("p32") => CpuMode::Protected32,
+        Some("long64") | Some("long") | Some("lm64") => CpuMode::Long64,
+        Some(other) => {
+            return Err(format!(
+                "x86 CPU '{}': unknown mode '{other}' (expected real16, protected32 or long64)",
+                desc.id
+            ))
+        }
+    };
+
+    let load_end = load_addr
+        .checked_add(image.len() as u64)
+        .ok_or_else(|| format!("x86 CPU '{}': payload range overflows", desc.id))?;
+    match mode {
+        CpuMode::Real16 => {
+            if load_addr >= 0x1_0000
+                || entry >= 0x1_0000
+                || stack >= 0x1_0000
+                || load_end > 0x1_0000
+            {
+                return Err(format!(
+                    "x86 CPU '{}': real-mode addresses must stay below 0x10000",
+                    desc.id
+                ));
+            }
+        }
+        CpuMode::Protected32 => {
+            if load_addr >= 0x1_0000_0000 || entry >= 0x1_0000_0000 || stack >= 0x1_0000_0000 {
+                return Err(format!(
+                    "x86 CPU '{}': protected32 addresses must fit in 32 bits",
+                    desc.id
+                ));
+            }
+            if load_end > memory_size as u64 {
+                return Err(format!(
+                    "x86 CPU '{}': payload exceeds guest memory",
+                    desc.id
+                ));
+            }
+            if load_addr < rhetsim_cpu_x86::GDT_ADDR + rhetsim_cpu_x86::GDT_SIZE
+                && load_end > rhetsim_cpu_x86::GDT_ADDR
+            {
+                return Err(format!(
+                    "x86 CPU '{}': payload overlaps the protected-mode GDT at {:#x}",
+                    desc.id,
+                    rhetsim_cpu_x86::GDT_ADDR
+                ));
+            }
+        }
+        CpuMode::Long64 => {
+            if memory_size as u64 > 1 << 30 {
+                return Err(format!(
+                    "x86 CPU '{}': long64 identity map supports at most 1 GiB",
+                    desc.id
+                ));
+            }
+            let reserved = rhetsim_cpu_x86::long_mode_reserved_start(memory_size);
+            if load_addr >= reserved || entry >= reserved || stack >= reserved {
+                return Err(format!(
+                    "x86 CPU '{}': addresses must stay below {reserved:#x}; the top of guest memory holds the long-mode page tables",
+                    desc.id
+                ));
+            }
+            if load_end > reserved {
+                return Err(format!(
+                    "x86 CPU '{}': payload overlaps the long-mode page tables at {reserved:#x}",
+                    desc.id
+                ));
+            }
+            if load_addr < rhetsim_cpu_x86::GDT_ADDR + rhetsim_cpu_x86::GDT_SIZE
+                && load_end > rhetsim_cpu_x86::GDT_ADDR
+            {
+                return Err(format!(
+                    "x86 CPU '{}': payload overlaps the long-mode GDT at {:#x}",
+                    desc.id,
+                    rhetsim_cpu_x86::GDT_ADDR
+                ));
+            }
+        }
+    }
+    if entry as usize >= memory_size || stack as usize >= memory_size {
+        return Err(format!(
+            "x86 CPU '{}': entry/stack lie outside guest memory",
+            desc.id
+        ));
+    }
+
+    let mut cpu =
+        KvmCpu::new_with_mode(&desc.id, memory_size, mode).map_err(|error| error.to_string())?;
+    cpu.load(load_addr, image)
+        .map_err(|error| error.to_string())?;
+    cpu.set_entry(entry, stack)
+        .map_err(|error| error.to_string())?;
+    if let Some(bus) = bus {
+        cpu.set_bus(bus);
+    }
+    let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
+    cpu.set_console(console);
+    Ok(Box::new(cpu))
+}
+
+fn resolve(manifest_dir: &Path, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        manifest_dir.join(path)
+    }
+}
+
+fn config_str<'a>(config: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| config.get(*key).and_then(|value| value.as_str()))
+}
+
+fn config_bool(config: &serde_json::Value, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|key| config.get(*key).and_then(|value| value.as_bool()))
+}
+
+fn config_usize(config: &serde_json::Value, keys: &[&str]) -> Option<usize> {
+    keys.iter().find_map(|key| {
+        config
+            .get(*key)
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize)
+    })
+}
+
+fn config_u64(config: &serde_json::Value, key: &str, default: u64) -> u64 {
+    config
+        .get(key)
+        .and_then(|value| value.as_u64())
+        .unwrap_or(default)
+}

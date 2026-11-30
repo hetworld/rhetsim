@@ -517,6 +517,13 @@ pub struct KvmCpu {
     entry: u64,
     stack: u64,
     halted: bool,
+    /// Run `exec` for its budget instead of until the guest halts.
+    ///
+    /// Set by a bzImage boot, whose guest has no natural halt and would
+    /// otherwise block the manifest scheduler forever.
+    budgeted_exec: bool,
+    /// Scheduler time accumulated towards the next uninterrupted run slice.
+    budget_debt_ns: u64,
     /// 16550-compatible COM1 model shared by all vCPUs.
     uart: Arc<Mutex<Serial8250>>,
     /// Bytes already mirrored to stdout by the console mode.
@@ -676,6 +683,8 @@ impl KvmCpu {
             entry: DEFAULT_ENTRY,
             stack: DEFAULT_STACK,
             halted: false,
+            budgeted_exec: false,
+            budget_debt_ns: 0,
             uart: Arc::new(Mutex::new(Serial8250::new())),
             console_written: 0,
             max_exits: MAX_EXITS,
@@ -862,6 +871,8 @@ impl KvmCpu {
     /// Reset the vCPU into its configured mode at `entry` with `stack`.
     fn reset_hart(&mut self) -> OmniResult<()> {
         self.halted = false;
+        self.budgeted_exec = false;
+        self.budget_debt_ns = 0;
         self.uart()?.reset();
         self.console_written = 0;
         self.acpi_enabled.store(false, Ordering::Relaxed);
@@ -1105,9 +1116,11 @@ impl KvmCpu {
     /// Run an SMP VM with one host thread per vCPU until it halts, stops,
     /// errors, or `timeout` elapses.
     ///
-    /// `on_output` receives UART output as it is produced; returning `false`
-    /// stops the VM. The vCPU threads are joined before this returns, so the
-    /// `KvmCpu` remains usable (for example to inspect `output()`).
+    /// `on_output` receives UART output as it is produced; output already
+    /// delivered by an earlier call is not repeated (the cursor is kept in
+    /// `console_written`). Returning `false` stops the VM. The vCPU threads
+    /// are joined before this returns, so the `KvmCpu` remains usable (for
+    /// example to inspect `output()`).
     pub fn run_smp(
         &mut self,
         timeout: Duration,
@@ -1142,10 +1155,14 @@ impl KvmCpu {
             .collect();
 
         let deadline = Instant::now() + timeout;
-        let mut written = 0usize;
+        // Drain soon enough that short scheduler quanta are not stretched.
+        let poll = Duration::from_millis(5)
+            .min(timeout / 8)
+            .max(Duration::from_micros(100));
+        let mut written = self.console_written;
         let mut result = Ok(());
         loop {
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(poll);
             let chunk = match shared.uart.lock() {
                 Ok(uart) => {
                     let output = uart.output();
@@ -1204,8 +1221,10 @@ impl KvmCpu {
             Err(_) => None,
         };
         if let Some(chunk) = final_chunk {
+            written += chunk.len();
             on_output(&chunk);
         }
+        self.console_written = written;
         result
     }
 
@@ -1269,6 +1288,8 @@ impl KvmCpu {
             .map_err(|e| kvm_err("set general registers", e))?;
 
         self.halted = false;
+        self.budgeted_exec = true;
+        self.budget_debt_ns = 0;
         self.uart()?.reset();
         self.console_written = 0;
         self.acpi_enabled.store(false, Ordering::Relaxed);
@@ -1429,11 +1450,36 @@ impl Unit for KvmCpu {
 
 impl ExecutionBackend for KvmCpu {
     fn exec(&mut self, budget_ns: u64) -> OmniResult<u64> {
-        if self.halted {
+        if self.halted || budget_ns == 0 {
             return Ok(0);
         }
-        // KVM executes in real time; the virtual-time budget is advisory until
-        // the scheduler integration lands. Run until the guest halts.
+        // A bzImage guest never halts, and an SMP VM needs one host thread per
+        // vCPU. Both run for the scheduler's budget and resume on the next
+        // call; the vCPU state survives the stop/join cycle. Small scheduler
+        // quanta are accumulated so the guest gets uninterrupted slices: the
+        // kernel's early timer probing fails if it is stopped every few ms.
+        if self.budgeted_exec || self.vcpus.len() > 1 {
+            const MIN_SLICE_NS: u64 = 100_000_000;
+            const MAX_SLICE_NS: u64 = 1_000_000_000;
+            self.budget_debt_ns = self.budget_debt_ns.saturating_add(budget_ns);
+            if self.budget_debt_ns < MIN_SLICE_NS {
+                return Ok(budget_ns);
+            }
+            let slice_ns = self.budget_debt_ns.min(MAX_SLICE_NS);
+            self.budget_debt_ns -= slice_ns;
+            let console = self.console;
+            self.run_smp(Duration::from_nanos(slice_ns), &mut |chunk| {
+                if console {
+                    let mut stdout = std::io::stdout();
+                    let _ = stdout.write_all(chunk);
+                    let _ = stdout.flush();
+                }
+                true
+            })?;
+            return Ok(budget_ns);
+        }
+        // KVM executes in real time; the virtual-time budget is advisory for
+        // flat payloads, which run until they halt.
         self.run()?;
         Ok(budget_ns)
     }

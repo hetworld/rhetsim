@@ -5,9 +5,9 @@ mod mttcg;
 mod quick;
 #[cfg(target_arch = "x86_64")]
 mod x86;
-
 #[cfg(target_arch = "x86_64")]
-use rhetsim_core::backend::execution::BackendKind;
+mod x86_manifest;
+
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
@@ -172,6 +172,15 @@ fn print_usage() {
     eprintln!("  --stack <hex>        Real-mode stack pointer (default: 0x8000)");
     eprintln!("  --max-exits <n>      KVM exit guard (default: 1000000)");
     eprintln!("  --uart-log <path>    Write COM1 output to file instead of stdout");
+    eprintln!();
+    eprintln!("x86 manifest units (kind = \"rhetsim-cpu-x86\", backend = \"kvm\"):");
+    eprintln!("  config.payload       Flat image or Linux bzImage (alias: config.kernel)");
+    eprintln!("  config.vcpus         vCPUs for bzImage boot (1-64, default: 1)");
+    eprintln!("  config.initrd        Initrd path for bzImage boot");
+    eprintln!("  config.cmdline       Kernel command line (alias: config.append)");
+    eprintln!("  config.acpi          Install ACPI tables (default: on for bzImage)");
+    eprintln!("  config.console       Mirror COM1 to stdout (default: on)");
+    eprintln!("  bzImage manifests default to --time 10000000000 --quantum 100000000");
 }
 
 fn main() {
@@ -243,8 +252,29 @@ fn main() {
         return;
     }
 
-    let run_time = parse_opt(&args, "--time", 10_000u64);
-    let quantum = parse_opt(&args, "--quantum", 1_000_000u64);
+    // A bzImage boot needs seconds of guest time, unlike flat payloads.
+    #[cfg(target_arch = "x86_64")]
+    let bzimage_manifest = crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir);
+    #[cfg(not(target_arch = "x86_64"))]
+    let bzimage_manifest = false;
+    let run_time = parse_opt(
+        &args,
+        "--time",
+        if bzimage_manifest {
+            10_000_000_000
+        } else {
+            10_000
+        },
+    );
+    let quantum = parse_opt(
+        &args,
+        "--quantum",
+        if bzimage_manifest {
+            100_000_000
+        } else {
+            1_000_000
+        },
+    );
 
     let exec_units = match build_platform(&manifest, manifest_dir) {
         Ok(r) => r,
@@ -1310,141 +1340,7 @@ fn create_unit(
             }
         }
         #[cfg(target_arch = "x86_64")]
-        "rhetsim-cpu-x86" => {
-            if desc.backend != BackendKind::Kvm {
-                return Err(format!("x86 CPU '{}' requires backend = \"kvm\"", desc.id));
-            }
-            if !rhetsim_cpu_x86::KvmCpu::available() {
-                return Err(format!("x86 CPU '{}': /dev/kvm is not available", desc.id));
-            }
-            let memory_size = cfg_usize(&desc.config, "memory_size", 16 * 1024 * 1024);
-            let payload = desc
-                .config
-                .get("payload")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| {
-                    format!("x86 CPU '{}' requires config.payload (flat image)", desc.id)
-                })?;
-            let payload_path = if Path::new(payload).is_absolute() {
-                Path::new(payload).to_path_buf()
-            } else {
-                manifest_dir.join(payload)
-            };
-            let image = std::fs::read(&payload_path).map_err(|error| {
-                format!("read x86 payload '{}': {error}", payload_path.display())
-            })?;
-            let load_addr = cfg_u64(&desc.config, "load_addr", 0x1000);
-            let entry = cfg_u64(&desc.config, "entry", load_addr);
-            let stack = cfg_u64(&desc.config, "stack", 0x8000);
-            let mode = match desc.config.get("mode").and_then(|value| value.as_str()) {
-                None | Some("real16") | Some("real") => rhetsim_cpu_x86::CpuMode::Real16,
-                Some("protected32") | Some("prot32") | Some("p32") => {
-                    rhetsim_cpu_x86::CpuMode::Protected32
-                }
-                Some("long64") | Some("long") | Some("lm64") => rhetsim_cpu_x86::CpuMode::Long64,
-                Some(other) => {
-                    return Err(format!(
-                    "x86 CPU '{}': unknown mode '{other}' (expected real16, protected32 or long64)",
-                    desc.id
-                ))
-                }
-            };
-            let load_end = load_addr
-                .checked_add(image.len() as u64)
-                .ok_or_else(|| format!("x86 CPU '{}': payload range overflows", desc.id))?;
-            match mode {
-                rhetsim_cpu_x86::CpuMode::Real16 => {
-                    if load_addr >= 0x1_0000
-                        || entry >= 0x1_0000
-                        || stack >= 0x1_0000
-                        || load_end > 0x1_0000
-                    {
-                        return Err(format!(
-                            "x86 CPU '{}': real-mode addresses must stay below 0x10000",
-                            desc.id
-                        ));
-                    }
-                }
-                rhetsim_cpu_x86::CpuMode::Protected32 => {
-                    if load_addr >= 0x1_0000_0000
-                        || entry >= 0x1_0000_0000
-                        || stack >= 0x1_0000_0000
-                    {
-                        return Err(format!(
-                            "x86 CPU '{}': protected32 addresses must fit in 32 bits",
-                            desc.id
-                        ));
-                    }
-                    if load_end > memory_size as u64 {
-                        return Err(format!(
-                            "x86 CPU '{}': payload exceeds guest memory",
-                            desc.id
-                        ));
-                    }
-                    if load_addr < rhetsim_cpu_x86::GDT_ADDR + rhetsim_cpu_x86::GDT_SIZE
-                        && load_end > rhetsim_cpu_x86::GDT_ADDR
-                    {
-                        return Err(format!(
-                            "x86 CPU '{}': payload overlaps the protected-mode GDT at {:#x}",
-                            desc.id,
-                            rhetsim_cpu_x86::GDT_ADDR
-                        ));
-                    }
-                }
-                rhetsim_cpu_x86::CpuMode::Long64 => {
-                    if memory_size as u64 > 1 << 30 {
-                        return Err(format!(
-                            "x86 CPU '{}': long64 identity map supports at most 1 GiB",
-                            desc.id
-                        ));
-                    }
-                    let reserved = rhetsim_cpu_x86::long_mode_reserved_start(memory_size);
-                    if load_addr >= reserved || entry >= reserved || stack >= reserved {
-                        return Err(format!(
-                            "x86 CPU '{}': addresses must stay below {reserved:#x}; the top of guest memory holds the long-mode page tables",
-                            desc.id
-                        ));
-                    }
-                    if load_end > reserved {
-                        return Err(format!(
-                            "x86 CPU '{}': payload overlaps the long-mode page tables at {reserved:#x}",
-                            desc.id
-                        ));
-                    }
-                    if load_addr < rhetsim_cpu_x86::GDT_ADDR + rhetsim_cpu_x86::GDT_SIZE
-                        && load_end > rhetsim_cpu_x86::GDT_ADDR
-                    {
-                        return Err(format!(
-                            "x86 CPU '{}': payload overlaps the long-mode GDT at {:#x}",
-                            desc.id,
-                            rhetsim_cpu_x86::GDT_ADDR
-                        ));
-                    }
-                }
-            }
-            if entry as usize >= memory_size || stack as usize >= memory_size {
-                return Err(format!(
-                    "x86 CPU '{}': entry/stack lie outside guest memory",
-                    desc.id
-                ));
-            }
-            let mut cpu = rhetsim_cpu_x86::KvmCpu::new_with_mode(&desc.id, memory_size, mode)
-                .map_err(|error| error.to_string())?;
-            cpu.load(load_addr, &image)
-                .map_err(|error| error.to_string())?;
-            cpu.set_entry(entry, stack)
-                .map_err(|error| error.to_string())?;
-            if let Some(bus) = bus {
-                cpu.set_bus(bus);
-            }
-            let console = desc
-                .config
-                .get("console")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(true);
-            cpu.set_console(console);
-            Ok(Some(Box::new(cpu)))
-        }
+        "rhetsim-cpu-x86" => crate::x86_manifest::create(desc, manifest_dir, bus).map(Some),
         #[cfg(not(target_arch = "x86_64"))]
         "rhetsim-cpu-x86" => Err(format!(
             "x86 CPU '{}': KVM execution is only supported on x86_64 hosts",
