@@ -3,5 +3,15 @@ name = "rhetsim-cpu-x86"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+kvm = ["dep:kvm-ioctls", "dep:kvm-bindings"]
+
 [dependencies]
 rhetsim-core = { workspace = true }
+kvm-ioctls = { workspace = true, optional = true }
+kvm-bindings = { workspace = true, optional = true }
+
+[[test]]
+name = "kvm_smoke"
+required-features = ["kvm"]
