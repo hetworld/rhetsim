@@ -235,16 +235,16 @@ fn acpi_tables_are_valid() {
     assert_eq!(mcfg[55], 15); // end bus
     assert_eq!(mcfg.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
 
-    let dsdt = cpu.read_guest(0x000e_0c00, 272).unwrap();
+    let dsdt = cpu.read_guest(0x000e_0c00, 399).unwrap();
     assert_eq!(&dsdt[0..4], b"DSDT");
-    assert_eq!(u32::from_le_bytes(dsdt[4..8].try_into().unwrap()), 272);
+    assert_eq!(u32::from_le_bytes(dsdt[4..8].try_into().unwrap()), 399);
     assert!(dsdt[36..].windows(4).any(|name| name == b"_S5_"));
     assert!(dsdt[36..].windows(4).any(|name| name == b"PCI0"));
     assert!(dsdt[36..].windows(4).any(|name| name == b"_PRT"));
     assert!(dsdt[36..].contains(&0x8a)); // QWordMemory descriptor
     assert!(dsdt[36..]
         .windows(4)
-        .any(|id| id == [0x41, 0xd0, 0x0a, 0x03])); // PNP0A03
+        .any(|id| id == [0x41, 0xd0, 0x0a, 0x08])); // PNP0A08
     let end = dsdt.len();
     assert_eq!(
         &dsdt[end - 10..],
