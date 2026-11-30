@@ -47,6 +47,11 @@ pub trait VirtioBackend: Send {
     fn handles_queue(&self, _queue: u16) -> bool {
         true
     }
+
+    /// Queue that receives host-side packets, if this device has one.
+    fn rx_queue(&self) -> Option<u16> {
+        None
+    }
     /// Process one available descriptor chain.
     ///
     /// `Some(len)` consumes the chain and reports the number of bytes written
@@ -463,6 +468,12 @@ impl PciFunction for VirtioPci {
             };
         }
         true
+    }
+
+    fn poll_rx(&mut self) {
+        if let Some(queue) = self.backend.rx_queue() {
+            self.process_queue(queue);
+        }
     }
 
     fn mmio_write(&mut self, offset: u64, data: &[u8]) -> bool {

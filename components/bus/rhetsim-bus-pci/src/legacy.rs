@@ -15,6 +15,8 @@ pub trait PciFunction: Send {
     fn bar0(&self) -> Option<(u64, u64)>;
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) -> bool;
     fn mmio_write(&mut self, offset: u64, data: &[u8]) -> bool;
+    /// Poll a device that can receive host-side data (virtio-net RX).
+    fn poll_rx(&mut self) {}
 }
 
 /// A 256-byte type-0 configuration space with one 32-bit MMIO BAR0.
@@ -254,6 +256,13 @@ impl PciHost {
             }
         }
         false
+    }
+
+    /// Poll every function for host-side receive data.
+    pub fn poll_rx(&mut self) {
+        for device in self.devices.iter_mut() {
+            device.poll_rx();
+        }
     }
 
     pub fn lock_error() -> OmniError {

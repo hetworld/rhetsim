@@ -139,7 +139,8 @@ fn create_bzimage(
             .unwrap_or("null");
         let kind = rhetsim_cpu_x86::NetBackendKind::parse(backend).ok_or_else(|| {
             format!(
-                "x86 CPU '{}': unknown net backend '{backend}' (expected null or loopback)",
+                "x86 CPU '{}': unknown net backend '{backend}' (expected null, loopback, \
+                 socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])",
                 desc.id
             )
         })?;

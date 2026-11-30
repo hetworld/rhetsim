@@ -234,13 +234,13 @@ fn run_bzimage(
     let net_backend = crate::parse_str_opt(args, "--net-backend");
     if args.iter().any(|arg| arg == "--virtio-net") {
         let kind = match net_backend.as_deref() {
-            None | Some("null") => NetBackendKind::Null,
-            Some("loopback") => NetBackendKind::Loopback,
-            Some(other) => {
-                return Err(format!(
-                    "unknown --net-backend '{other}' (expected null or loopback)"
-                ))
-            }
+            None => NetBackendKind::Null,
+            Some(value) => NetBackendKind::parse(value).ok_or_else(|| {
+                format!(
+                    "unknown --net-backend '{value}' (expected null, loopback, \
+                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                )
+            })?,
         };
         cpu.add_virtio_net_with_backend(kind)
             .map_err(|error| error.to_string())?;

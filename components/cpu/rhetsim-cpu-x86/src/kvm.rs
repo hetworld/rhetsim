@@ -34,7 +34,7 @@ use rhetsim_core::mem::{GuestMem, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_virtio::VirtioPci;
 use rhetsim_virtio_blk::VirtioBlk;
-use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
+use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -196,6 +196,7 @@ struct SmpShared {
     uart: Arc<Mutex<Serial8250>>,
     bus: Option<Arc<MemBus>>,
     pci: Arc<Mutex<PciHost>>,
+    rx: Arc<RxKickerState>,
     irqchip: bool,
     io_exit_port: Option<u16>,
     acpi_enabled: Arc<AtomicBool>,
@@ -307,6 +308,12 @@ fn smp_mmio_write(
     bus.write(addr, size, u64::from_le_bytes(bytes), MMIO_INITIATOR)
 }
 
+fn smp_poll_rx(shared: &SmpShared) -> OmniResult<()> {
+    let mut pci = shared.pci.lock().map_err(|_| PciHost::lock_error())?;
+    pci.poll_rx();
+    Ok(())
+}
+
 fn pulse_uart_irq(vm: &VmFd) -> OmniResult<()> {
     vm.set_irq_line(COM1_IRQ, true)
         .map_err(|e| kvm_err("set UART IRQ line", e))?;
@@ -361,11 +368,18 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
     if let Ok(mut threads) = shared.threads.lock() {
         threads[index] = tid;
     }
+    let _rx_guard = shared.rx.register();
 
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             dump_vcpu_state(&vcpu, index);
             break;
+        }
+        if shared.rx.take_pending() {
+            if let Err(error) = smp_poll_rx(&shared) {
+                set_smp_error(&shared, error.to_string());
+                break;
+            }
         }
         vcpu.set_kvm_immediate_exit(0);
         match vcpu.run() {
@@ -501,6 +515,12 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                 // KVM_RUN on a vCPU still in wait-for-SIPI (or one that got a
                 // host signal) can return EAGAIN/EINTR; both mean "retry".
                 if matches!(error.errno(), libc::EAGAIN | libc::EINTR) {
+                    if shared.rx.take_pending() {
+                        if let Err(error) = smp_poll_rx(&shared) {
+                            set_smp_error(&shared, error.to_string());
+                            break;
+                        }
+                    }
                     std::thread::yield_now();
                     continue;
                 }
@@ -617,6 +637,8 @@ pub struct KvmCpu {
     bus: Option<Arc<MemBus>>,
     /// PCI host bridge and virtio-pci devices.
     pci: Arc<Mutex<PciHost>>,
+    /// Host-side RX kick state for socket/TAP net backends.
+    rx: Arc<RxKickerState>,
     /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
     irqchip: bool,
     /// In-kernel PIT is available.
@@ -629,6 +651,67 @@ pub struct KvmCpu {
     acpi_enabled: Arc<AtomicBool>,
     /// Reference point for the ACPI PM timer.
     pm_start: Instant,
+}
+
+/// Host-side RX kick state shared with socket/TAP readers.
+struct RxKickerState {
+    pending: AtomicBool,
+    tids: Mutex<Vec<libc::pthread_t>>,
+}
+
+impl RxKickerState {
+    fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            tids: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(self: &Arc<Self>) -> RxKickGuard {
+        // SAFETY: pthread_self has no preconditions.
+        let tid = unsafe { libc::pthread_self() };
+        if let Ok(mut tids) = self.tids.lock() {
+            tids.push(tid);
+        }
+        RxKickGuard {
+            state: Arc::clone(self),
+            tid,
+        }
+    }
+
+    fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::SeqCst)
+    }
+}
+
+impl RxKicker for RxKickerState {
+    fn kick(&self) {
+        self.pending.store(true, Ordering::SeqCst);
+        if let Ok(tids) = self.tids.lock() {
+            for &tid in tids.iter() {
+                if tid != 0 {
+                    // SAFETY: tid was registered by a live vCPU thread. The
+                    // SIGUSR1 handler is a no-op; KVM_RUN returns EINTR.
+                    unsafe { libc::pthread_kill(tid, libc::SIGUSR1) };
+                }
+            }
+        }
+    }
+}
+
+struct RxKickGuard {
+    state: Arc<RxKickerState>,
+    tid: libc::pthread_t,
+}
+
+impl Drop for RxKickGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tids) = self.state.tids.lock() {
+            if let Some(position) = tids.iter().position(|&tid| tid == self.tid) {
+                tids.swap_remove(position);
+            }
+        }
+    }
 }
 
 /// MSI-X message injection through `KVM_SIGNAL_MSI`.
@@ -797,6 +880,7 @@ impl KvmCpu {
             mode,
             bus: None,
             pci: Arc::new(Mutex::new(PciHost::new())),
+            rx: Arc::new(RxKickerState::new()),
             irqchip,
             pit,
             io_exit_port: None,
@@ -860,21 +944,18 @@ impl KvmCpu {
 
     /// Attach a virtio-net device with the selected packet backend.
     pub fn add_virtio_net_with_backend(&mut self, kind: NetBackendKind) -> OmniResult<()> {
+        if kind.needs_kick() {
+            install_stop_signal();
+        }
+        let kicker: Arc<dyn RxKicker> = self.rx.clone();
+        let net = VirtioNet::with_kind([0x52, 0x54, 0x00, 0x12, 0x34, 0x56], kind, kicker)?;
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
         });
         let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
         let bdf = bus.next_bdf();
-        bus.add_device(Box::new(VirtioPci::new(
-            bdf,
-            Box::new(VirtioNet::with_kind(
-                [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
-                kind,
-            )),
-            mem,
-            msi,
-        )));
+        bus.add_device(Box::new(VirtioPci::new(bdf, Box::new(net), mem, msi)));
         Ok(())
     }
 
@@ -1177,6 +1258,7 @@ impl KvmCpu {
                 "use run_smp for a multi-vCPU x86 VM",
             ));
         }
+        let _rx_guard = self.rx.register();
         let mut exits = 0u64;
         loop {
             exits += 1;
@@ -1186,9 +1268,17 @@ impl KvmCpu {
                     self.max_exits
                 )));
             }
+            if self.rx.take_pending() {
+                self.poll_virtio_rx()?;
+            }
             let exit = match self.bsp().run() {
                 Ok(exit) => exit,
-                Err(error) if matches!(error.errno(), libc::EAGAIN | libc::EINTR) => continue,
+                Err(error) if matches!(error.errno(), libc::EAGAIN | libc::EINTR) => {
+                    if self.rx.take_pending() {
+                        self.poll_virtio_rx()?;
+                    }
+                    continue;
+                }
                 Err(error) => return Err(kvm_err("KVM_RUN", error)),
             };
             match exit {
@@ -1307,6 +1397,7 @@ impl KvmCpu {
             uart: Arc::clone(&self.uart),
             bus: self.bus.clone(),
             pci: Arc::clone(&self.pci),
+            rx: Arc::clone(&self.rx),
             irqchip: self.irqchip,
             io_exit_port: self.io_exit_port,
             acpi_enabled: Arc::clone(&self.acpi_enabled),
@@ -1476,6 +1567,12 @@ impl KvmCpu {
             .lock()
             .map(|uart| uart.output().to_vec())
             .unwrap_or_default()
+    }
+
+    fn poll_virtio_rx(&self) -> OmniResult<()> {
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        pci.poll_rx();
+        Ok(())
     }
 
     fn mmio_read(&self, addr: u64, data: &mut [u8]) -> OmniResult<()> {
