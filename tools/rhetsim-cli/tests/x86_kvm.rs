@@ -348,6 +348,48 @@ fn quick_mode_boots_bzimage() {
 }
 
 #[test]
+fn quick_mode_boots_smp_bzimage() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM CLI test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("rhetsim-cli-x86-smp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let marker = b"RHETSIM_CLI_SMP_BZIMAGE_OK\n";
+    let image = synthetic_bzimage(&com1_payload32_debug_exit(marker), 0x20_0000);
+    let kernel_path = dir.join("fake.bzImage");
+    std::fs::write(&kernel_path, image).expect("write bzImage");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+        .arg("-machine")
+        .arg("x86-kvm")
+        .arg("-kernel")
+        .arg(&kernel_path)
+        .args([
+            "-m",
+            "16M",
+            "-smp",
+            "2",
+            "--boot-timeout",
+            "10",
+            "-append",
+            "console=ttyS0",
+            "-nographic",
+        ])
+        .output()
+        .expect("run rhetsim-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "rhetsim-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.as_slice(), marker.as_slice());
+}
+
+#[test]
 fn quick_mode_requires_kernel() {
     let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
         .arg("-machine")

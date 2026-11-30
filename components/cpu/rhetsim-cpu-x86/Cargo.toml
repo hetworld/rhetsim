@@ -11,6 +11,7 @@ kvm = ["dep:kvm-ioctls", "dep:kvm-bindings"]
 rhetsim-core = { workspace = true }
 kvm-ioctls = { workspace = true, optional = true }
 kvm-bindings = { workspace = true, optional = true }
+libc = { workspace = true }
 
 [[test]]
 name = "kvm_smoke"

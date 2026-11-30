@@ -164,6 +164,8 @@ fn print_usage() {
     eprintln!("  -initrd <path>       Initrd for bzImage boot");
     eprintln!("  -append <args>       Kernel command line for bzImage boot");
     eprintln!("  -m <size>            Guest memory (default: 64M flat, 512M bzImage)");
+    eprintln!("  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)");
+    eprintln!("  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)");
     eprintln!("  --mode <mode>        Flat payload mode: real16 (default), protected32, long64");
     eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
     eprintln!("  --entry <hex>        Entry address (default: load address)");

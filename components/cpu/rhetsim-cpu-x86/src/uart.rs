@@ -12,6 +12,7 @@ const FIFO_DEPTH: usize = 16;
 const UART_LCR_DLAB: u8 = 0x80;
 const UART_LCR_CONF_MODE_B: u8 = 0xbf;
 const UART_MCR_LOOP: u8 = 0x10;
+const UART_MCR_OUT2: u8 = 0x08;
 const UART_IER_RDI: u8 = 0x01;
 const UART_IER_THRI: u8 = 0x02;
 
@@ -59,7 +60,14 @@ impl Serial8250 {
     }
 
     /// Whether the UART currently drives its interrupt line.
+    ///
+    /// On a PC, MCR.OUT2 gates the UART's IRQ line to the PIC. The 8250
+    /// driver sets it when the port is started, so honouring it also keeps
+    /// early console traffic from driving IRQ4 before the port is opened.
     pub(crate) fn irq_asserted(&self) -> bool {
+        if self.mcr & UART_MCR_OUT2 == 0 {
+            return false;
+        }
         (self.ier & UART_IER_THRI != 0 && self.thre_irq)
             || (self.ier & UART_IER_RDI != 0 && !self.loopback.is_empty())
     }
@@ -210,8 +218,8 @@ mod tests {
         assert_eq!(uart.read(0), b'X');
         assert!(uart.output().is_empty());
 
-        // Normal transmit raises THRE when enabled.
-        uart.write(4, 0x03);
+        // Normal transmit raises THRE when enabled (OUT2 routes the IRQ).
+        uart.write(4, 0x0b);
         uart.write(1, UART_IER_THRI);
         assert!(uart.irq_asserted());
         uart.write(0, b'A');

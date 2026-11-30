@@ -10,10 +10,10 @@ use crate::quick::QuickConfig;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
 use rhetsim_cpu_x86::{CpuMode, KvmCpu, COM1_PORT};
 use std::io::Write as IoWrite;
+use std::time::Duration;
 use tracing::info;
 
-const DEFAULT_BZIMAGE_CMDLINE: &str =
-    "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 acpi=off nokaslr";
+const DEFAULT_BZIMAGE_CMDLINE: &str = "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr";
 const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
 const DEBUG_EXIT_PORT: u16 = 0xf4;
 
@@ -38,11 +38,6 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
         arg == "-smp" || arg == "--smp" || arg.starts_with("-smp=") || arg.starts_with("--smp=")
     });
     let harts = if smp_given { config.smp } else { 1 };
-    if harts != 1 {
-        return Err(format!(
-            "x86-kvm currently supports one vCPU (got -smp {harts})"
-        ));
-    }
 
     let kernel = config
         .kernel
@@ -67,11 +62,16 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
         .map_err(|_| format!("guest memory size {memory_u64} does not fit host usize"))?;
 
     if BzImage::is_bzimage(&payload) {
-        return run_bzimage(config, args, &payload, memory);
+        return run_bzimage(config, args, &payload, memory, harts);
     }
 
     if config.initrd.is_some() {
         return Err("x86-kvm flat payloads do not support -initrd".to_string());
+    }
+    if harts != 1 {
+        return Err(format!(
+            "x86-kvm flat payloads support one vCPU (got -smp {harts}); -smp applies to bzImage boot"
+        ));
     }
     if let Some(append) = &config.append {
         info!(target: "x86-kvm", "ignoring -append for a flat payload: {append}");
@@ -165,7 +165,7 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     );
     let exits = cpu.run().map_err(|error| error.to_string())?;
     let output = cpu.output();
-    write_output(args, output)?;
+    write_output(args, &output)?;
 
     info!(
         target: "x86-kvm",
@@ -181,6 +181,7 @@ fn run_bzimage(
     args: &[String],
     payload: &[u8],
     memory: usize,
+    cpu_count: usize,
 ) -> Result<(), String> {
     for flag in ["--mode", "--load-addr", "--entry", "--stack"] {
         if args
@@ -203,8 +204,12 @@ fn run_bzimage(
         .unwrap_or_else(|| DEFAULT_BZIMAGE_CMDLINE.to_string());
 
     let bzimage = BzImage::parse(payload).map_err(|error| error.to_string())?;
-    let mut cpu = KvmCpu::new_with_irqchip("cpu0", memory, CpuMode::Protected32)
-        .map_err(|error| error.to_string())?;
+    let mut cpu = if cpu_count > 1 {
+        KvmCpu::new_with_irqchip_smp("cpu0", memory, CpuMode::Protected32, cpu_count)
+    } else {
+        KvmCpu::new_with_irqchip("cpu0", memory, CpuMode::Protected32)
+    }
+    .map_err(|error| error.to_string())?;
     cpu.set_max_exits(crate::parse_opt(args, "--max-exits", 0));
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
     let boot = bzimage
@@ -213,21 +218,28 @@ fn run_bzimage(
             &BzImageOptions {
                 cmdline: &cmdline,
                 initrd: initrd.as_deref(),
+                cpu_count,
+                acpi: true,
             },
         )
         .map_err(|error| error.to_string())?;
 
     info!(
         target: "x86-kvm",
-        "Booting bzImage at {:#x} (boot_params {:#x}, memory {} MiB, initrd {})",
+        "Booting bzImage at {:#x} (boot_params {:#x}, {} vCPU(s), memory {} MiB, initrd {})",
         boot.entry,
         boot.boot_params,
+        cpu_count,
         memory / (1024 * 1024),
         boot.initrd
             .map(|(addr, size)| format!("{addr:#x}+{size:#x}"))
             .unwrap_or_else(|| "none".to_string())
     );
-    stream_output(&mut cpu, args)?;
+    if cpu_count > 1 || crate::parse_str_opt(args, "--boot-timeout").is_some() {
+        stream_output_smp(&mut cpu, args)?;
+    } else {
+        stream_output(&mut cpu, args)?;
+    }
     Ok(())
 }
 
@@ -263,6 +275,44 @@ fn stream_output(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+/// Stream COM1 output from an SMP boot until the guest stops or times out.
+///
+/// Every vCPU runs on its own host thread; the deadline (default 120 s, set
+/// with `--boot-timeout <seconds>`) bounds the boot because an idle guest
+/// parks in `KVM_RUN` rather than returning `KVM_EXIT_HLT`.
+fn stream_output_smp(cpu: &mut KvmCpu, args: &[String]) -> Result<(), String> {
+    let seconds = crate::parse_opt(args, "--boot-timeout", 120).max(1);
+    let mut sink: Box<dyn IoWrite> = match crate::parse_str_opt(args, "--uart-log") {
+        Some(path) => Box::new(
+            std::fs::File::create(&path)
+                .map_err(|error| format!("create UART log '{path}': {error}"))?,
+        ),
+        None => Box::new(std::io::stdout()),
+    };
+    let mut write_error = None;
+    let result = cpu.run_smp(Duration::from_secs(seconds), &mut |chunk| match sink
+        .write_all(chunk)
+        .and_then(|()| sink.flush())
+    {
+        Ok(()) => true,
+        Err(error) => {
+            write_error = Some(format!("write UART output: {error}"));
+            false
+        }
+    });
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    result.map_err(|error| error.to_string())?;
+    if !cpu.halted() {
+        info!(
+            target: "x86-kvm",
+            "SMP boot stopped after {seconds}s (guest did not halt)"
+        );
+    }
+    Ok(())
 }
 
 fn write_output(args: &[String], output: &[u8]) -> Result<(), String> {

@@ -22,7 +22,7 @@
 use crate::uart::Serial8250;
 use kvm_bindings::{
     kvm_msi, kvm_msr_entry, kvm_pit_config, kvm_segment, kvm_userspace_memory_region, Msrs,
-    KVM_MAX_CPUID_ENTRIES,
+    KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use rhetsim_core::backend::execution::ExecutionBackend;
@@ -32,7 +32,9 @@ use rhetsim_core::mem::MemAccessSize;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 /// Host page size used for the KVM memory slot.
 pub const PAGE_SIZE: usize = 4096;
@@ -173,6 +175,263 @@ impl Drop for GuestMemory {
     }
 }
 
+/// State shared by the per-vCPU threads of an SMP VM.
+struct SmpShared {
+    vm: Arc<VmFd>,
+    uart: Arc<Mutex<Serial8250>>,
+    bus: Option<Arc<MemBus>>,
+    irqchip: bool,
+    io_exit_port: Option<u16>,
+    acpi_enabled: Arc<AtomicBool>,
+    pm_start: Instant,
+    stop: AtomicBool,
+    halted: AtomicBool,
+    error: Mutex<Option<String>>,
+    /// `pthread_t` of every vCPU thread, used to interrupt blocked KVM_RUNs.
+    threads: Mutex<Vec<libc::pthread_t>>,
+}
+
+static STOP_SIGNAL_INIT: Once = Once::new();
+
+extern "C" fn stop_signal_handler(_signal: libc::c_int) {}
+
+fn install_stop_signal() {
+    STOP_SIGNAL_INIT.call_once(|| {
+        // SAFETY: installing a no-op handler with no SA_RESTART so KVM_RUN
+        // returns EINTR when a vCPU thread is asked to stop.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = stop_signal_handler as *const () as usize;
+            action.sa_flags = 0;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+        }
+    });
+}
+
+fn smp_pm_write(acpi_enabled: &AtomicBool, port: u16, value: u8) {
+    if port == 0xb2 {
+        match value {
+            0xf1 => acpi_enabled.store(true, Ordering::Relaxed),
+            0xf0 => acpi_enabled.store(false, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+}
+
+fn smp_pm_read(acpi_enabled: &AtomicBool, pm_start: Instant, port: u16, data: &mut [u8]) -> bool {
+    let value: u32 = match port {
+        0x600 => 0,
+        0x604 => u32::from(acpi_enabled.load(Ordering::Relaxed)),
+        0x608 => {
+            let ticks = pm_start.elapsed().as_nanos().saturating_mul(3_579_545) / 1_000_000_000;
+            ticks as u32
+        }
+        0xb2 | 0x601..=0x603 | 0x605..=0x607 | 0x609..=0x60f => 0,
+        _ => return false,
+    };
+    let bytes = value.to_le_bytes();
+    for (index, byte) in data.iter_mut().enumerate() {
+        *byte = bytes.get(index).copied().unwrap_or(0);
+    }
+    true
+}
+
+fn smp_mmio_read(bus: &Option<Arc<MemBus>>, addr: u64, data: &mut [u8]) -> OmniResult<()> {
+    let bus = bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
+    let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
+    let value = bus.read(addr, size, MMIO_INITIATOR)?;
+    data.copy_from_slice(&value.to_le_bytes()[..data.len()]);
+    Ok(())
+}
+
+fn smp_mmio_write(bus: &Option<Arc<MemBus>>, addr: u64, data: &[u8]) -> OmniResult<()> {
+    let bus = bus.as_ref().ok_or(OmniError::AddressNotMapped(addr))?;
+    let size = mmio_size(data.len()).ok_or(OmniError::InvalidAccessSize(data.len() as u8))?;
+    let mut bytes = [0u8; 8];
+    bytes[..data.len()].copy_from_slice(data);
+    bus.write(addr, size, u64::from_le_bytes(bytes), MMIO_INITIATOR)
+}
+
+fn pulse_uart_irq(vm: &VmFd) -> OmniResult<()> {
+    vm.set_irq_line(COM1_IRQ, true)
+        .map_err(|e| kvm_err("set UART IRQ line", e))?;
+    vm.set_irq_line(COM1_IRQ, false)
+        .map_err(|e| kvm_err("clear UART IRQ line", e))
+}
+
+fn set_smp_error(shared: &SmpShared, message: String) {
+    if let Ok(mut slot) = shared.error.lock() {
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+    }
+    shared.stop.store(true, Ordering::Relaxed);
+}
+
+/// Print a vCPU's architectural state when `RHETSIM_X86_DEBUG` is set.
+fn dump_vcpu_state(vcpu: &VcpuFd, index: usize) {
+    if std::env::var_os("RHETSIM_X86_DEBUG").is_none() {
+        return;
+    }
+    if let Ok(regs) = vcpu.get_regs() {
+        eprintln!(
+            "vcpu{index}: rip={:#x} rsp={:#x} rflags={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}",
+            regs.rip, regs.rsp, regs.rflags, regs.rax, regs.rbx, regs.rcx, regs.rdx
+        );
+    }
+    if let Ok(sregs) = vcpu.get_sregs() {
+        eprintln!(
+            "vcpu{index}: cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x}",
+            sregs.cr0, sregs.cr3, sregs.cr4, sregs.efer
+        );
+    }
+    if let Ok(mp) = vcpu.get_mp_state() {
+        eprintln!("vcpu{index}: mp_state={}", mp.mp_state);
+    }
+    if let Ok(lapic) = vcpu.get_lapic() {
+        let pending = |range: std::ops::Range<usize>| {
+            lapic.regs[range].iter().filter(|&&byte| byte != 0).count()
+        };
+        eprintln!(
+            "vcpu{index}: lapic isr_bytes={} irr_bytes={}",
+            pending(0x100..0x110),
+            pending(0x200..0x210)
+        );
+    }
+}
+
+fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd {
+    // SAFETY: pthread_self has no preconditions.
+    let tid = unsafe { libc::pthread_self() };
+    if let Ok(mut threads) = shared.threads.lock() {
+        threads[index] = tid;
+    }
+
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            dump_vcpu_state(&vcpu, index);
+            break;
+        }
+        vcpu.set_kvm_immediate_exit(0);
+        match vcpu.run() {
+            Ok(VcpuExit::IoOut(port, data)) => {
+                if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
+                    let offset = (port - COM1_PORT) as u8;
+                    let asserted = match shared.uart.lock() {
+                        Ok(mut uart) => {
+                            for &byte in data {
+                                uart.write(offset, byte);
+                            }
+                            uart.irq_asserted()
+                        }
+                        Err(_) => {
+                            set_smp_error(&shared, "UART lock poisoned".into());
+                            break;
+                        }
+                    };
+                    if shared.irqchip && asserted {
+                        if let Err(error) = pulse_uart_irq(&shared.vm) {
+                            set_smp_error(&shared, error.to_string());
+                            break;
+                        }
+                    }
+                } else {
+                    smp_pm_write(
+                        &shared.acpi_enabled,
+                        port,
+                        data.first().copied().unwrap_or(0),
+                    );
+                }
+                if shared.io_exit_port == Some(port) {
+                    shared.halted.store(true, Ordering::Relaxed);
+                    shared.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            Ok(VcpuExit::IoIn(port, data)) => {
+                if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
+                    let offset = (port - COM1_PORT) as u8;
+                    let asserted = match shared.uart.lock() {
+                        Ok(mut uart) => {
+                            for byte in data.iter_mut() {
+                                *byte = uart.read(offset);
+                            }
+                            uart.irq_asserted()
+                        }
+                        Err(_) => {
+                            set_smp_error(&shared, "UART lock poisoned".into());
+                            break;
+                        }
+                    };
+                    if shared.irqchip && asserted {
+                        if let Err(error) = pulse_uart_irq(&shared.vm) {
+                            set_smp_error(&shared, error.to_string());
+                            break;
+                        }
+                    }
+                } else if !smp_pm_read(&shared.acpi_enabled, shared.pm_start, port, data) {
+                    data.fill(0);
+                }
+            }
+            Ok(VcpuExit::MmioRead(addr, data)) => {
+                if let Err(error) = smp_mmio_read(&shared.bus, addr, data) {
+                    set_smp_error(&shared, error.to_string());
+                    break;
+                }
+            }
+            Ok(VcpuExit::MmioWrite(addr, data)) => {
+                if let Err(error) = smp_mmio_write(&shared.bus, addr, data) {
+                    set_smp_error(&shared, error.to_string());
+                    break;
+                }
+            }
+            Ok(VcpuExit::Hlt) => {
+                if !shared.irqchip {
+                    shared.halted.store(true, Ordering::Relaxed);
+                    shared.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            Ok(VcpuExit::Shutdown) => {
+                shared.halted.store(true, Ordering::Relaxed);
+                set_smp_error(&shared, "x86 vCPU shutdown (triple fault?)".into());
+                break;
+            }
+            Ok(VcpuExit::FailEntry(reason, cpu)) => {
+                set_smp_error(
+                    &shared,
+                    format!("x86 vCPU entry failed: reason={reason:#x} cpu={cpu}"),
+                );
+                break;
+            }
+            Ok(VcpuExit::Intr) => {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            Ok(other) => {
+                set_smp_error(&shared, format!("unhandled x86 KVM exit: {other:?}"));
+                break;
+            }
+            Err(error) => {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // KVM_RUN on a vCPU still in wait-for-SIPI (or one that got a
+                // host signal) can return EAGAIN/EINTR; both mean "retry".
+                if matches!(error.errno(), libc::EAGAIN | libc::EINTR) {
+                    std::thread::yield_now();
+                    continue;
+                }
+                set_smp_error(&shared, kvm_err("KVM_RUN", error).to_string());
+                break;
+            }
+        }
+    }
+    vcpu
+}
+
 fn real_mode_segment(seg_type: u8) -> kvm_segment {
     kvm_segment {
         base: 0,
@@ -249,16 +508,17 @@ fn mmio_size(len: usize) -> Option<MemAccessSize> {
 /// A KVM x86 vCPU.
 pub struct KvmCpu {
     id: UnitId,
-    /// Kept alive so the VM outlives the vCPU fd; dropped before `mem`.
-    _vm: VmFd,
-    vcpu: VcpuFd,
-    /// Declared last so guest memory is released after the VM and vCPU.
-    mem: GuestMemory,
+    /// VM shared by every vCPU.
+    vm: Arc<VmFd>,
+    /// vCPU 0 is the BSP; secondaries start in the KVM wait-for-SIPI state.
+    vcpus: Vec<VcpuFd>,
+    /// Guest RAM registered with the VM.
+    mem: Arc<GuestMemory>,
     entry: u64,
     stack: u64,
     halted: bool,
-    /// 16550-compatible COM1 model.
-    uart: Serial8250,
+    /// 16550-compatible COM1 model shared by all vCPUs.
+    uart: Arc<Mutex<Serial8250>>,
     /// Bytes already mirrored to stdout by the console mode.
     console_written: usize,
     max_exits: u64,
@@ -276,6 +536,10 @@ pub struct KvmCpu {
     io_exit_port: Option<u16>,
     /// Return from `run` when the guest writes this port, without halting.
     stop_io_port: Option<u16>,
+    /// ACPI SMI_CMD enable state (SCI_EN).
+    acpi_enabled: Arc<AtomicBool>,
+    /// Reference point for the ACPI PM timer.
+    pm_start: Instant,
 }
 
 impl KvmCpu {
@@ -284,15 +548,25 @@ impl KvmCpu {
         Kvm::new().is_ok()
     }
 
+    fn bsp(&self) -> &VcpuFd {
+        &self.vcpus[0]
+    }
+
+    fn uart(&self) -> OmniResult<std::sync::MutexGuard<'_, Serial8250>> {
+        self.uart
+            .lock()
+            .map_err(|_| OmniError::Internal("UART lock poisoned".into()))
+    }
+
     /// Create a vCPU with `memory_size` bytes of guest RAM at physical 0,
     /// starting in 16-bit real mode.
     pub fn new(id: &str, memory_size: usize) -> OmniResult<Self> {
-        Self::new_inner(id, memory_size, CpuMode::Real16, false)
+        Self::new_inner(id, memory_size, CpuMode::Real16, false, 1)
     }
 
     /// Create a vCPU with an explicit initial execution mode.
     pub fn new_with_mode(id: &str, memory_size: usize, mode: CpuMode) -> OmniResult<Self> {
-        Self::new_inner(id, memory_size, mode, false)
+        Self::new_inner(id, memory_size, mode, false, 1)
     }
 
     /// Create a vCPU with an in-kernel irqchip (PIC/IOAPIC/LAPIC).
@@ -302,7 +576,20 @@ impl KvmCpu {
     /// should terminate through [`set_io_exit_port`](Self::set_io_exit_port)
     /// or a similar side effect.
     pub fn new_with_irqchip(id: &str, memory_size: usize, mode: CpuMode) -> OmniResult<Self> {
-        Self::new_inner(id, memory_size, mode, true)
+        Self::new_inner(id, memory_size, mode, true, 1)
+    }
+
+    /// Create an SMP VM with `vcpu_count` vCPUs and an in-kernel irqchip.
+    ///
+    /// Only the BSP (vCPU 0) is configured for the boot protocol; secondaries
+    /// stay in KVM's wait-for-SIPI state until the guest sends INIT/SIPI.
+    pub fn new_with_irqchip_smp(
+        id: &str,
+        memory_size: usize,
+        mode: CpuMode,
+        vcpu_count: usize,
+    ) -> OmniResult<Self> {
+        Self::new_inner(id, memory_size, mode, true, vcpu_count)
     }
 
     fn new_inner(
@@ -310,7 +597,13 @@ impl KvmCpu {
         memory_size: usize,
         mode: CpuMode,
         with_irqchip: bool,
+        vcpu_count: usize,
     ) -> OmniResult<Self> {
+        if vcpu_count == 0 || vcpu_count > 256 {
+            return Err(OmniError::InvalidConfig(format!(
+                "invalid vCPU count {vcpu_count}"
+            )));
+        }
         let kvm = Kvm::new().map_err(|e| kvm_err("open /dev/kvm", e))?;
         let vm = kvm.create_vm().map_err(|e| kvm_err("create VM", e))?;
         if kvm.check_extension(Cap::SetTssAddr) {
@@ -350,8 +643,11 @@ impl KvmCpu {
         };
 
         let pit = if irqchip && kvm.check_extension(Cap::Pit2) {
+            // The speaker stub makes KVM emulate port 0x61 in sync with PIT
+            // channel 2. Linux's TSC calibration polls 0x61 for the channel-2
+            // output; without this it spins forever before bringing up APs.
             vm.create_pit2(kvm_pit_config {
-                flags: 0,
+                flags: KVM_PIT_SPEAKER_DUMMY,
                 pad: [0; 15],
             })
             .is_ok()
@@ -359,22 +655,28 @@ impl KvmCpu {
             false
         };
 
-        let vcpu = vm.create_vcpu(0).map_err(|e| kvm_err("create vCPU", e))?;
         let cpuid = kvm
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(|e| kvm_err("get supported CPUID", e))?;
-        vcpu.set_cpuid2(&cpuid)
-            .map_err(|e| kvm_err("set CPUID", e))?;
+        let mut vcpus = Vec::with_capacity(vcpu_count);
+        for index in 0..vcpu_count {
+            let vcpu = vm
+                .create_vcpu(index as u64)
+                .map_err(|e| kvm_err("create vCPU", e))?;
+            vcpu.set_cpuid2(&cpuid)
+                .map_err(|e| kvm_err("set CPUID", e))?;
+            vcpus.push(vcpu);
+        }
 
         let mut cpu = Self {
             id: UnitId::new(id),
-            _vm: vm,
-            vcpu,
-            mem,
+            vm: Arc::new(vm),
+            vcpus,
+            mem: Arc::new(mem),
             entry: DEFAULT_ENTRY,
             stack: DEFAULT_STACK,
             halted: false,
-            uart: Serial8250::new(),
+            uart: Arc::new(Mutex::new(Serial8250::new())),
             console_written: 0,
             max_exits: MAX_EXITS,
             console: false,
@@ -384,6 +686,8 @@ impl KvmCpu {
             pit,
             io_exit_port: None,
             stop_io_port: None,
+            acpi_enabled: Arc::new(AtomicBool::new(false)),
+            pm_start: Instant::now(),
         };
         cpu.reset_hart()?;
         Ok(cpu)
@@ -450,7 +754,7 @@ impl KvmCpu {
         }])
         .map_err(|e| OmniError::Internal(format!("build APIC MSR list: {e}")))?;
         let written = self
-            .vcpu
+            .bsp()
             .set_msrs(&msrs)
             .map_err(|e| kvm_err("set IA32_APIC_BASE", e))?;
         if written != 1 {
@@ -463,23 +767,23 @@ impl KvmCpu {
         // (register 0xf0) must be set as well. `kvm_lapic_state.regs` is indexed
         // by the APIC register offset.
         let mut sregs = self
-            .vcpu
+            .bsp()
             .get_sregs()
             .map_err(|e| kvm_err("get segment registers", e))?;
         sregs.apic_base = APIC_BASE_ENABLED;
-        self.vcpu
+        self.bsp()
             .set_sregs(&sregs)
             .map_err(|e| kvm_err("set APIC base", e))?;
 
         let mut lapic = self
-            .vcpu
+            .bsp()
             .get_lapic()
             .map_err(|e| kvm_err("get LAPIC state", e))?;
         let svr_offset = 0xf0;
         for (i, byte) in 0x1ffu32.to_le_bytes().iter().enumerate() {
             lapic.regs[svr_offset + i] = *byte as i8;
         }
-        self.vcpu
+        self.bsp()
             .set_lapic(&lapic)
             .map_err(|e| kvm_err("set LAPIC state", e))?;
         Ok(())
@@ -499,7 +803,7 @@ impl KvmCpu {
             pad: [0; 12],
         };
         let _ret = self
-            ._vm
+            .vm
             .signal_msi(msi)
             .map_err(|e| kvm_err("signal MSI", e))?;
         // A positive return means the MSI was posted to the LAPIC but not yet
@@ -513,7 +817,7 @@ impl KvmCpu {
         if !self.irqchip {
             return Err(OmniError::NotSupported("x86 in-kernel irqchip"));
         }
-        self._vm
+        self.vm
             .set_irq_line(gsi, level)
             .map_err(|e| kvm_err("set IRQ line", e))
     }
@@ -524,7 +828,7 @@ impl KvmCpu {
             return Err(OmniError::NotSupported("x86 in-kernel irqchip"));
         }
         let lapic = self
-            .vcpu
+            .bsp()
             .get_lapic()
             .map_err(|e| kvm_err("get LAPIC state", e))?;
         if offset + 4 > lapic.regs.len() {
@@ -541,7 +845,7 @@ impl KvmCpu {
 
     /// Current guest RFLAGS (debug helper).
     pub fn rflags(&self) -> OmniResult<u64> {
-        self.vcpu
+        self.bsp()
             .get_regs()
             .map(|regs| regs.rflags)
             .map_err(|e| kvm_err("get general registers", e))
@@ -549,7 +853,7 @@ impl KvmCpu {
 
     /// Current APIC base from the vCPU segment state (debug helper).
     pub fn apic_base(&self) -> OmniResult<u64> {
-        self.vcpu
+        self.bsp()
             .get_sregs()
             .map(|sregs| sregs.apic_base)
             .map_err(|e| kvm_err("get segment registers", e))
@@ -558,8 +862,10 @@ impl KvmCpu {
     /// Reset the vCPU into its configured mode at `entry` with `stack`.
     fn reset_hart(&mut self) -> OmniResult<()> {
         self.halted = false;
-        self.uart.reset();
+        self.uart()?.reset();
         self.console_written = 0;
+        self.acpi_enabled.store(false, Ordering::Relaxed);
+        self.pm_start = Instant::now();
         match self.mode {
             CpuMode::Real16 => self.reset_real16(),
             CpuMode::Protected32 => self.reset_protected32(),
@@ -570,7 +876,7 @@ impl KvmCpu {
     /// Put the vCPU into 16-bit real mode at `entry` with `stack`.
     fn reset_real16(&mut self) -> OmniResult<()> {
         let mut sregs = self
-            .vcpu
+            .bsp()
             .get_sregs()
             .map_err(|e| kvm_err("get segment registers", e))?;
         sregs.cs = real_mode_segment(0xb);
@@ -585,7 +891,7 @@ impl KvmCpu {
         sregs.efer = 0;
         sregs.cr3 = 0;
         sregs.cr8 = 0;
-        self.vcpu
+        self.bsp()
             .set_sregs(&sregs)
             .map_err(|e| kvm_err("set segment registers", e))?;
         self.set_flat_regs()
@@ -600,7 +906,7 @@ impl KvmCpu {
         self.mem.write(GDT_ADDR, &gdt)?;
 
         let mut sregs = self
-            .vcpu
+            .bsp()
             .get_sregs()
             .map_err(|e| kvm_err("get segment registers", e))?;
         sregs.cs = protected_mode_segment(0x8, 0xb);
@@ -617,7 +923,7 @@ impl KvmCpu {
         sregs.efer = 0;
         sregs.cr3 = 0;
         sregs.cr8 = 0;
-        self.vcpu
+        self.bsp()
             .set_sregs(&sregs)
             .map_err(|e| kvm_err("set segment registers", e))?;
         self.set_flat_regs()
@@ -663,7 +969,7 @@ impl KvmCpu {
         self.mem.write(GDT_ADDR, &gdt)?;
 
         let mut sregs = self
-            .vcpu
+            .bsp()
             .get_sregs()
             .map_err(|e| kvm_err("get segment registers", e))?;
         sregs.cs = long_mode_segment(0x8, 0xb, true);
@@ -680,7 +986,7 @@ impl KvmCpu {
         sregs.cr0 |= 1 << 31; // set CR0.PG
         sregs.efer = 0x100 | 0x400; // EFER.LME | EFER.LMA
         sregs.cr8 = 0;
-        self.vcpu
+        self.bsp()
             .set_sregs(&sregs)
             .map_err(|e| kvm_err("set segment registers", e))?;
         self.set_flat_regs()
@@ -688,13 +994,13 @@ impl KvmCpu {
 
     fn set_flat_regs(&mut self) -> OmniResult<()> {
         let mut regs = self
-            .vcpu
+            .bsp()
             .get_regs()
             .map_err(|e| kvm_err("get general registers", e))?;
         regs.rip = self.entry;
         regs.rsp = self.stack;
         regs.rflags = 0x2;
-        self.vcpu
+        self.bsp()
             .set_regs(&regs)
             .map_err(|e| kvm_err("set general registers", e))?;
         Ok(())
@@ -707,6 +1013,11 @@ impl KvmCpu {
         if self.halted {
             return Ok(0);
         }
+        if self.vcpus.len() != 1 {
+            return Err(OmniError::NotSupported(
+                "use run_smp for a multi-vCPU x86 VM",
+            ));
+        }
         let mut exits = 0u64;
         loop {
             exits += 1;
@@ -716,16 +1027,25 @@ impl KvmCpu {
                     self.max_exits
                 )));
             }
-            let exit = self.vcpu.run().map_err(|e| kvm_err("KVM_RUN", e))?;
+            let exit = match self.bsp().run() {
+                Ok(exit) => exit,
+                Err(error) if matches!(error.errno(), libc::EAGAIN | libc::EINTR) => continue,
+                Err(error) => return Err(kvm_err("KVM_RUN", error)),
+            };
             match exit {
                 VcpuExit::IoOut(port, data) => {
                     if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
                         let offset = (port - COM1_PORT) as u8;
-                        for &byte in data {
-                            self.uart.write(offset, byte);
+                        {
+                            let mut uart = self.uart()?;
+                            for &byte in data {
+                                uart.write(offset, byte);
+                            }
                         }
                         self.update_uart_irq()?;
                         self.flush_console();
+                    } else {
+                        self.pm_write(port, data.first().copied().unwrap_or(0));
                     }
                     if self.stop_io_port == Some(port) {
                         return Ok(exits);
@@ -741,11 +1061,14 @@ impl KvmCpu {
                 VcpuExit::IoIn(port, data) => {
                     if (COM1_PORT..=COM1_PORT + 7).contains(&port) {
                         let offset = (port - COM1_PORT) as u8;
-                        for byte in data.iter_mut() {
-                            *byte = self.uart.read(offset);
+                        {
+                            let mut uart = self.uart()?;
+                            for byte in data.iter_mut() {
+                                *byte = uart.read(offset);
+                            }
                         }
                         self.update_uart_irq()?;
-                    } else {
+                    } else if !self.pm_read(port, data) {
                         data.fill(0);
                     }
                 }
@@ -779,6 +1102,118 @@ impl KvmCpu {
         }
     }
 
+    /// Run an SMP VM with one host thread per vCPU until it halts, stops,
+    /// errors, or `timeout` elapses.
+    ///
+    /// `on_output` receives UART output as it is produced; returning `false`
+    /// stops the VM. The vCPU threads are joined before this returns, so the
+    /// `KvmCpu` remains usable (for example to inspect `output()`).
+    pub fn run_smp(
+        &mut self,
+        timeout: Duration,
+        on_output: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> OmniResult<()> {
+        if self.vcpus.is_empty() {
+            return Err(OmniError::Internal("x86 VM has no vCPUs".into()));
+        }
+        install_stop_signal();
+        let shared = Arc::new(SmpShared {
+            vm: Arc::clone(&self.vm),
+            uart: Arc::clone(&self.uart),
+            bus: self.bus.clone(),
+            irqchip: self.irqchip,
+            io_exit_port: self.io_exit_port,
+            acpi_enabled: Arc::clone(&self.acpi_enabled),
+            pm_start: self.pm_start,
+            stop: AtomicBool::new(false),
+            halted: AtomicBool::new(false),
+            error: Mutex::new(None),
+            threads: Mutex::new(vec![0; self.vcpus.len()]),
+        });
+
+        let vcpus = std::mem::take(&mut self.vcpus);
+        let threads: Vec<_> = vcpus
+            .into_iter()
+            .enumerate()
+            .map(|(index, vcpu)| {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || run_vcpu_thread(shared, vcpu, index))
+            })
+            .collect();
+
+        let deadline = Instant::now() + timeout;
+        let mut written = 0usize;
+        let mut result = Ok(());
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            let chunk = match shared.uart.lock() {
+                Ok(uart) => {
+                    let output = uart.output();
+                    (output.len() > written).then(|| output[written..].to_vec())
+                }
+                Err(_) => None,
+            };
+            if let Some(chunk) = chunk {
+                written += chunk.len();
+                if !on_output(&chunk) {
+                    break;
+                }
+            }
+            if let Ok(error) = shared.error.lock() {
+                if let Some(message) = error.as_ref() {
+                    result = Err(OmniError::Internal(message.clone()));
+                    break;
+                }
+            }
+            if shared.stop.load(Ordering::Relaxed) || shared.halted.load(Ordering::Relaxed) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+
+        shared.stop.store(true, Ordering::Relaxed);
+        if let Ok(threads) = shared.threads.lock() {
+            for &tid in threads.iter() {
+                if tid != 0 {
+                    // SAFETY: `tid` is the live pthread_t of a vCPU thread.
+                    // SIGUSR1 makes a blocked KVM_RUN return EINTR.
+                    unsafe { libc::pthread_kill(tid, libc::SIGUSR1) };
+                }
+            }
+        }
+
+        let mut restored = Vec::with_capacity(threads.len());
+        for thread in threads {
+            match thread.join() {
+                Ok(vcpu) => restored.push(vcpu),
+                Err(_) => {
+                    result = Err(OmniError::Internal("x86 vCPU thread panicked".into()));
+                }
+            }
+        }
+        self.vcpus = restored;
+        self.halted = shared.halted.load(Ordering::Relaxed);
+
+        let final_chunk = match shared.uart.lock() {
+            Ok(uart) => {
+                let output = uart.output();
+                (output.len() > written).then(|| output[written..].to_vec())
+            }
+            Err(_) => None,
+        };
+        if let Some(chunk) = final_chunk {
+            on_output(&chunk);
+        }
+        result
+    }
+
+    /// Number of vCPUs in this VM.
+    pub fn vcpu_count(&self) -> usize {
+        self.vcpus.len()
+    }
+
     /// Guest RAM size in bytes.
     pub fn memory_size(&self) -> usize {
         self.mem.size()
@@ -797,7 +1232,7 @@ impl KvmCpu {
         self.mem.write(GDT_ADDR, &gdt)?;
 
         let mut sregs = self
-            .vcpu
+            .bsp()
             .get_sregs()
             .map_err(|e| kvm_err("get segment registers", e))?;
         sregs.cs = protected_mode_segment(0x10, 0xb);
@@ -814,12 +1249,12 @@ impl KvmCpu {
         sregs.efer = 0;
         sregs.cr3 = 0;
         sregs.cr8 = 0;
-        self.vcpu
+        self.bsp()
             .set_sregs(&sregs)
             .map_err(|e| kvm_err("set segment registers", e))?;
 
         let mut regs = self
-            .vcpu
+            .bsp()
             .get_regs()
             .map_err(|e| kvm_err("get general registers", e))?;
         regs.rip = entry;
@@ -829,19 +1264,24 @@ impl KvmCpu {
         regs.rbx = 0;
         regs.rsp = 0;
         regs.rflags = 0x2; // interrupts disabled
-        self.vcpu
+        self.bsp()
             .set_regs(&regs)
             .map_err(|e| kvm_err("set general registers", e))?;
 
         self.halted = false;
-        self.uart.reset();
+        self.uart()?.reset();
         self.console_written = 0;
+        self.acpi_enabled.store(false, Ordering::Relaxed);
+        self.pm_start = Instant::now();
         Ok(())
     }
 
     /// Bytes written to COM1 so far.
-    pub fn output(&self) -> &[u8] {
-        self.uart.output()
+    pub fn output(&self) -> Vec<u8> {
+        self.uart
+            .lock()
+            .map(|uart| uart.output().to_vec())
+            .unwrap_or_default()
     }
 
     fn mmio_read(&self, addr: u64, data: &mut [u8]) -> OmniResult<()> {
@@ -874,8 +1314,50 @@ impl KvmCpu {
     pub fn set_console(&mut self, enabled: bool) {
         self.console = enabled;
         if enabled {
-            self.console_written = self.uart.output().len();
+            self.console_written = self.uart.lock().map(|u| u.output().len()).unwrap_or(0);
         }
+    }
+
+    /// Handle the ACPI SMI_CMD and PM block ports.
+    fn pm_write(&mut self, port: u16, value: u8) {
+        if std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
+            eprintln!("pm write port={port:#x} value={value:#x}");
+        }
+        match port {
+            0xb2 => match value {
+                0xf1 => self.acpi_enabled.store(true, Ordering::Relaxed),
+                0xf0 => self.acpi_enabled.store(false, Ordering::Relaxed),
+                _ => {}
+            },
+            // PM1_CNT: keep SCI_EN set; sleep/poweroff is not modelled.
+            0x604 => {}
+            _ => {}
+        }
+    }
+
+    fn pm_read(&self, port: u16, data: &mut [u8]) -> bool {
+        let value: u32 = match port {
+            0x600 => 0,                                                    // PM1 status
+            0x604 => u32::from(self.acpi_enabled.load(Ordering::Relaxed)), // SCI_EN
+            0x608 => {
+                let ticks =
+                    self.pm_start.elapsed().as_nanos().saturating_mul(3_579_545) / 1_000_000_000;
+                ticks as u32
+            }
+            0xb2 | 0x601..=0x603 | 0x605..=0x607 | 0x609..=0x60f => 0,
+            _ => return false,
+        };
+        let bytes = value.to_le_bytes();
+        if std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
+            eprintln!(
+                "pm read port={port:#x} value={value:#x} enabled={}",
+                self.acpi_enabled.load(Ordering::Relaxed)
+            );
+        }
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = bytes.get(index).copied().unwrap_or(0);
+        }
+        true
     }
 
     /// Push new UART output to stdout when console mode is enabled.
@@ -883,7 +1365,11 @@ impl KvmCpu {
         if !self.console {
             return;
         }
-        let output = self.uart.output();
+        let uart = match self.uart.lock() {
+            Ok(uart) => uart,
+            Err(_) => return,
+        };
+        let output = uart.output();
         if output.len() > self.console_written {
             let mut stdout = std::io::stdout();
             let _ = stdout.write_all(&output[self.console_written..]);
@@ -899,13 +1385,20 @@ impl KvmCpu {
     /// the PIC/IDT were ready). A short assert/deassert pulse is closer to an
     /// ISA edge-triggered line and cannot leave a stuck level behind.
     fn update_uart_irq(&mut self) -> OmniResult<()> {
-        if !self.irqchip || !self.uart.irq_asserted() {
+        if !self.irqchip {
             return Ok(());
         }
-        self._vm
+        let asserted = match self.uart.lock() {
+            Ok(uart) => uart.irq_asserted(),
+            Err(_) => return Err(OmniError::Internal("UART lock poisoned".into())),
+        };
+        if !asserted {
+            return Ok(());
+        }
+        self.vm
             .set_irq_line(COM1_IRQ, true)
             .map_err(|e| kvm_err("set UART IRQ line", e))?;
-        self._vm
+        self.vm
             .set_irq_line(COM1_IRQ, false)
             .map_err(|e| kvm_err("clear UART IRQ line", e))?;
         Ok(())

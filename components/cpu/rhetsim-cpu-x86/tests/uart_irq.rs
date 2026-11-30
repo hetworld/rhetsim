@@ -44,7 +44,9 @@ fn main_payload() -> Vec<u8> {
         code.extend_from_slice(&[0xb0, value, 0xe6, port]);
     }
 
-    // IER = THRE, then write 'U' to THR (UART ports need DX addressing).
+    // MCR: DTR | RTS | OUT2 (OUT2 gates the PC IRQ line), then IER = THRE,
+    // then write 'U' to THR (UART ports need DX addressing).
+    code.extend_from_slice(&[0xba, 0xfc, 0x03, 0x00, 0x00, 0xb0, 0x0b, 0xee]); // mov edx,0x3fc; mov al,0xb; out dx,al
     code.extend_from_slice(&[0xba, 0xf9, 0x03, 0x00, 0x00, 0xb0, 0x02, 0xee]); // mov edx,0x3f9; mov al,2; out dx,al
     code.extend_from_slice(&[0xba, 0xf8, 0x03, 0x00, 0x00, 0xb0, b'U', 0xee]); // mov edx,0x3f8; mov al,'U'; out dx,al
 

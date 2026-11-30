@@ -1,0 +1,191 @@
+//! Minimal ACPI tables for an x86 KVM guest.
+//!
+//! Provides an RSDP (v2), RSDT/XSDT, FADT, MADT, an empty DSDT and a FACS. The
+//! MADT enumerates the local APICs and the in-kernel IOAPIC. The FADT
+//! advertises the SMI_CMD and PM1 blocks backed by the tiny PM model in
+//! `KvmCpu`, which is enough for Linux to enable the ACPI interpreter.
+
+use crate::KvmCpu;
+use rhetsim_core::error::{OmniError, OmniResult};
+
+/// RSDP location (inside the reserved 0xa0000-0xfffff window).
+pub const RSDP_ADDR: u64 = 0x000e_0000;
+const RSDT_ADDR: u64 = 0x000e_0040;
+const XSDT_ADDR: u64 = 0x000e_0080;
+const FADT_ADDR: u64 = 0x000e_00c0;
+const MADT_ADDR: u64 = 0x000e_0200;
+const DSDT_ADDR: u64 = 0x000e_0400;
+const FACS_ADDR: u64 = 0x000e_0500;
+const IOAPIC_ADDR: u32 = 0xfec0_0000;
+const LOCAL_APIC_ADDR: u32 = 0xfee0_0000;
+
+fn put_u16(buf: &mut [u8], offset: usize, value: u16) {
+    buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(buf: &mut [u8], offset: usize, value: u32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buf: &mut [u8], offset: usize, value: u64) {
+    buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn checksum(bytes: &[u8]) -> u8 {
+    0u8.wrapping_sub(bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)))
+}
+
+fn table_header(signature: &[u8; 4], revision: u8, length: usize) -> Vec<u8> {
+    let mut table = vec![0u8; length];
+    table[0..4].copy_from_slice(signature);
+    put_u32(&mut table, 4, length as u32);
+    table[8] = revision;
+    table[10..16].copy_from_slice(b"RHETSI");
+    table[16..24].copy_from_slice(b"RHETSIM ");
+    put_u32(&mut table, 24, 1);
+    table[28..32].copy_from_slice(b"RHET");
+    put_u32(&mut table, 32, 1);
+    table
+}
+
+fn finish(table: &mut [u8]) {
+    table[9] = checksum(table);
+}
+
+fn gas(buf: &mut [u8], offset: usize, width: u8, access: u8, address: u64) {
+    buf[offset] = 1; // System I/O
+    buf[offset + 1] = width;
+    buf[offset + 2] = 0;
+    buf[offset + 3] = access;
+    put_u64(buf, offset + 4, address);
+}
+
+fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
+    // ACPI 5.0 FADT (268 bytes).
+    let mut table = table_header(b"FACP", 5, 268);
+    put_u32(&mut table, 0x24, facs); // FACS
+    put_u32(&mut table, 0x28, dsdt); // DSDT
+    put_u16(&mut table, 0x2e, 9); // SCI_INT
+    put_u32(&mut table, 0x30, 0xb2); // SMI_CMD
+    table[0x34] = 0xf1; // ACPI_ENABLE
+    table[0x35] = 0xf0; // ACPI_DISABLE
+    put_u32(&mut table, 0x38, 0x600); // PM1a_EVT_BLK
+    put_u32(&mut table, 0x40, 0x604); // PM1a_CNT_BLK
+    put_u32(&mut table, 0x4c, 0x608); // PM_TMR_BLK
+    table[0x58] = 4; // PM1_EVT_LEN
+    table[0x59] = 2; // PM1_CNT_LEN
+    table[0x5b] = 4; // PM_TMR_LEN
+    put_u32(&mut table, 0x70, 1 << 8); // TMR_VAL_EXT
+    put_u64(&mut table, 0x84, facs as u64); // X_FACS
+    put_u64(&mut table, 0x8c, dsdt as u64); // X_DSDT
+    gas(&mut table, 0x94, 32, 3, 0x600); // X_PM1a_EVT_BLK
+    gas(&mut table, 0xac, 16, 2, 0x604); // X_PM1a_CNT_BLK
+    gas(&mut table, 0xd0, 32, 3, 0x608); // X_PM_TMR_BLK
+    finish(&mut table);
+    table
+}
+
+fn facs() -> Vec<u8> {
+    let mut table = vec![0u8; 64];
+    table[0..4].copy_from_slice(b"FACS");
+    put_u32(&mut table, 4, 64);
+    table[32] = 2; // version
+    table
+}
+
+fn madt(cpu_count: usize) -> Vec<u8> {
+    let entries = cpu_count * 8 + 12 + 10;
+    let mut table = table_header(b"APIC", 5, 44 + entries);
+    put_u32(&mut table, 36, LOCAL_APIC_ADDR);
+    put_u32(&mut table, 40, 1); // PCAT_COMPAT
+
+    let mut offset = 44;
+    for cpu in 0..cpu_count {
+        table[offset] = 0; // Processor Local APIC
+        table[offset + 1] = 8;
+        table[offset + 2] = cpu as u8; // ACPI processor ID
+        table[offset + 3] = cpu as u8; // APIC ID
+        put_u32(&mut table, offset + 4, 1); // enabled
+        offset += 8;
+    }
+
+    table[offset] = 1; // IOAPIC
+    table[offset + 1] = 12;
+    table[offset + 2] = 0; // IOAPIC ID
+    put_u32(&mut table, offset + 4, IOAPIC_ADDR);
+    put_u32(&mut table, offset + 8, 0); // GSI base
+    offset += 12;
+
+    // ISA IRQ0 is wired to GSI2 on a PC.
+    table[offset] = 2; // Interrupt Source Override
+    table[offset + 1] = 10;
+    table[offset + 2] = 0; // bus 0 (ISA)
+    table[offset + 3] = 0; // source IRQ0
+    put_u32(&mut table, offset + 4, 2); // GSI2
+    put_u16(&mut table, offset + 8, 0); // conforms to bus
+    finish(&mut table);
+    table
+}
+
+fn dsdt() -> Vec<u8> {
+    // Minimal AML: Scope(\_SB) {}
+    let mut table = table_header(b"DSDT", 2, 36 + 6);
+    table[36..42].copy_from_slice(&[0x10, 0x05, 0x5f, 0x53, 0x42, 0x5f]);
+    finish(&mut table);
+    table
+}
+
+fn rsdt_entry(table: &mut [u8], index: usize, address: u32) {
+    put_u32(table, 36 + index * 4, address);
+}
+
+fn xsdt_entry(table: &mut [u8], index: usize, address: u64) {
+    put_u64(table, 36 + index * 8, address);
+}
+
+/// Build and load the ACPI tables for `cpu_count` local APICs.
+///
+/// Returns the RSDP address to store in `boot_params.acpi_rsdp_addr`.
+pub(crate) fn install(cpu: &mut KvmCpu, cpu_count: usize) -> OmniResult<u64> {
+    if cpu_count == 0 || cpu_count > 256 {
+        return Err(OmniError::InvalidConfig(format!(
+            "invalid ACPI CPU count {cpu_count}"
+        )));
+    }
+
+    let dsdt = dsdt();
+    let facs = facs();
+    let fadt = fadt(FACS_ADDR as u32, DSDT_ADDR as u32);
+    let madt = madt(cpu_count);
+
+    let mut rsdt = table_header(b"RSDT", 1, 36 + 3 * 4);
+    rsdt_entry(&mut rsdt, 0, FADT_ADDR as u32);
+    rsdt_entry(&mut rsdt, 1, MADT_ADDR as u32);
+    rsdt_entry(&mut rsdt, 2, DSDT_ADDR as u32);
+    finish(&mut rsdt);
+
+    let mut xsdt = table_header(b"XSDT", 1, 36 + 3 * 8);
+    xsdt_entry(&mut xsdt, 0, FADT_ADDR);
+    xsdt_entry(&mut xsdt, 1, MADT_ADDR);
+    xsdt_entry(&mut xsdt, 2, DSDT_ADDR);
+    finish(&mut xsdt);
+
+    let mut rsdp = vec![0u8; 36];
+    rsdp[0..8].copy_from_slice(b"RSD PTR ");
+    rsdp[9..15].copy_from_slice(b"RHETSI");
+    rsdp[15] = 2; // ACPI 2.0+
+    put_u32(&mut rsdp, 16, RSDT_ADDR as u32);
+    put_u32(&mut rsdp, 20, 36);
+    put_u64(&mut rsdp, 24, XSDT_ADDR);
+    rsdp[8] = checksum(&rsdp[..20]);
+    rsdp[32] = checksum(&rsdp);
+
+    cpu.load(RSDP_ADDR, &rsdp)?;
+    cpu.load(RSDT_ADDR, &rsdt)?;
+    cpu.load(XSDT_ADDR, &xsdt)?;
+    cpu.load(FADT_ADDR, &fadt)?;
+    cpu.load(MADT_ADDR, &madt)?;
+    cpu.load(DSDT_ADDR, &dsdt)?;
+    cpu.load(FACS_ADDR, &facs)?;
+    Ok(RSDP_ADDR)
+}

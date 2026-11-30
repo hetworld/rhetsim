@@ -64,6 +64,8 @@ fn synthetic_bzimage_boots_32bit_payload() {
             &BzImageOptions {
                 cmdline: "console=ttyS0",
                 initrd: None,
+                cpu_count: 1,
+                acpi: false,
             },
         )
         .expect("load bzImage");
@@ -126,6 +128,8 @@ fn bzimage_loads_initrd_below_memory() {
             &BzImageOptions {
                 cmdline: "console=ttyS0",
                 initrd: Some(&initrd),
+                cpu_count: 1,
+                acpi: false,
             },
         )
         .expect("load bzImage with initrd");
@@ -147,6 +151,127 @@ fn bzimage_loads_initrd_below_memory() {
         u32::from_le_bytes(params[0x21c..0x220].try_into().unwrap()) as u64,
         size
     );
+}
+
+#[test]
+fn acpi_tables_are_valid() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM bzImage test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let image = synthetic_bzimage(&com1_payload32(b"X"), 0x20_0000);
+    let bzimage = BzImage::parse(&image).expect("parse synthetic bzImage");
+    let mut cpu =
+        KvmCpu::new_with_mode("cpu0", 16 * 1024 * 1024, CpuMode::Protected32).expect("create CPU");
+    bzimage
+        .load(
+            &mut cpu,
+            &BzImageOptions {
+                cmdline: "console=ttyS0",
+                initrd: None,
+                cpu_count: 1,
+                acpi: true,
+            },
+        )
+        .expect("load bzImage with ACPI");
+
+    let params = cpu.read_guest(BOOT_PARAMS_ADDR, 0x1000).unwrap();
+    let rsdp_addr = u64::from_le_bytes(params[0x70..0x78].try_into().unwrap());
+    assert_eq!(rsdp_addr, 0x000e_0000);
+    let rsdp = cpu.read_guest(rsdp_addr, 36).unwrap();
+    assert_eq!(&rsdp[0..8], b"RSD PTR ");
+    assert_eq!(rsdp.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+
+    let fadt = cpu.read_guest(0x000e_00c0, 268).unwrap();
+    assert_eq!(&fadt[0..4], b"FACP");
+    assert_eq!(
+        u32::from_le_bytes(fadt[0x38..0x3c].try_into().unwrap()),
+        0x600
+    );
+    assert_eq!(
+        u32::from_le_bytes(fadt[0x40..0x44].try_into().unwrap()),
+        0x604
+    );
+    assert_eq!(fadt[0x58], 4);
+    assert_eq!(fadt[0x59], 2);
+    assert_eq!(fadt[0x34], 0xf1);
+    assert_eq!(
+        u32::from_le_bytes(fadt[0x30..0x34].try_into().unwrap()),
+        0xb2
+    );
+    assert_eq!(fadt[0xac], 1); // X_PM1a_CNT_BLK space id: System I/O
+    assert_eq!(
+        u64::from_le_bytes(fadt[0xb0..0xb8].try_into().unwrap()),
+        0x604
+    );
+    assert_eq!(fadt[0x94], 1); // X_PM1a_EVT_BLK
+    assert_eq!(
+        u64::from_le_bytes(fadt[0x98..0xa0].try_into().unwrap()),
+        0x600
+    );
+    assert_eq!(fadt.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+}
+
+#[test]
+fn acpi_madt_lists_requested_cpus() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM bzImage test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let image = synthetic_bzimage(&com1_payload32(b"X"), 0x20_0000);
+    let bzimage = BzImage::parse(&image).expect("parse synthetic bzImage");
+    let mut cpu = KvmCpu::new_with_irqchip_smp("cpu0", 16 * 1024 * 1024, CpuMode::Protected32, 2)
+        .expect("create 2-vCPU VM");
+    bzimage
+        .load(
+            &mut cpu,
+            &BzImageOptions {
+                cmdline: "console=ttyS0",
+                initrd: None,
+                cpu_count: 2,
+                acpi: true,
+            },
+        )
+        .expect("load bzImage with ACPI and two CPUs");
+
+    let params = cpu.read_guest(BOOT_PARAMS_ADDR, 0x1000).unwrap();
+    let rsdp_addr = u64::from_le_bytes(params[0x70..0x78].try_into().unwrap());
+    let rsdp = cpu.read_guest(rsdp_addr, 36).unwrap();
+    let xsdt_addr = u64::from_le_bytes(rsdp[24..32].try_into().unwrap());
+    let xsdt_header = cpu.read_guest(xsdt_addr, 36).unwrap();
+    let xsdt_len = u32::from_le_bytes(xsdt_header[4..8].try_into().unwrap()) as usize;
+    let xsdt = cpu.read_guest(xsdt_addr, xsdt_len).unwrap();
+
+    let madt_addr = xsdt[36..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|entry| u64::from_le_bytes(*entry))
+        .find(|&addr| {
+            cpu.read_guest(addr, 4)
+                .map(|sig| &sig == b"APIC")
+                .unwrap_or(false)
+        })
+        .expect("MADT present in XSDT");
+    let madt_header = cpu.read_guest(madt_addr, 44).unwrap();
+    let madt_len = u32::from_le_bytes(madt_header[4..8].try_into().unwrap()) as usize;
+    let madt = cpu.read_guest(madt_addr, madt_len).unwrap();
+    assert_eq!(madt.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+
+    let mut local_apics = Vec::new();
+    let mut offset = 44;
+    while offset + 2 <= madt_len {
+        let entry_type = madt[offset];
+        let entry_len = madt[offset + 1] as usize;
+        assert!(entry_len >= 2, "MADT entry too short at {offset}");
+        if entry_type == 0 {
+            local_apics.push(madt[offset + 3]); // APIC ID
+        }
+        offset += entry_len;
+    }
+    assert_eq!(local_apics, vec![0, 1]);
 }
 
 #[test]

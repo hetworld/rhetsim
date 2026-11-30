@@ -40,6 +40,7 @@ const CMDLINE_SIZE_OFFSET: usize = 0x238;
 const INIT_SIZE_OFFSET: usize = 0x260;
 const TYPE_OF_LOADER_OFFSET: usize = 0x210;
 const LOADFLAGS_OFFSET: usize = 0x211;
+const ACPI_RSDP_ADDR_OFFSET: usize = 0x070;
 const LOADED_HIGH: u8 = 1 << 0;
 const KASLR_FLAG: u8 = 1 << 1;
 
@@ -78,6 +79,10 @@ pub struct BzImageOptions<'a> {
     pub cmdline: &'a str,
     /// Optional initrd/initramfs image.
     pub initrd: Option<&'a [u8]>,
+    /// Number of local APICs to describe (SMP boot).
+    pub cpu_count: usize,
+    /// Install ACPI tables and set `boot_params.acpi_rsdp_addr`.
+    pub acpi: bool,
 }
 
 /// Result of a successful load.
@@ -233,10 +238,15 @@ impl<'a> BzImage<'a> {
             put_u32(&mut boot_params, RAMDISK_IMAGE_OFFSET, addr as u32);
             put_u32(&mut boot_params, RAMDISK_SIZE_OFFSET, size as u32);
         }
+        if options.acpi {
+            let rsdp = crate::acpi::install(cpu, options.cpu_count)?;
+            boot_params[ACPI_RSDP_ADDR_OFFSET..ACPI_RSDP_ADDR_OFFSET + 8]
+                .copy_from_slice(&rsdp.to_le_bytes());
+        }
 
         let e820 = [
             (0u64, 0x9fc00u64, E820_RAM),
-            (0x9fc00, 0xa0000 - 0x9fc00, E820_RESERVED),
+            (0x9fc00, 0x100000 - 0x9fc00, E820_RESERVED),
             (0x100000, memory - 0x100000, E820_RAM),
         ];
         boot_params[E820_ENTRIES_OFFSET] = e820.len() as u8;
