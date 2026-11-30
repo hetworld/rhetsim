@@ -31,6 +31,7 @@ members = [
     "components/io/rhetsim-io-mailbox",
     "components/accel/rhetsim-accel-gpgpu",
     "components/accel/rhetsim-accel-dpu",
+    "components/accel/rhetsim-accel-riscv-soc",
     "tools/rhetsim-cli",
     "tools/rhetsim-dbg",
 ]

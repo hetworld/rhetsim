@@ -481,7 +481,6 @@ impl PciFunction for HostBridge {
 
 /// A PCIe root port: a type-1 function with a PCIe capability.
 struct RootPort {
-    index: usize,
     device: u8,
     config: BridgeConfig,
     endpoint: Option<Box<dyn PciFunction>>,
@@ -490,7 +489,6 @@ struct RootPort {
 impl RootPort {
     fn new(index: usize, secondary: u8) -> Self {
         Self {
-            index,
             device: ROOT_PORT_DEVICES[index],
             config: BridgeConfig::new(index, secondary),
             endpoint: None,

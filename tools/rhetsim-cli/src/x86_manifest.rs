@@ -160,6 +160,10 @@ fn create_bzimage(
             desc.id
         ));
     }
+    if config_bool(&desc.config, &["riscv_soc"]).unwrap_or(false) {
+        cpu.add_riscv_soc()
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
 
     let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
     cpu.set_console(console);

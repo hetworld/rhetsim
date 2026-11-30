@@ -586,6 +586,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-accel-riscv-soc"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-bus-pci",
+ "rhetsim-core",
+ "rhetsim-cpu-riscv",
+ "rhetsim-mem-dram",
+]
+
+[[package]]
 name = "rhetsim-bus-pci"
 version = "0.1.0"
 dependencies = [
@@ -693,6 +703,7 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "rhetsim-accel-riscv-soc",
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-virtio",

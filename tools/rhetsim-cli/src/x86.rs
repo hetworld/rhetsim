@@ -312,7 +312,7 @@ fn build_bzimage_cpu(
             Some(value) => NetBackendKind::parse(value).ok_or_else(|| {
                 format!(
                     "unknown --net-backend '{value}' (expected null, loopback, \
-                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                     user/slirp, socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
                 )
             })?,
         };
@@ -320,6 +320,9 @@ fn build_bzimage_cpu(
             .map_err(|error| error.to_string())?;
     } else if net_backend.is_some() {
         return Err("--net-backend requires --virtio-net".to_string());
+    }
+    if args.iter().any(|arg| arg == "--riscv-soc") {
+        cpu.add_riscv_soc().map_err(|error| error.to_string())?;
     }
 
     info!(

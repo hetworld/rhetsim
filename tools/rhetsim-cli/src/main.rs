@@ -171,6 +171,9 @@ fn print_usage() {
     eprintln!("  --virtio-console     Attach a virtio-console device (hvc0, stdin/stdout)");
     eprintln!("  --virtio-rng         Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  --virtio-net         Attach a virtio-net NIC");
+    eprintln!(
+        "  --riscv-soc          Attach the heterogeneous PCIe endpoint with a 4-hart RISC-V SoC"
+    );
     eprintln!("  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),");
     eprintln!(
         "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]"
@@ -192,6 +195,7 @@ fn print_usage() {
     eprintln!("  config.virtio_console  Attach a virtio-console device (hvc0, stdin/stdout)");
     eprintln!("  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
+    eprintln!("  config.riscv_soc     Attach the heterogeneous PCIe RISC-V SoC endpoint");
     eprintln!(
         "  config.net_backend   virtio-net backend (null, loopback, user, socket-*, tap[:NAME])"
     );
