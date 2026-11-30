@@ -136,6 +136,7 @@ fn print_usage() {
         "  --mttcg-mode <m>     MTTCG memory mode: safe|fast (default: fast on x86-64 with JIT)"
     );
     eprintln!("  --mttcg-slice <n>    Instructions per hart scheduling slice (default: 1024)");
+    eprintln!("  --mttcg-clock <mode> Virtual clock: div (default) or aggregate");
     eprintln!();
     eprintln!("Quick mode:");
     eprintln!("  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)");
@@ -420,6 +421,31 @@ pub(crate) fn boot_riscv_linux(
         std::process::exit(1);
     }
     let num_harts = cpu_descs.len();
+    let dtb_harts = match rhetsim_manifest::dtb::count_cpu_nodes_bytes(&dtb_data) {
+        Ok(count) => Some(count),
+        Err(err) => {
+            warn!(target: "boot", "could not count CPUs in the DTB: {err}");
+            None
+        }
+    };
+    if let Some(dtb_harts) = dtb_harts {
+        if dtb_harts < num_harts {
+            error!(
+                target: "boot",
+                "DTB describes {dtb_harts} CPUs but the manifest has {num_harts} harts; \
+                 regenerate the DTB with `rhetsim-cli -machine ... -smp {num_harts} --dtb-out <file>` \
+                 or fix the manifest"
+            );
+            std::process::exit(1);
+        }
+        if dtb_harts > num_harts {
+            warn!(
+                target: "boot",
+                "DTB describes {dtb_harts} CPUs but the manifest has only {num_harts} harts; \
+                 the guest may try to start missing harts"
+            );
+        }
+    }
 
     let dram_size = cfg_usize(
         &dram_desc.config,
@@ -468,7 +494,10 @@ pub(crate) fn boot_riscv_linux(
     info!(target: "boot", "  DRAM    @ 0x{:08X}  ({} MiB)", dram_base, dram_size / (1024 * 1024));
     info!(target: "boot", "  CLINT   @ 0x{:08X}  ({} harts)", clint_base, clint_harts);
     info!(target: "boot", "  PLIC    @ 0x{:08X}  ({} sources, {} contexts)", plic_base, plic_sources, plic_contexts);
-    info!(target: "boot", "  HARTs   {}", num_harts);
+    match dtb_harts {
+        Some(dtb_harts) => info!(target: "boot", "  HARTs   {} (DTB {})", num_harts, dtb_harts),
+        None => info!(target: "boot", "  HARTs   {}", num_harts),
+    }
 
     let dram = Arc::new(rhetsim_mem_dram::Dram::with_base(
         &dram_desc.id,
@@ -853,11 +882,12 @@ pub(crate) fn boot_riscv_linux(
                     stimecmp = format_args!("0x{:X}", cpu0.csr().stimecmp),
                     timer_pending = clint.timer_pending(0),
                     "progress");
-                    if let Some(cpu1) = cpus.get(1) {
-                        debug!(target: "boot", hart1_pc = format_args!("0x{:X}", cpu1.pc()),
-                        hart1_mode = cpu1.priv_mode(),
-                        hart1_mip = format_args!("0x{:X}", cpu1.csr().mip),
-                        "hart1");
+                    for (hart, cpu) in cpus.iter().enumerate().skip(1) {
+                        debug!(target: "boot", hart,
+                            pc = format_args!("0x{:X}", cpu.pc()),
+                            mode = cpu.priv_mode(),
+                            mip = format_args!("0x{:X}", cpu.csr().mip),
+                            "hart state");
                     }
                     next_progress += 10_000_000;
                 }

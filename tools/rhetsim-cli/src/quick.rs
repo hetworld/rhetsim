@@ -7,6 +7,7 @@
 
 use rhetsim_cpu_riscv::RiscvCpuType;
 use rhetsim_fdt::{ChosenPatch, Fdt};
+use rhetsim_manifest::dtb::count_cpu_nodes;
 use rhetsim_manifest::manifest::{BootDesc, BusDesc, Manifest, MemTargetDesc, UnitDesc};
 use rhetsim_platform::dtb::{DtbBuilder, DtbOptions, RiscvProfileSource};
 use serde_json::json;
@@ -186,7 +187,7 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--batch" | "--no-jit" | "--mttcg" => {}
             "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
             | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
-            | "--mttcg-slice" => {
+            | "--mttcg-clock" | "--mttcg-slice" => {
                 if inline.is_none() {
                     index += 1;
                 }
@@ -358,15 +359,7 @@ fn validate_external_dtb(
     fdt: &Fdt,
     config: &QuickConfig,
 ) -> Result<(), String> {
-    let cpus = fdt
-        .find("/cpus")
-        .map(|node| {
-            node.children
-                .iter()
-                .filter(|child| child.name.starts_with("cpu"))
-                .count()
-        })
-        .unwrap_or(0);
+    let cpus = count_cpu_nodes(fdt);
     if cpus != config.smp {
         return Err(format!(
             "external DTB describes {cpus} CPUs but -smp is {}",

@@ -17,10 +17,10 @@ use std::any::Any;
 use std::env;
 use std::io::Write as IoWrite;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Instructions a hart executes between scheduling bookkeeping updates.
 pub const DEFAULT_SLICE: u64 = 1024;
@@ -42,10 +42,31 @@ impl MttcgMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MttcgClock {
+    /// Virtual time advances by the sum of retired instructions across harts.
+    Aggregate,
+    /// Virtual time advances by the per-slice retired count divided by the
+    /// number of running harts. Gives the shared timer roughly one tick per
+    /// instruction of an average hart instead of scaling with the hart count,
+    /// while staying monotonic for harts that fall behind.
+    Div,
+}
+
+impl MttcgClock {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MttcgClock::Aggregate => "aggregate",
+            MttcgClock::Div => "div",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MttcgConfig {
     pub enabled: bool,
     pub mode: Option<MttcgMode>,
+    pub clock: MttcgClock,
     pub slice: u64,
 }
 
@@ -78,9 +99,22 @@ impl MttcgConfig {
         }
         .max(1);
 
+        let clock_text = crate::parse_str_opt(args, "--mttcg-clock")
+            .or_else(|| env::var("RHETSIM_MTTCG_CLOCK").ok());
+        let clock = match clock_text.as_deref() {
+            None | Some("div") => MttcgClock::Div,
+            Some("aggregate") => MttcgClock::Aggregate,
+            Some(other) => {
+                return Err(format!(
+                    "invalid MTTCG clock '{other}' (expected div or aggregate)"
+                ))
+            }
+        };
+
         Ok(Self {
             enabled,
             mode,
+            clock,
             slice,
         })
     }
@@ -223,6 +257,8 @@ enum ParkResult {
 /// atomics while holding it.
 struct WakeHub {
     clock: Arc<AtomicU64>,
+    clock_mode: MttcgClock,
+    active_harts: AtomicU32,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     state: Mutex<HubState>,
@@ -233,11 +269,14 @@ impl WakeHub {
     fn new(
         num_harts: usize,
         clock: Arc<AtomicU64>,
+        clock_mode: MttcgClock,
         stop: Arc<AtomicBool>,
         failed: Arc<AtomicBool>,
     ) -> Self {
         Self {
             clock,
+            clock_mode,
+            active_harts: AtomicU32::new(1),
             stop,
             failed,
             state: Mutex::new(HubState {
@@ -248,6 +287,15 @@ impl WakeHub {
             }),
             cv: Condvar::new(),
         }
+    }
+
+    fn set_active_harts(&self, active: usize) {
+        self.active_harts
+            .store(active.max(1) as u32, Ordering::Relaxed);
+    }
+
+    fn active_harts(&self) -> u64 {
+        u64::from(self.active_harts.load(Ordering::Relaxed).max(1))
     }
 
     fn notify(&self) {
@@ -391,9 +439,14 @@ fn worker_loop(
         status.publish(&cpu, hart, clint, false);
         match cpu.exec(slice) {
             Ok(steps) => {
-                // Work-driven virtual time: one tick per retired instruction.
+                // Work-driven virtual time. Aggregate adds every retired
+                // instruction; div spreads each slice across the running harts
+                // so the guest timer rate does not scale with the hart count.
                 if steps > 0 {
-                    clint.tick(steps);
+                    match hub.clock_mode {
+                        MttcgClock::Aggregate => clint.tick(steps),
+                        MttcgClock::Div => clint.tick(steps / hub.active_harts()),
+                    }
                 }
             }
             Err(err) => {
@@ -436,6 +489,7 @@ pub(crate) fn run_mttcg_boot(
     }
 
     let clock = clint.shared_clock();
+    let clock_mode = config.clock;
     let fence_epoch = Arc::new(AtomicU64::new(0));
     let monitor = Arc::new(AtomicMonitor::new());
     let failed = Arc::new(AtomicBool::new(false));
@@ -443,6 +497,7 @@ pub(crate) fn run_mttcg_boot(
     let hub = Arc::new(WakeHub::new(
         num_harts,
         clock.clone(),
+        clock_mode,
         stop.clone(),
         failed.clone(),
     ));
@@ -465,9 +520,10 @@ pub(crate) fn run_mttcg_boot(
 
     info!(
         target: "boot",
-        "MTTCG: {} free-running harts, mode={}, slice={} instructions",
+        "MTTCG: {} free-running harts, mode={}, clock={}, slice={} instructions",
         num_harts,
         mode.as_str(),
+        clock_mode.as_str(),
         config.slice
     );
 
@@ -500,6 +556,7 @@ pub(crate) fn run_mttcg_boot(
 
     let mut idle_ticks = 0u64;
     let mut no_source_rounds = 0u64;
+    let mut next_progress = 10_000_000u64;
     let mut last_kick = Instant::now();
     let loop_result: Result<(), String> = (|| {
         loop {
@@ -512,12 +569,30 @@ pub(crate) fn run_mttcg_boot(
             {
                 break;
             }
+            let active = statuses
+                .iter()
+                .filter(|status| status.state.load(Ordering::Acquire) == HART_RUNNING)
+                .count();
+            hub.set_active_harts(active);
             let steps: u64 = statuses
                 .iter()
                 .map(|status| status.steps.load(Ordering::Relaxed))
                 .sum();
             if !interactive && steps >= max_steps {
                 break;
+            }
+            if steps >= next_progress {
+                debug!(target: "boot", steps, harts = num_harts, "mttcg progress");
+                for (hart, status) in statuses.iter().enumerate() {
+                    debug!(target: "boot", hart,
+                        pc = format_args!("0x{:X}", status.pc.load(Ordering::Relaxed)),
+                        state = status.state.load(Ordering::Relaxed),
+                        steps = status.steps.load(Ordering::Relaxed),
+                        "mttcg hart");
+                }
+                while next_progress <= steps {
+                    next_progress += 10_000_000;
+                }
             }
 
             if !interactive {
