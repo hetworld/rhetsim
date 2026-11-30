@@ -63,6 +63,15 @@ pub struct RiscvCpu {
     halted: bool,
     mem_base: u64,
     insn_count: u64,
+    /// The hart is parked after executing WFI until an interrupt is pending.
+    wfi: bool,
+    /// Set by a WFI execution so `exec` can stop at the WFI boundary; the
+    /// guest must not run past it before an interrupt is delivered.
+    wfi_pulse: bool,
+    /// Virtual time accumulated while parked; the `time` CSR is
+    /// `insn_count + idle_time`, so idle time advances clocks without
+    /// retiring instructions (and without incrementing `minstret`).
+    idle_time: u64,
     backend: MemBackend,
     csr: CsrFile,
     reservation: Option<u64>,
@@ -103,6 +112,9 @@ impl RiscvCpu {
             halted: false,
             mem_base,
             insn_count: 0,
+            wfi: false,
+            wfi_pulse: false,
+            idle_time: 0,
             backend: MemBackend::Flat {
                 memory: vec![0u8; mem_size],
                 uart_output: Vec::new(),
@@ -146,6 +158,9 @@ impl RiscvCpu {
             halted: false,
             mem_base,
             insn_count: 0,
+            wfi: false,
+            wfi_pulse: false,
+            idle_time: 0,
             backend: MemBackend::Bus { bus },
             csr: CsrFile::new_with_type(0, cpu_type),
             reservation: None,
@@ -273,6 +288,49 @@ impl RiscvCpu {
     pub fn insn_count(&self) -> u64 {
         self.insn_count
     }
+
+    /// Virtual time observed by the `time` CSR and the Sstc comparator.
+    pub fn time(&self) -> u64 {
+        self.insn_count.saturating_add(self.idle_time)
+    }
+
+    /// Whether the hart executed WFI and is waiting for an interrupt.
+    pub fn is_waiting_for_interrupt(&self) -> bool {
+        self.wfi
+    }
+
+    /// Advance virtual time for a hart that is parked in WFI. No instructions
+    /// retire and `minstret` does not change.
+    pub fn advance_idle_time(&mut self, ticks: u64) {
+        self.idle_time = self.idle_time.saturating_add(ticks);
+    }
+
+    /// Poll the interrupt lines; if a locally enabled interrupt is pending,
+    /// leave WFI. Returns whether the hart was waiting and is now awake.
+    pub fn wake_from_wfi(&mut self) -> bool {
+        if !self.wfi {
+            return false;
+        }
+        self.sync_irq_lines();
+        if self.csr.mip & self.csr.mie != 0 {
+            self.wfi = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Poll the interrupt lines into `mip` without leaving WFI.
+    pub fn sync_interrupts(&mut self) {
+        self.sync_irq_lines();
+    }
+
+    /// Leave WFI without a pending interrupt. WFI is architecturally allowed
+    /// to be a NOP, so a runtime with no wake source resumes the hart.
+    pub fn resume_from_wfi(&mut self) {
+        self.wfi = false;
+    }
+
     pub fn csr(&self) -> &CsrFile {
         &self.csr
     }
@@ -327,7 +385,7 @@ impl RiscvCpu {
         // as insn_count). OpenSBI uses this path when it detects SSTC,
         // instead of programming the CLINT and injecting STIP in software.
         if self.csr.sstc_active {
-            let stip = self.insn_count >= self.csr.stimecmp;
+            let stip = self.time() >= self.csr.stimecmp;
             Self::apply_mip_bit(&mut self.csr.mip, csr::MIP_STIP, Some(stip));
         }
     }
@@ -477,6 +535,8 @@ impl RiscvCpu {
     // ── Trap handling ─────────────────────────────────────────
 
     fn take_trap(&mut self, cause: u64, tval: u64) {
+        // Any trap wakes a hart parked in WFI.
+        self.wfi = false;
         let delegated = self.priv_mode <= csr::PRV_S && self.csr.is_delegated(cause);
 
         let is_interrupt = cause & (1u64 << 63) != 0;
@@ -770,6 +830,8 @@ impl RiscvCpu {
                 if self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TW != 0 {
                     self.take_trap(2, 0);
                 } else {
+                    self.wfi = true;
+                    self.wfi_pulse = true;
                     self.pc += 4; // WFI is always 4 bytes
                 }
             }
@@ -2120,7 +2182,7 @@ impl RiscvCpu {
                     self.take_trap(2, 0);
                     return;
                 }
-                let old = match self.csr.read(csr, self.insn_count) {
+                let old = match self.csr.read(csr, self.time()) {
                     Some(v) => v,
                     None => {
                         // Unsupported CSR: illegal instruction.
@@ -2198,6 +2260,19 @@ impl RiscvCpu {
                     _ => {}
                 }
                 self.pc += self.insn_size;
+                // Enabling interrupts must be visible at the next instruction
+                // boundary. The exec loop polls every 1024 instructions, but
+                // the Linux idle loop is much shorter: `csrsi sstatus,2`
+                // directly followed by its next WFI would otherwise never see
+                // a pending timer interrupt.
+                if wrote
+                    && matches!(
+                        csr,
+                        csr::MSTATUS | csr::SSTATUS | csr::MIE | csr::SIE | csr::MIP | csr::SIP
+                    )
+                {
+                    self.check_interrupt();
+                }
             }
             Instruction::Mret => {
                 if self.priv_mode != csr::PRV_M {
@@ -2226,6 +2301,8 @@ impl RiscvCpu {
                     self.take_trap(2, 0);
                     return;
                 }
+                self.wfi = true;
+                self.wfi_pulse = true;
                 self.pc += self.insn_size;
             }
             Instruction::SfenceVma { .. } => {
@@ -2502,6 +2579,9 @@ impl Unit for RiscvCpu {
         self.pc = self.mem_base;
         self.halted = false;
         self.insn_count = 0;
+        self.wfi = false;
+        self.wfi_pulse = false;
+        self.idle_time = 0;
         self.csr.reset();
         self.reservation = None;
         self.priv_mode = csr::PRV_M;
@@ -2546,6 +2626,7 @@ impl ExecutionBackend for RiscvCpu {
             let before = self.insn_count;
             let enter_pc = self.pc;
             let enter_priv = self.priv_mode;
+            self.wfi_pulse = false;
             let used_jit = self.jit_step();
             if !used_jit {
                 self.step_one_interp();
@@ -2571,6 +2652,11 @@ impl ExecutionBackend for RiscvCpu {
                 );
             }
             executed += ran.max(1);
+            // Stop at the WFI boundary: the guest must not execute past WFI
+            // (and disable interrupts again) before the wake event is taken.
+            if self.wfi_pulse {
+                break;
+            }
         }
         Ok(executed)
     }
@@ -3830,5 +3916,91 @@ mod tests {
 
         assert_eq!(jit_cpu.reg(3), 0);
         assert_eq!(jit_cpu.reg(4), 0);
+    }
+
+    #[test]
+    fn test_wfi_parks_until_enabled_interrupt() {
+        let mut cpu = cpu_with(&[
+            0x1050_0073, // wfi
+            0x0010_0093, // addi x1, x0, 1
+        ]);
+        cpu.exec(1).unwrap();
+        assert!(cpu.is_waiting_for_interrupt());
+        assert_eq!(cpu.pc(), 0x8000_0004);
+
+        // No enabled interrupt: stay parked.
+        assert!(!cpu.wake_from_wfi());
+        assert!(cpu.is_waiting_for_interrupt());
+
+        // A locally enabled timer wakes the hart even with global MIE off.
+        cpu.csr_mut().mie = csr::MIP_MTIP;
+        cpu.csr_mut().mip = csr::MIP_MTIP;
+        assert!(cpu.wake_from_wfi());
+        assert!(!cpu.is_waiting_for_interrupt());
+
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.reg(1), 1);
+    }
+
+    #[test]
+    fn test_exec_stops_at_wfi_boundary() {
+        let mut cpu = cpu_with(&[
+            0x1050_0073, // wfi
+            0x0010_0093, // addi x1, x0, 1
+        ]);
+        let ran = cpu.exec(10).unwrap();
+        assert_eq!(ran, 1);
+        assert_eq!(cpu.reg(1), 0);
+        assert!(cpu.is_waiting_for_interrupt());
+
+        // A direct exec resumes past WFI (WFI may be a NOP for such callers).
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.reg(1), 1);
+    }
+
+    #[test]
+    fn test_idle_time_advances_time_not_instret() {
+        let mut cpu = cpu_with(&[0x1050_0073]); // wfi
+        cpu.exec(1).unwrap();
+        let retired = cpu.insn_count();
+        let before = cpu.time();
+        assert_eq!(before, retired);
+        assert_eq!(cpu.csr().minstret, retired);
+
+        cpu.advance_idle_time(1_000);
+        assert_eq!(cpu.time(), before + 1_000);
+        assert_eq!(cpu.insn_count(), retired);
+        assert_eq!(cpu.csr().minstret, retired);
+    }
+
+    #[test]
+    fn test_sstc_deadline_advances_while_idle() {
+        let mut cpu = cpu_with(&[0x1050_0073]); // wfi
+        cpu.exec(1).unwrap();
+        let deadline = cpu.time() + 500;
+        cpu.csr_mut().stimecmp = deadline;
+        cpu.csr_mut().sstc_active = true;
+        cpu.csr_mut().mie = csr::MIP_STIP;
+
+        assert!(!cpu.wake_from_wfi());
+        cpu.advance_idle_time(500);
+        assert!(cpu.wake_from_wfi());
+        assert_ne!(cpu.csr().mip & csr::MIP_STIP, 0);
+    }
+
+    #[test]
+    fn test_wfi_traps_when_tw_set() {
+        let mut cpu = cpu_with(&[0x1050_0073]); // wfi
+        cpu.csr_mut().pmpaddr[0] = pmp::PMPADDR_MASK;
+        cpu.csr_mut().pmpcfg[0] = 0x1F; // NAPOT | R | W | X
+        cpu.csr_mut().mtvec = 0x8000_0100;
+        cpu.csr_mut().mstatus |= csr::MSTATUS_TW;
+        cpu.set_priv_mode(csr::PRV_S);
+
+        cpu.exec(1).unwrap();
+        assert!(!cpu.is_waiting_for_interrupt());
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mepc, 0x8000_0000);
+        assert_eq!(cpu.pc(), 0x8000_0100);
     }
 }

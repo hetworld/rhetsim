@@ -10,7 +10,7 @@ use rhetsim_core::irq::{IrqLine, IrqSink};
 use rhetsim_core::mem::{MemAttrs, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps};
 use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
-use rhetsim_intc_clint::ClintLine;
+use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
 use rhetsim_runtime::scheduler::Scheduler;
@@ -19,9 +19,20 @@ use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// QEMU virt maps UART0 to PLIC source 10.
 const UART_PLIC_IRQ: u32 = 10;
+/// CLINT timebase of the reference platforms (DTB `timebase-frequency`).
+const TIMEBASE_HZ: u64 = 10_000_000;
+/// Interactive idle advances virtual time in 10 ms slices for input latency.
+const IDLE_SLICE_TICKS: u64 = TIMEBASE_HZ / 100;
+/// Batch idle jumps at most this much virtual time per iteration.
+const IDLE_BATCH_JUMP: u64 = TIMEBASE_HZ;
+/// Timer deadlines further out than one hour are treated as "no timer".
+const IDLE_HORIZON_TICKS: u64 = 3600 * TIMEBASE_HZ;
+/// Safety bound on consecutive capped batch fast-forwards.
+const IDLE_BATCH_ROUNDS: u64 = 10_000;
 /// Marker printed by the initramfs /init.
 const INIT_OK_MARKER: &[u8] = b"RHETSIM_INIT_OK";
 use goblin::elf::program_header::PT_LOAD;
@@ -250,6 +261,106 @@ fn main() {
 }
 
 // ── Boot path: firmware + kernel direct execution ─────────────
+
+enum IdleOutcome {
+    /// At least one parked hart woke on a pending interrupt.
+    Woke,
+    /// Virtual time advanced but the next deadline is still ahead.
+    Continue,
+    /// No enabled wake source exists; WFI must behave as a NOP.
+    NoSource,
+}
+
+/// Earliest enabled timer deadline across the parked harts. `Some(0)` means a
+/// timer is already due; deadlines beyond [`IDLE_HORIZON_TICKS`] are ignored.
+fn next_idle_delta(clint: &Clint, cpus: &[rhetsim_cpu_riscv::RiscvCpu]) -> Option<u64> {
+    let mtime = clint.mtime();
+    let mut best: Option<u64> = None;
+    for (hart, cpu) in cpus.iter().enumerate() {
+        if cpu.is_halted() {
+            continue;
+        }
+        let mie = cpu.csr().mie;
+        if mie & csr::MIP_MTIP != 0 {
+            let deadline = clint.mtimecmp(hart);
+            if deadline <= mtime {
+                return Some(0);
+            }
+            let delta = deadline - mtime;
+            if delta <= IDLE_HORIZON_TICKS {
+                best = Some(best.map_or(delta, |b| b.min(delta)));
+            }
+        }
+        if cpu.csr().sstc_active && mie & csr::MIP_STIP != 0 {
+            let now = cpu.time();
+            let deadline = cpu.csr().stimecmp;
+            if deadline <= now {
+                return Some(0);
+            }
+            let delta = deadline - now;
+            if delta <= IDLE_HORIZON_TICKS {
+                best = Some(best.map_or(delta, |b| b.min(delta)));
+            }
+        }
+    }
+    best
+}
+
+/// Advance virtual time while every non-halted hart is parked in WFI.
+///
+/// Batch runs jump straight to the next timer deadline (or a capped slice).
+/// Interactive runs pace the jump to real time in 10 ms slices and sleep
+/// between them, so the host stops spinning while the guest idles and typed
+/// input is still polled regularly.
+fn idle_wait(
+    clint: &Clint,
+    cpus: &mut [rhetsim_cpu_riscv::RiscvCpu],
+    interactive: bool,
+) -> IdleOutcome {
+    if cpus
+        .iter_mut()
+        .any(|cpu| !cpu.is_halted() && cpu.wake_from_wfi())
+    {
+        return IdleOutcome::Woke;
+    }
+
+    let delta = next_idle_delta(clint, cpus);
+    let advance = match delta {
+        Some(delta) if delta > 0 => delta.min(if interactive {
+            IDLE_SLICE_TICKS
+        } else {
+            IDLE_BATCH_JUMP
+        }),
+        // No timer: keep the guest clock and input polling moving.
+        None if interactive => IDLE_SLICE_TICKS,
+        _ => 0,
+    };
+
+    if advance > 0 {
+        if interactive {
+            let seconds = advance as f64 / TIMEBASE_HZ as f64;
+            std::thread::sleep(Duration::from_secs_f64(seconds));
+        }
+        clint.tick(advance);
+        for cpu in cpus.iter_mut() {
+            if !cpu.is_halted() {
+                cpu.advance_idle_time(advance);
+            }
+        }
+        if cpus
+            .iter_mut()
+            .any(|cpu| !cpu.is_halted() && cpu.wake_from_wfi())
+        {
+            return IdleOutcome::Woke;
+        }
+    }
+
+    match delta {
+        Some(delta) if delta > advance => IdleOutcome::Continue,
+        None if interactive => IdleOutcome::Continue,
+        _ => IdleOutcome::NoSource,
+    }
+}
 
 pub(crate) fn boot_riscv_linux(
     manifest: &Manifest,
@@ -547,6 +658,9 @@ pub(crate) fn boot_riscv_linux(
 
     let batch = 10_000u64;
     let mut total_steps = 0u64;
+    let mut idle_ticks = 0u64;
+    let mut idle_rounds = 0u64;
+    let mut next_progress = 10_000_000u64;
     let mut all_output = Vec::new();
     let mut idle_batches = 0u32;
     let mut last_uart_len = 0usize;
@@ -555,12 +669,61 @@ pub(crate) fn boot_riscv_linux(
         && total_steps < max_steps
         && !stop.load(Ordering::Relaxed)
     {
-        clint.tick(batch);
-
-        for cpu in cpus.iter_mut() {
-            cpu.exec(batch).unwrap();
+        // Parked harts must not execute the guest idle loop. When every
+        // non-halted hart is parked, advance virtual time to the next timer
+        // deadline (paced to real time interactively) or wait for input.
+        let all_idle = cpus
+            .iter()
+            .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
+        let mut tick_time = true;
+        if all_idle {
+            let mtime_before = clint.mtime();
+            let outcome = idle_wait(&clint, &mut cpus, interactive);
+            idle_ticks += clint.mtime() - mtime_before;
+            match outcome {
+                IdleOutcome::Woke => {
+                    // idle_wait advanced time to the wake event (or an
+                    // external IRQ woke a hart); do not tick again or a newly
+                    // armed timer deadline could be skipped into the past.
+                    tick_time = false;
+                }
+                IdleOutcome::Continue => {
+                    idle_rounds += 1;
+                    if !interactive && idle_rounds > IDLE_BATCH_ROUNDS {
+                        warn!(target: "boot", "all harts idle with no reachable timer; stopping");
+                        break;
+                    }
+                    continue;
+                }
+                IdleOutcome::NoSource => {
+                    // WFI is architecturally allowed to be a NOP.
+                    for cpu in cpus.iter_mut() {
+                        cpu.resume_from_wfi();
+                    }
+                }
+            }
         }
-        total_steps += batch * num_harts as u64;
+
+        if tick_time {
+            clint.tick(batch);
+            for cpu in cpus.iter_mut() {
+                if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
+                    // Time passes for a parked hart; its timer may now fire.
+                    cpu.advance_idle_time(batch);
+                    cpu.wake_from_wfi();
+                }
+            }
+        }
+
+        let mut iter_steps = 0u64;
+        for cpu in cpus.iter_mut() {
+            if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
+                continue;
+            }
+            iter_steps += cpu.exec(batch).unwrap();
+        }
+        total_steps += iter_steps;
+        idle_rounds = 0;
 
         if !interactive {
             let out = uart.take_output();
@@ -584,15 +747,20 @@ pub(crate) fn boot_riscv_linux(
         }
 
         if !interactive {
-            if total_steps.is_multiple_of(10_000_000) {
-                let cpu0 = &cpus[0];
+            if total_steps >= next_progress {
+                let cpu0 = &mut cpus[0];
+                cpu0.sync_interrupts();
                 debug!(target: "boot", steps = total_steps, harts = num_harts,
                     pc = format_args!("0x{:X}", cpu0.pc()),
                     mode = cpu0.priv_mode(), uart_bytes = all_output.len(),
                     mip = format_args!("0x{:X}", cpu0.csr().mip),
                     mie = format_args!("0x{:X}", cpu0.csr().mie),
+                    mideleg = format_args!("0x{:X}", cpu0.csr().mideleg),
                     mcause = format_args!("0x{:X}", cpu0.csr().mcause),
                     mtime = clint.mtime(),
+                    time = cpu0.time(),
+                    sstc = cpu0.csr().sstc_active,
+                    stimecmp = format_args!("0x{:X}", cpu0.csr().stimecmp),
                     timer_pending = clint.timer_pending(0),
                     "progress");
                 if let Some(cpu1) = cpus.get(1) {
@@ -601,6 +769,7 @@ pub(crate) fn boot_riscv_linux(
                         hart1_mip = format_args!("0x{:X}", cpu1.csr().mip),
                         "hart1");
                 }
+                next_progress += 10_000_000;
             }
 
             if num_harts == 1
@@ -610,7 +779,7 @@ pub(crate) fn boot_riscv_linux(
             {
                 idle_batches += 1;
                 if idle_batches > 100 {
-                    warn!(target: "boot", "CPU idle in M-mode for {}K steps, stopping.", idle_batches * 10);
+                    warn!(target: "boot", "CPU idle in M-mode for 100 idle polls, stopping.");
                     break;
                 }
             } else {
@@ -626,7 +795,7 @@ pub(crate) fn boot_riscv_linux(
     }
 
     if interactive {
-        info!(target: "boot", "Exited ({} steps, {} harts)", total_steps, num_harts);
+        info!(target: "boot", "Exited ({} steps, {} harts, {} idle ticks)", total_steps, num_harts, idle_ticks);
     } else {
         if let Some(mut writer) = console_out.take() {
             let _ = writer.flush();
@@ -636,6 +805,7 @@ pub(crate) fn boot_riscv_linux(
         }
 
         info!(target: "boot", steps = total_steps, harts = num_harts,
+            idle_ticks = idle_ticks,
             halted = cpus.iter().all(|c| c.is_halted()),
             pc = format_args!("0x{:X}", cpus[0].pc()), mode = cpus[0].priv_mode(),
             "simulation finished");
