@@ -23,17 +23,35 @@ const TX_QUEUE: u16 = 1;
 const INPUT_LIMIT: usize = 64 * 1024;
 
 /// Host input queued for the guest receive queue.
+///
+/// The queue and its stdin reader can outlive one VM, so a reboot loop can
+/// replace the kicker with the new vCPU threads.
 pub struct ConsoleInput {
     bytes: Mutex<VecDeque<u8>>,
-    kicker: Arc<dyn RxKicker>,
+    kicker: Mutex<Option<Arc<dyn RxKicker>>>,
 }
 
 impl ConsoleInput {
-    pub fn new(kicker: Arc<dyn RxKicker>) -> Self {
+    pub fn new() -> Self {
         Self {
             bytes: Mutex::new(VecDeque::new()),
-            kicker,
+            kicker: Mutex::new(None),
         }
+    }
+
+    pub fn with_kicker(kicker: Arc<dyn RxKicker>) -> Self {
+        let input = Self::new();
+        input.set_kicker(kicker);
+        input
+    }
+
+    /// Replace the vCPU wake-up callback (for example after a guest reboot).
+    pub fn set_kicker(&self, kicker: Arc<dyn RxKicker>) {
+        let mut current = self
+            .kicker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *current = Some(kicker);
     }
 
     /// Queue bytes and wake a vCPU so receive buffers are processed.
@@ -42,7 +60,14 @@ impl ConsoleInput {
         let room = INPUT_LIMIT.saturating_sub(bytes.len());
         bytes.extend(data.iter().take(room).copied());
         drop(bytes);
-        self.kicker.kick();
+        let kicker = self
+            .kicker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(kicker) = kicker {
+            kicker.kick();
+        }
     }
 
     fn take(&self, target: &mut [u8]) -> usize {
@@ -52,6 +77,12 @@ impl ConsoleInput {
             *destination = byte;
         }
         count
+    }
+}
+
+impl Default for ConsoleInput {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -86,11 +117,16 @@ impl VirtioConsole {
 
     /// Console with host stdin as input; guest output goes to stdout.
     pub fn with_stdin(kicker: Arc<dyn RxKicker>) -> Self {
-        let input = Arc::new(ConsoleInput::new(kicker));
+        let input = Arc::new(ConsoleInput::with_kicker(kicker));
         let stdin = spawn_stdin(Arc::clone(&input));
         let mut console = Self::with_input(input, Box::new(std::io::stdout()));
         console._stdin = Some(stdin);
         console
+    }
+
+    /// Console over a caller-owned stdin queue; guest output goes to stdout.
+    pub fn with_shared_stdin(input: Arc<ConsoleInput>) -> Self {
+        Self::with_input(input, Box::new(std::io::stdout()))
     }
 
     pub fn with_output(output: Box<dyn Write + Send>) -> Self {
@@ -312,9 +348,9 @@ mod tests {
     #[test]
     fn receive_delivers_host_input() {
         let kicks = Arc::new(AtomicUsize::new(0));
-        let input = Arc::new(ConsoleInput::new(Arc::new(CountingKicker(Arc::clone(
-            &kicks,
-        )))));
+        let input = Arc::new(ConsoleInput::with_kicker(Arc::new(CountingKicker(
+            Arc::clone(&kicks),
+        ))));
         let mut console =
             VirtioConsole::with_input(Arc::clone(&input), Box::new(SharedSink::default()));
         let mem = TestMem::new(0x2000);
@@ -328,9 +364,9 @@ mod tests {
 
     #[test]
     fn receive_spans_descriptors() {
-        let input = Arc::new(ConsoleInput::new(Arc::new(CountingKicker(Arc::new(
-            AtomicUsize::new(0),
-        )))));
+        let input = Arc::new(ConsoleInput::with_kicker(Arc::new(CountingKicker(
+            Arc::new(AtomicUsize::new(0)),
+        ))));
         let mut console =
             VirtioConsole::with_input(Arc::clone(&input), Box::new(SharedSink::default()));
         let mem = TestMem::new(0x3000);
