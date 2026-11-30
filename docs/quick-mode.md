@@ -67,8 +67,14 @@ printed manifest (`--print-manifest`) can be booted in manifest mode.
 
 - Presets use the reference virt board device map; `k230` and `visionfive2` are
   SoC compositions, not full board models yet.
-- `-smp` must match the guest kernel's `CONFIG_NR_CPUS`; the provided kernel
-  boots two harts.
+- `-smp` must not exceed the guest kernel's `CONFIG_NR_CPUS`; the stock
+  dev-platform kernel boots two harts. `scripts/build-smp-kernel.sh` in
+  rhetsim-dev-platform builds a shared `CONFIG_NR_CPUS=8` variant for the
+  4/8-hart quick-mode boot tests and benchmark.
+- Manifest-mode boots now reject a DTB that describes fewer CPUs than the
+  manifest harts (quick mode already requires an external DTB's CPU count to
+  equal `-smp`); this prevents silently bringing up fewer Linux harts than the
+  simulator runs.
 - Quick mode covers DRAM, CLINT, PLIC and UART. PCIe, virtio, reset/power buses
   and heterogeneous topologies use manifest mode.
 
