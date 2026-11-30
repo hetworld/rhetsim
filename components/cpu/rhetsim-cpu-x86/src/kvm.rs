@@ -4,16 +4,24 @@
 //! interpreter, guest code runs on the host's hardware virtualization engine.
 //! The initial version is deliberately small:
 //!
-//! * one vCPU, started in 16-bit real mode or 32-bit protected mode;
+//! * one vCPU, started in 16-bit real mode, 32-bit protected mode or 64-bit
+//!   long mode;
 //! * one guest-memory slot backed by a page-aligned host buffer;
 //! * port I/O exits are routed back to the host (COM1 is captured);
 //! * MMIO exits are routed to an optional `MemBus`;
-//! * interrupts are not delivered yet.
+//! * an optional in-kernel irqchip (PIC/IOAPIC/LAPIC) with MSI and GSI
+//!   injection.
+//!
+//! With an in-kernel irqchip a guest `hlt` parks in the kernel until an
+//! interrupt arrives instead of returning `KVM_EXIT_HLT`, so guests that need
+//! to stop should use an I/O exit port.
 //!
 //! The real-mode entry point matches where an x86 boot loader starts, so the
 //! same lifecycle can grow into the Linux bzImage boot path later.
 
-use kvm_bindings::{kvm_segment, kvm_userspace_memory_region, KVM_MAX_CPUID_ENTRIES};
+use kvm_bindings::{
+    kvm_msi, kvm_msr_entry, kvm_segment, kvm_userspace_memory_region, Msrs, KVM_MAX_CPUID_ENTRIES,
+};
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
@@ -37,6 +45,8 @@ pub const COM1_PORT: u16 = 0x3f8;
 pub const GDT_ADDR: u64 = 0x800;
 /// Size of the flat GDT in bytes.
 pub const GDT_SIZE: u64 = 24;
+/// Page tables reserved at the top of guest RAM in long mode (3 pages).
+pub const LONG_MODE_PAGE_TABLES_SIZE: u64 = 3 * PAGE_SIZE as u64;
 /// MemBus initiator id for KVM MMIO accesses.
 const MMIO_INITIATOR: u32 = 0;
 
@@ -55,6 +65,17 @@ pub enum CpuMode {
     Real16,
     /// 32-bit protected mode with flat code/data segments and no paging.
     Protected32,
+    /// 64-bit long mode with identity-mapped 2 MiB pages.
+    Long64,
+}
+
+/// First guest address reserved for long-mode page tables.
+///
+/// The three page-table pages sit at the top of guest RAM, so payloads and
+/// stacks must stay below this address.
+pub fn long_mode_reserved_start(memory_size: usize) -> u64 {
+    let rounded = memory_size.max(PAGE_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    (rounded as u64).saturating_sub(LONG_MODE_PAGE_TABLES_SIZE)
 }
 
 fn kvm_err(context: &str, err: impl std::fmt::Display) -> OmniError {
@@ -162,6 +183,24 @@ fn protected_mode_segment(selector: u16, seg_type: u8) -> kvm_segment {
     }
 }
 
+fn long_mode_segment(selector: u16, seg_type: u8, code: bool) -> kvm_segment {
+    kvm_segment {
+        base: 0,
+        limit: 0xffff_ffff,
+        selector,
+        type_: seg_type,
+        present: 1,
+        dpl: 0,
+        db: if code { 0 } else { 1 },
+        s: 1,
+        l: if code { 1 } else { 0 },
+        g: 1,
+        avl: 0,
+        unusable: 0,
+        padding: 0,
+    }
+}
+
 /// Encode a flat GDT descriptor (base 0, 4 KiB granularity).
 fn gdt_entry(access: u8, flags: u8, limit: u32) -> u64 {
     let limit_low = (limit & 0xffff) as u64;
@@ -200,6 +239,12 @@ pub struct KvmCpu {
     mode: CpuMode,
     /// Optional device bus for MMIO exits.
     bus: Option<Arc<MemBus>>,
+    /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
+    irqchip: bool,
+    /// Treat an I/O write to this port as a guest exit (debug-exit device).
+    io_exit_port: Option<u16>,
+    /// Return from `run` when the guest writes this port, without halting.
+    stop_io_port: Option<u16>,
 }
 
 impl KvmCpu {
@@ -211,11 +256,30 @@ impl KvmCpu {
     /// Create a vCPU with `memory_size` bytes of guest RAM at physical 0,
     /// starting in 16-bit real mode.
     pub fn new(id: &str, memory_size: usize) -> OmniResult<Self> {
-        Self::new_with_mode(id, memory_size, CpuMode::Real16)
+        Self::new_inner(id, memory_size, CpuMode::Real16, false)
     }
 
     /// Create a vCPU with an explicit initial execution mode.
     pub fn new_with_mode(id: &str, memory_size: usize, mode: CpuMode) -> OmniResult<Self> {
+        Self::new_inner(id, memory_size, mode, false)
+    }
+
+    /// Create a vCPU with an in-kernel irqchip (PIC/IOAPIC/LAPIC).
+    ///
+    /// Note that with an in-kernel irqchip a guest `hlt` parks in the kernel
+    /// until an interrupt arrives instead of returning `KVM_EXIT_HLT`; guests
+    /// should terminate through [`set_io_exit_port`](Self::set_io_exit_port)
+    /// or a similar side effect.
+    pub fn new_with_irqchip(id: &str, memory_size: usize, mode: CpuMode) -> OmniResult<Self> {
+        Self::new_inner(id, memory_size, mode, true)
+    }
+
+    fn new_inner(
+        id: &str,
+        memory_size: usize,
+        mode: CpuMode,
+        with_irqchip: bool,
+    ) -> OmniResult<Self> {
         let kvm = Kvm::new().map_err(|e| kvm_err("open /dev/kvm", e))?;
         let vm = kvm.create_vm().map_err(|e| kvm_err("create VM", e))?;
         if kvm.check_extension(Cap::SetTssAddr) {
@@ -240,6 +304,20 @@ impl KvmCpu {
         unsafe { vm.set_user_memory_region(region) }
             .map_err(|e| kvm_err("register guest memory", e))?;
 
+        // The in-kernel irqchip must exist before the first vCPU is created.
+        // It is opt-in because it changes HLT semantics (the vCPU parks in the
+        // kernel waiting for an interrupt instead of exiting to userspace).
+        let irqchip = if with_irqchip {
+            if !kvm.check_extension(Cap::Irqchip) {
+                return Err(OmniError::NotSupported("x86 in-kernel irqchip"));
+            }
+            vm.create_irq_chip()
+                .map_err(|e| kvm_err("create irqchip", e))?;
+            true
+        } else {
+            false
+        };
+
         let vcpu = vm.create_vcpu(0).map_err(|e| kvm_err("create vCPU", e))?;
         let cpuid = kvm
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
@@ -260,6 +338,9 @@ impl KvmCpu {
             console: false,
             mode,
             bus: None,
+            irqchip,
+            io_exit_port: None,
+            stop_io_port: None,
         };
         cpu.reset_hart()?;
         Ok(cpu)
@@ -288,6 +369,139 @@ impl KvmCpu {
         self.bus = Some(bus);
     }
 
+    /// Treat a write to `port` as a guest exit (a minimal debug-exit device).
+    pub fn set_io_exit_port(&mut self, port: u16) {
+        self.io_exit_port = Some(port);
+    }
+
+    /// Return from `run` when the guest writes `port`, without halting.
+    ///
+    /// This gives the caller a synchronization point to inject an interrupt
+    /// while the vCPU is outside `KVM_RUN`, then call `run` again.
+    pub fn set_stop_io_port(&mut self, port: u16) {
+        self.stop_io_port = Some(port);
+    }
+
+    /// Enable the local APIC through `IA32_APIC_BASE`.
+    pub fn enable_lapic(&self) -> OmniResult<()> {
+        if !self.irqchip {
+            return Err(OmniError::NotSupported("x86 in-kernel irqchip"));
+        }
+        const IA32_APIC_BASE: u32 = 0x1b;
+        // APIC base 0xFEE00000, global enable, BSP.
+        const APIC_BASE_ENABLED: u64 = 0xfee0_0900;
+        let msrs = Msrs::from_entries(&[kvm_msr_entry {
+            index: IA32_APIC_BASE,
+            reserved: 0,
+            data: APIC_BASE_ENABLED,
+        }])
+        .map_err(|e| OmniError::Internal(format!("build APIC MSR list: {e}")))?;
+        let written = self
+            .vcpu
+            .set_msrs(&msrs)
+            .map_err(|e| kvm_err("set IA32_APIC_BASE", e))?;
+        if written != 1 {
+            return Err(OmniError::Internal(format!(
+                "KVM wrote {written} of 1 APIC MSR entries"
+            )));
+        }
+
+        // APICBASE.EN alone is not enough: the LAPIC's SVR software-enable bit
+        // (register 0xf0) must be set as well. `kvm_lapic_state.regs` is indexed
+        // by the APIC register offset.
+        let mut sregs = self
+            .vcpu
+            .get_sregs()
+            .map_err(|e| kvm_err("get segment registers", e))?;
+        sregs.apic_base = APIC_BASE_ENABLED;
+        self.vcpu
+            .set_sregs(&sregs)
+            .map_err(|e| kvm_err("set APIC base", e))?;
+
+        let mut lapic = self
+            .vcpu
+            .get_lapic()
+            .map_err(|e| kvm_err("get LAPIC state", e))?;
+        let svr_offset = 0xf0;
+        for (i, byte) in 0x1ffu32.to_le_bytes().iter().enumerate() {
+            lapic.regs[svr_offset + i] = *byte as i8;
+        }
+        self.vcpu
+            .set_lapic(&lapic)
+            .map_err(|e| kvm_err("set LAPIC state", e))?;
+        Ok(())
+    }
+
+    /// Inject an interrupt vector through `KVM_SIGNAL_MSI` (LAPIC required).
+    pub fn inject_interrupt(&self, vector: u8) -> OmniResult<()> {
+        if !self.irqchip {
+            return Err(OmniError::NotSupported("x86 in-kernel irqchip"));
+        }
+        let msi = kvm_msi {
+            address_lo: 0xfee0_0000,
+            address_hi: 0,
+            data: vector as u32,
+            flags: 0,
+            devid: 0,
+            pad: [0; 12],
+        };
+        let _ret = self
+            ._vm
+            .signal_msi(msi)
+            .map_err(|e| kvm_err("signal MSI", e))?;
+        // A positive return means the MSI was posted to the LAPIC but not yet
+        // injected (KVM asks the caller to retry); the next KVM_RUN delivers
+        // it, so there is nothing else to do here.
+        Ok(())
+    }
+
+    /// Assert or deassert a GSI on the in-kernel interrupt controller.
+    pub fn set_irq_line(&self, gsi: u32, level: bool) -> OmniResult<()> {
+        if !self.irqchip {
+            return Err(OmniError::NotSupported("x86 in-kernel irqchip"));
+        }
+        self._vm
+            .set_irq_line(gsi, level)
+            .map_err(|e| kvm_err("set IRQ line", e))
+    }
+
+    /// Read a 32-bit LAPIC register by APIC register offset (debug helper).
+    pub fn lapic_register(&self, offset: usize) -> OmniResult<u32> {
+        if !self.irqchip {
+            return Err(OmniError::NotSupported("x86 in-kernel irqchip"));
+        }
+        let lapic = self
+            .vcpu
+            .get_lapic()
+            .map_err(|e| kvm_err("get LAPIC state", e))?;
+        if offset + 4 > lapic.regs.len() {
+            return Err(OmniError::InvalidConfig(format!(
+                "LAPIC register offset {offset:#x} is out of range"
+            )));
+        }
+        let mut bytes = [0u8; 4];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = lapic.regs[offset + i] as u8;
+        }
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    /// Current guest RFLAGS (debug helper).
+    pub fn rflags(&self) -> OmniResult<u64> {
+        self.vcpu
+            .get_regs()
+            .map(|regs| regs.rflags)
+            .map_err(|e| kvm_err("get general registers", e))
+    }
+
+    /// Current APIC base from the vCPU segment state (debug helper).
+    pub fn apic_base(&self) -> OmniResult<u64> {
+        self.vcpu
+            .get_sregs()
+            .map(|sregs| sregs.apic_base)
+            .map_err(|e| kvm_err("get segment registers", e))
+    }
+
     /// Reset the vCPU into its configured mode at `entry` with `stack`.
     fn reset_hart(&mut self) -> OmniResult<()> {
         self.halted = false;
@@ -295,6 +509,7 @@ impl KvmCpu {
         match self.mode {
             CpuMode::Real16 => self.reset_real16(),
             CpuMode::Protected32 => self.reset_protected32(),
+            CpuMode::Long64 => self.reset_long64(),
         }
     }
 
@@ -354,6 +569,69 @@ impl KvmCpu {
         self.set_flat_regs()
     }
 
+    /// Put the vCPU into 64-bit long mode with an identity-mapped first GiB.
+    fn reset_long64(&mut self) -> OmniResult<()> {
+        let memory_size = self.mem.size() as u64;
+        if memory_size > (1 << 30) {
+            return Err(OmniError::InvalidConfig(
+                "x86 long mode currently identity-maps at most 1 GiB".into(),
+            ));
+        }
+        let table_base = long_mode_reserved_start(self.mem.size());
+        if table_base < 4 * PAGE_SIZE as u64 {
+            return Err(OmniError::InvalidConfig(format!(
+                "guest memory ({memory_size} bytes) is too small for long-mode page tables"
+            )));
+        }
+        let pdpt = table_base + PAGE_SIZE as u64;
+        let pd = table_base + 2 * PAGE_SIZE as u64;
+
+        let mut tables = vec![0u8; LONG_MODE_PAGE_TABLES_SIZE as usize];
+        let put = |tables: &mut [u8], offset: usize, value: u64| {
+            tables[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        // PML4[0] -> PDPT; PDPT[0] -> PD; PD[i] -> i * 2 MiB (2 MiB pages).
+        put(&mut tables, 0, pdpt | 0x3);
+        put(&mut tables, PAGE_SIZE, pd | 0x3);
+        for i in 0..512usize {
+            put(
+                &mut tables,
+                2 * PAGE_SIZE + i * 8,
+                (i as u64 * 0x20_0000) | 0x83,
+            );
+        }
+        self.mem.write(table_base, &tables)?;
+
+        // GDT: null, 64-bit code (selector 0x08), 32-bit data (selector 0x10).
+        let mut gdt = [0u8; 24];
+        gdt[8..16].copy_from_slice(&gdt_entry(0x9b, 0xa, 0x000f_ffff).to_le_bytes());
+        gdt[16..24].copy_from_slice(&gdt_entry(0x93, 0xc, 0x000f_ffff).to_le_bytes());
+        self.mem.write(GDT_ADDR, &gdt)?;
+
+        let mut sregs = self
+            .vcpu
+            .get_sregs()
+            .map_err(|e| kvm_err("get segment registers", e))?;
+        sregs.cs = long_mode_segment(0x8, 0xb, true);
+        sregs.ds = long_mode_segment(0x10, 0x3, false);
+        sregs.es = long_mode_segment(0x10, 0x3, false);
+        sregs.fs = long_mode_segment(0x10, 0x3, false);
+        sregs.gs = long_mode_segment(0x10, 0x3, false);
+        sregs.ss = long_mode_segment(0x10, 0x3, false);
+        sregs.gdt.base = GDT_ADDR;
+        sregs.gdt.limit = 0x17;
+        sregs.cr3 = table_base;
+        sregs.cr4 = 0x20; // CR4.PAE
+        sregs.cr0 |= 1; // set CR0.PE
+        sregs.cr0 |= 1 << 31; // set CR0.PG
+        sregs.efer = 0x100 | 0x400; // EFER.LME | EFER.LMA
+        sregs.cr8 = 0;
+        self.vcpu
+            .set_sregs(&sregs)
+            .map_err(|e| kvm_err("set segment registers", e))?;
+        self.set_flat_regs()
+    }
+
     fn set_flat_regs(&mut self) -> OmniResult<()> {
         let mut regs = self
             .vcpu
@@ -387,6 +665,16 @@ impl KvmCpu {
             let exit = self.vcpu.run().map_err(|e| kvm_err("KVM_RUN", e))?;
             match exit {
                 VcpuExit::IoOut(port, data) => {
+                    if self.stop_io_port == Some(port) {
+                        return Ok(exits);
+                    }
+                    if self.io_exit_port == Some(port) {
+                        self.halted = true;
+                        if self.console {
+                            let _ = std::io::stdout().flush();
+                        }
+                        return Ok(exits);
+                    }
                     if port == COM1_PORT {
                         self.output.extend_from_slice(data);
                         if self.console {

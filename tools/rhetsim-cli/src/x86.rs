@@ -104,6 +104,30 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
                 ));
             }
         }
+        CpuMode::Long64 => {
+            if memory as u64 > 1 << 30 {
+                return Err("x86-kvm long64 identity map supports at most 1 GiB".to_string());
+            }
+            let reserved = rhetsim_cpu_x86::long_mode_reserved_start(memory);
+            if load_addr >= reserved || entry >= reserved || stack >= reserved {
+                return Err(format!(
+                    "x86-kvm long64 addresses must stay below {reserved:#x}; the top of guest memory holds the page tables"
+                ));
+            }
+            if load_end > reserved {
+                return Err(format!(
+                    "payload ({load_addr:#x}..{load_end:#x}) overlaps the long-mode page tables at {reserved:#x}"
+                ));
+            }
+            if load_addr < rhetsim_cpu_x86::GDT_ADDR + rhetsim_cpu_x86::GDT_SIZE
+                && load_end > rhetsim_cpu_x86::GDT_ADDR
+            {
+                return Err(format!(
+                    "payload overlaps the long-mode GDT at {:#x}",
+                    rhetsim_cpu_x86::GDT_ADDR
+                ));
+            }
+        }
     }
 
     let mut cpu = KvmCpu::new_with_mode("cpu0", memory, mode).map_err(|error| error.to_string())?;
@@ -162,8 +186,9 @@ fn parse_mode(args: &[String]) -> Result<CpuMode, String> {
     match value {
         "real16" | "real" => Ok(CpuMode::Real16),
         "protected32" | "prot32" | "p32" => Ok(CpuMode::Protected32),
+        "long64" | "long" | "lm64" => Ok(CpuMode::Long64),
         other => Err(format!(
-            "unknown x86 mode '{other}' (expected real16 or protected32)"
+            "unknown x86 mode '{other}' (expected real16, protected32 or long64)"
         )),
     }
 }

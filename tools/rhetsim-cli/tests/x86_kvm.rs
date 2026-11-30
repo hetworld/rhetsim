@@ -93,6 +93,37 @@ fn quick_mode_runs_protected32_payload() {
 }
 
 #[test]
+fn quick_mode_runs_long64_payload() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM CLI test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("rhetsim-cli-x86-lm64-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let payload_path = dir.join("hello.bin");
+    let marker = b"RHETSIM_X86_LONG64_OK\n";
+    std::fs::write(&payload_path, com1_payload32(marker)).expect("write payload");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+        .arg("-machine")
+        .arg("x86-kvm")
+        .arg("-kernel")
+        .arg(&payload_path)
+        .args(["--mode", "long64", "-nographic"])
+        .output()
+        .expect("run rhetsim-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "rhetsim-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.as_slice(), marker.as_slice());
+}
+
+#[test]
 fn manifest_mode_runs_kvm_unit() {
     if !KvmCpu::available() {
         eprintln!("skipping x86 KVM manifest test: /dev/kvm is unavailable");
@@ -200,6 +231,53 @@ targets = [{ unit = "sram0", base = 0x20000000 }]
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, vec![0x5a]);
+}
+
+#[test]
+fn manifest_mode_runs_long64_unit() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM manifest test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "rhetsim-cli-x86-manifest-lm64-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let marker = b"RHETSIM_X86_MANIFEST_LONG64_OK\n";
+    std::fs::write(dir.join("hello.bin"), com1_payload32(marker)).expect("write payload");
+    std::fs::write(
+        dir.join("platform.toml"),
+        r#"name = "x86-kvm-long64"
+
+[[units]]
+id = "cpu0"
+kind = "rhetsim-cpu-x86"
+backend = "kvm"
+
+[units.config]
+memory_size = 16777216
+payload = "hello.bin"
+mode = "long64"
+console = true
+"#,
+    )
+    .expect("write manifest");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+        .arg(dir.join("platform.toml"))
+        .args(["--time", "1000"])
+        .output()
+        .expect("run rhetsim-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "rhetsim-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.as_slice(), marker.as_slice());
 }
 
 #[test]

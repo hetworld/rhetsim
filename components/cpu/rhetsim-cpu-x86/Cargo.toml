@@ -19,3 +19,7 @@ required-features = ["kvm"]
 [[test]]
 name = "protected_mmio"
 required-features = ["kvm"]
+
+[[test]]
+name = "long_mode_irq"
+required-features = ["kvm"]

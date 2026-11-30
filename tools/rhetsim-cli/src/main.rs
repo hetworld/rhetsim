@@ -162,7 +162,7 @@ fn print_usage() {
     eprintln!("x86 KVM quick mode (-machine x86-kvm):");
     eprintln!("  -kernel <path>       Flat payload (required)");
     eprintln!("  -m <size>            Guest memory size (default: 64M)");
-    eprintln!("  --mode <mode>        real16 (default) or protected32");
+    eprintln!("  --mode <mode>        real16 (default), protected32 or long64");
     eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
     eprintln!("  --entry <hex>        Entry address (default: load address)");
     eprintln!("  --stack <hex>        Real-mode stack pointer (default: 0x8000)");
@@ -1337,11 +1337,12 @@ fn create_unit(
                 Some("protected32") | Some("prot32") | Some("p32") => {
                     rhetsim_cpu_x86::CpuMode::Protected32
                 }
+                Some("long64") | Some("long") | Some("lm64") => rhetsim_cpu_x86::CpuMode::Long64,
                 Some(other) => {
                     return Err(format!(
-                        "x86 CPU '{}': unknown mode '{other}' (expected real16 or protected32)",
-                        desc.id
-                    ))
+                    "x86 CPU '{}': unknown mode '{other}' (expected real16, protected32 or long64)",
+                    desc.id
+                ))
                 }
             };
             let load_end = load_addr
@@ -1381,6 +1382,36 @@ fn create_unit(
                     {
                         return Err(format!(
                             "x86 CPU '{}': payload overlaps the protected-mode GDT at {:#x}",
+                            desc.id,
+                            rhetsim_cpu_x86::GDT_ADDR
+                        ));
+                    }
+                }
+                rhetsim_cpu_x86::CpuMode::Long64 => {
+                    if memory_size as u64 > 1 << 30 {
+                        return Err(format!(
+                            "x86 CPU '{}': long64 identity map supports at most 1 GiB",
+                            desc.id
+                        ));
+                    }
+                    let reserved = rhetsim_cpu_x86::long_mode_reserved_start(memory_size);
+                    if load_addr >= reserved || entry >= reserved || stack >= reserved {
+                        return Err(format!(
+                            "x86 CPU '{}': addresses must stay below {reserved:#x}; the top of guest memory holds the long-mode page tables",
+                            desc.id
+                        ));
+                    }
+                    if load_end > reserved {
+                        return Err(format!(
+                            "x86 CPU '{}': payload overlaps the long-mode page tables at {reserved:#x}",
+                            desc.id
+                        ));
+                    }
+                    if load_addr < rhetsim_cpu_x86::GDT_ADDR + rhetsim_cpu_x86::GDT_SIZE
+                        && load_end > rhetsim_cpu_x86::GDT_ADDR
+                    {
+                        return Err(format!(
+                            "x86 CPU '{}': payload overlaps the long-mode GDT at {:#x}",
                             desc.id,
                             rhetsim_cpu_x86::GDT_ADDR
                         ));
