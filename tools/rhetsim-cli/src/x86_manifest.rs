@@ -125,9 +125,7 @@ fn create_bzimage(
 
     if let Some(path) = config_str(&desc.config, &["virtio_blk", "disk"]) {
         let path = resolve(manifest_dir, path);
-        let disk = std::fs::read(&path)
-            .map_err(|error| format!("read virtio-blk image '{}': {error}", path.display()))?;
-        cpu.add_virtio_blk(disk)
+        cpu.add_virtio_blk_file(&path)
             .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
     }
     let net_setting = config_str(&desc.config, &["virtio_net"]);

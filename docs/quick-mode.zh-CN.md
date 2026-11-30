@@ -103,9 +103,11 @@ rhetsim-cli -machine x86-kvm -kernel payload.bin --mode real16 -nographic
   irqchip 和 PIT 启动。
 - `--boot-timeout <秒>` 限制 SMP 启动时长（默认 120s）；通过 ACPI S5 关机的
   客户机会提前结束。
-- `--virtio-blk <镜像>` 通过现代 virtio-pci 挂载原始磁盘镜像；
-  `--virtio-net` 挂载 virtio-net 网卡。`--net-backend null`（默认）丢弃
-  全部报文，`loopback` 把发送的帧回送到 RX 队列，
+- `--virtio-blk <镜像>` 通过现代 virtio-pci 挂载原始磁盘镜像（非空、大小为
+  512 字节的整数倍），客户机写入会持久化回文件。ext4 rootfs 镜像可无需
+  initrd 直接启动：`-append "... root=/dev/vda rw rootwait rootfstype=ext4
+  init=/init"`。`--virtio-net` 挂载 virtio-net 网卡。`--net-backend null`
+  （默认）丢弃全部报文，`loopback` 把发送的帧回送到 RX 队列，
   `socket-connect:HOST:PORT` / `socket-listen:HOST:PORT` 通过 TCP 交换
   32 位长度前缀的以太网帧，`tap[:NAME]` 使用 Linux TAP 设备（需要
   `CAP_NET_ADMIN`）。
@@ -139,14 +141,14 @@ console = true
 当前模型覆盖 COM1（16550 + IRQ4）、内核内 PIC/IOAPIC/LAPIC 和 PIT、ACPI
 PM timer/SMI_CMD、S5 关机以及 FADT 复位寄存器（0xCF9）。PCI host bridge
 使用传统 0xCF8/0xCFC 配置机制，挂载现代 virtio-pci（MSI-X）设备：基于宿主
-内存原始镜像的 virtio-blk，以及支持 12 字节 virtio-net 头、TX 聚合和 RX
-投递的 virtio-net。网卡后端按设备选择：`null` 丢弃报文，`loopback` 把发送
-帧回送到 RX 队列，`socket-*` 通过 TCP 交换长度前缀帧，`tap[:NAME]` 桥接到
-Linux TAP 接口（接口需外部配置，创建需要 `CAP_NET_ADMIN`）。socket/TAP
-读线程会唤醒 vCPU，客户机空闲时也能收到 RX 报文。磁盘镜像加载到宿主内存，
-客户机写入不会回写到文件。没有 ECAM、64 位 BAR、PCI 热插拔、HPET 或块设备
-rootfs；客户机请求重启时会结束本次运行，不会重新引导。`/dev/kvm` 不可用时
-x86 KVM 测试会自动跳过。
+文件的 virtio-blk（写入持久化，支持 VIRTIO_BLK_F_FLUSH），以及支持 12 字节
+virtio-net 头、TX 聚合和 RX 投递的 virtio-net。网卡后端按设备选择：`null`
+丢弃报文，`loopback` 把发送帧回送到 RX 队列，`socket-*` 通过 TCP 交换长度
+前缀帧，`tap[:NAME]` 桥接到 Linux TAP 接口（接口需外部配置，创建需要
+`CAP_NET_ADMIN`）。socket/TAP 读线程会唤醒 vCPU，客户机空闲时也能收到 RX
+报文。原始镜像就地读写，`/dev/vda` 上的 ext4 rootfs 写入可跨多次运行保留。
+没有 ECAM、64 位 BAR、PCI 热插拔、HPET 或 qcow2；客户机请求重启时会结束
+本次运行，不会重新引导。`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
 
 ## 限制
 
@@ -159,9 +161,10 @@ x86 KVM 测试会自动跳过。
   拓扑请使用 manifest 模式。
 - x86 KVM 需要宿主机 `/dev/kvm`；当前建模 COM1、传统 PIC/IOAPIC/PIT、ACPI
   以及 CF8/CFC PCI host bridge 和 MSI-X virtio 设备，不支持 ECAM、64 位
-  BAR、热插拔、HPET 或块设备 rootfs。ACPI 重启请求会结束本次运行，而不是
-  重新启动客户机。virtio-net 支持 null、loopback、TCP socket 和 TAP 后端；
-  TAP 需要 `CAP_NET_ADMIN`，socket 后端没有认证，也不支持 QEMU vnet 头。
+  BAR、热插拔或 HPET。原始 ext4 镜像可作为 rootfs；不支持 qcow2。ACPI 重启
+  请求会结束本次运行，而不是重新启动客户机。virtio-net 支持 null、loopback、
+  TCP socket 和 TAP 后端；TAP 需要 `CAP_NET_ADMIN`，socket 后端没有认证，
+  也不支持 QEMU vnet 头。
 
 ## 实现位置
 

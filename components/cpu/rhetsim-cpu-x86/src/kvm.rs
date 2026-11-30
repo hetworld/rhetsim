@@ -37,6 +37,7 @@ use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -922,18 +923,22 @@ impl KvmCpu {
 
     /// Attach a virtio-blk device backed by a raw disk image in host memory.
     pub fn add_virtio_blk(&mut self, disk: Vec<u8>) -> OmniResult<()> {
+        self.attach_virtio_blk(VirtioBlk::new(disk))
+    }
+
+    /// Attach a virtio-blk device backed by a raw image file (persistent writes).
+    pub fn add_virtio_blk_file(&mut self, path: &Path) -> OmniResult<()> {
+        self.attach_virtio_blk(VirtioBlk::from_path(path)?)
+    }
+
+    fn attach_virtio_blk(&mut self, blk: VirtioBlk) -> OmniResult<()> {
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
         });
         let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
         let bdf = bus.next_bdf();
-        bus.add_device(Box::new(VirtioPci::new(
-            bdf,
-            Box::new(VirtioBlk::new(disk)),
-            mem,
-            msi,
-        )));
+        bus.add_device(Box::new(VirtioPci::new(bdf, Box::new(blk), mem, msi)));
         Ok(())
     }
 
