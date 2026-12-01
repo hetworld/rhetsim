@@ -21,9 +21,25 @@ pub(crate) const SHARED_DRAM_OFFSET: u64 = SHARED_WINDOW_BASE - INNER_DRAM_BASE;
 pub(crate) const DOORBELL_BASE: u64 = 0x9100_0000;
 pub(crate) const DOORBELL_SIZE: u64 = 0x1000;
 
+/// Inner PLIC used only for queue/legacy doorbell wakeups.
+pub(crate) const PLIC_BASE: u64 = 0x9200_0000;
+pub(crate) const PLIC_SIZE: u64 = 0x40_0000;
+pub(crate) const PLIC_SOURCES: usize = 8;
+pub(crate) const PLIC_CONTEXTS: usize = 8;
+pub(crate) const PLIC_QUEUE_SOURCE: u32 = 1;
+pub(crate) const PLIC_LEGACY_SOURCE: u32 = 5;
+
+/// Inner doorbell-page offsets used by the firmware.
+pub(crate) const INNER_DOORBELL_RING_MSI: u64 = 0x00;
+pub(crate) const INNER_DOORBELL_COMPLETION_MSI: u64 = 0x04;
+pub(crate) const INNER_DOORBELL_HOST_VALUE: u64 = 0x08;
+pub(crate) const INNER_DOORBELL_QUEUE_ACK: u64 = 0x20;
+pub(crate) const INNER_DOORBELL_LEGACY_ACK: u64 = 0x30;
+
 pub(crate) const MAGIC: u32 = 0x5253_4f43; // "RSOC"
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 pub(crate) const DONE_MAGIC: u64 = 0x5253_4f44; // "RSOD"
+pub(crate) const FEATURES_INNER_JOB: u32 = 1 << 6;
 pub(crate) const HOST_DOORBELL_OFFSET: u64 = 0x08;
 pub(crate) const REQ_HEAD_OFFSET: u64 = 0x30;
 pub(crate) const REQ_TAIL_OFFSET: u64 = 0x34;
@@ -35,7 +51,7 @@ pub(crate) const CMP_ENTRY_BYTES: u64 = 16;
 pub(crate) const STATUS_OFFSET: u64 = 0x0c;
 pub(crate) const HART_COUNT_OFFSET: u64 = 0x10;
 pub(crate) const FEATURES_OFFSET: u64 = 0x14;
-pub(crate) const FEATURES: u32 = 0x3f;
+pub(crate) const FEATURES: u32 = 0x3f | FEATURES_INNER_JOB;
 
 pub(crate) const MSIX_TABLE_OFFSET: u64 = 0x800;
 pub(crate) const MSIX_PBA_OFFSET: u64 = 0x900;
@@ -72,8 +88,8 @@ pub(crate) const DMA_FLAG_COMPLETION_MSIX: u32 = 0x4;
 pub(crate) const DMA_FLAG_ASYNC: u32 = 0x8;
 pub(crate) const DMA_MAX_IN_FLIGHT: u32 = 1;
 
-/// DMA-safe inner range starts at the shared window: the low 1 MiB holds the
-/// firmware code and the `sp = 0x80ff_f000` stack.
+/// DMA-safe inner range starts at the shared window; firmware code and the
+/// four per-hart stacks live in the low 1 MiB.
 pub(crate) const DMA_INNER_BASE: u64 = SHARED_WINDOW_BASE;
 pub(crate) const DMA_INNER_SIZE: u32 = (INNER_DRAM_SIZE as u64 - SHARED_DRAM_OFFSET) as u32; // 15 MiB
 pub(crate) const DMA_CHUNK_BYTES: usize = 64 * 1024;
@@ -94,6 +110,47 @@ pub(crate) const DMA_STATUS_CODE_SHIFT: u32 = 16;
 
 pub(crate) const DMA_OP_COPY_H2D: u32 = 0;
 pub(crate) const DMA_OP_COPY_D2H: u32 = 1;
+
+// ── Inner job queue block ──────────────────────────────────────────────
+
+pub(crate) const JOB_ID_OFFSET: u64 = 0x150;
+pub(crate) const JOB_VERSION_OFFSET: u64 = 0x154;
+pub(crate) const JOB_CAPS_OFFSET: u64 = 0x158;
+pub(crate) const JOB_QUEUE_BASE_OFFSET: u64 = 0x160;
+pub(crate) const JOB_QUEUE_SIZE_OFFSET: u64 = 0x168;
+pub(crate) const JOB_QUEUE_COUNT_OFFSET: u64 = 0x16c;
+pub(crate) const JOB_DOORBELL_OFFSET: u64 = 0x170;
+pub(crate) const JOB_REG_END: u64 = 0x180;
+
+pub(crate) const JOB_ID: u32 = 0x4a4f_4231; // "JOB1"
+pub(crate) const JOB_VERSION: u32 = 1;
+pub(crate) const JOB_OP_CHECKSUM64: u32 = 1;
+pub(crate) const JOB_OP_COPY64: u32 = 2;
+pub(crate) const JOB_CAP_CHECKSUM64: u32 = 1 << 0;
+pub(crate) const JOB_CAP_COPY64: u32 = 1 << 1;
+
+pub(crate) const JOB_QUEUE_OFFSET: u64 = 0x8_0000;
+pub(crate) const JOB_QUEUE_STRIDE: u64 = 0x800;
+pub(crate) const JOB_QUEUE_COUNT: usize = 4;
+pub(crate) const JOB_QUEUE_ENTRIES: u32 = 16;
+pub(crate) const JOB_DESC_BYTES: u64 = 64;
+pub(crate) const JOB_CMP_BYTES: u64 = 32;
+pub(crate) const JOB_QUEUE_BYTES: u64 = JOB_QUEUE_STRIDE * JOB_QUEUE_COUNT as u64;
+pub(crate) const JOB_QUEUE_BASE: u64 = SHARED_WINDOW_BASE + JOB_QUEUE_OFFSET;
+pub(crate) const JOB_QUEUE_END: u64 = JOB_QUEUE_BASE + JOB_QUEUE_BYTES;
+pub(crate) const JOB_QUEUE_TAIL_OFFSET: u64 = 0x00;
+pub(crate) const JOB_QUEUE_HEAD_OFFSET: u64 = 0x04;
+pub(crate) const JOB_QUEUE_CMP_TAIL_OFFSET: u64 = 0x08;
+pub(crate) const JOB_QUEUE_DESC_OFFSET: u64 = 0x40;
+pub(crate) const JOB_QUEUE_CMP_OFFSET: u64 = 0x440;
+
+/// DMA and COPY destinations must not overlap these metadata pages.
+pub(crate) const RESERVED_HEAD_END: u64 = SHARED_WINDOW_BASE + 0x1000;
+
+pub(crate) const JOB_CAPS: u64 = (JOB_CAP_CHECKSUM64 | JOB_CAP_COPY64) as u64
+    | ((JOB_QUEUE_COUNT as u64) << 8)
+    | ((JOB_QUEUE_ENTRIES as u64) << 16)
+    | (JOB_DESC_BYTES << 24);
 
 pub(crate) const WHITELIST_OFFSET: u64 = 0x200;
 pub(crate) const WHITELIST_SLOTS: usize = 64;

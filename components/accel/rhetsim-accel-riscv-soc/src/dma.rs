@@ -120,6 +120,19 @@ fn whitelisted(state: &State, addr: u64, len: u64, flag: u32) -> bool {
     })
 }
 
+fn overlaps(addr: u64, end: u64, base: u64, limit: u64) -> bool {
+    addr < limit && base < end
+}
+
+/// Inner metadata (legacy ring page and job queues) is not DMA-writable.
+fn inner_reserved(addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return true;
+    };
+    overlaps(addr, end, SHARED_WINDOW_BASE, RESERVED_HEAD_END)
+        || overlaps(addr, end, JOB_QUEUE_BASE, JOB_QUEUE_END)
+}
+
 fn fail(regs: &mut DmaRegs, code: u32, err_addr: u64) {
     regs.status = status_value(code);
     regs.seq = regs.seq.wrapping_add(1);
@@ -192,7 +205,8 @@ impl DmaContext {
                     if host_end <= self.guest_size
                         && whitelisted(&guard, host_addr, len, required)
                         && inner_addr >= DMA_INNER_BASE
-                        && inner_end <= DMA_INNER_BASE + u64::from(DMA_INNER_SIZE) =>
+                        && inner_end <= DMA_INNER_BASE + u64::from(DMA_INNER_SIZE)
+                        && !inner_reserved(inner_addr, len) =>
                 {
                     None
                 }
@@ -203,6 +217,7 @@ impl DmaContext {
                         Some((STATUS_ENOREG, host_addr))
                     } else if inner_addr < DMA_INNER_BASE
                         || inner_end > DMA_INNER_BASE + u64::from(DMA_INNER_SIZE)
+                        || inner_reserved(inner_addr, len)
                     {
                         Some((STATUS_ERANGE, inner_addr))
                     } else {

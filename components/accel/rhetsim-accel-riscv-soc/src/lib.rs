@@ -2,37 +2,35 @@
 //!
 //! The outer x86 guest sees a PCIe function with a 1 MiB 64-bit BAR:
 //!
-//! - BAR + 0x0000: control registers (magic, version, host doorbell, status,
-//!   hart count);
-//! - BAR + 0x0800: one MSI-X table entry, BAR + 0x0900: the PBA;
+//! - BAR + 0x0000: control, DMA and inner-job queue registers;
+//! - BAR + 0x0800: two MSI-X table entries, BAR + 0x0900: the PBA;
 //! - BAR + 0x1000: a shared-memory window into the inner SoC's DRAM.
 //!
 //! The inner SoC is independent of the outer machine: four RV64 harts share
-//! 16 MiB of DRAM at 0x8000_0000, the shared window lives at 0x8010_0000 and
-//! a doorbell page at 0x9100_0000. The firmware (see `firmware/hetero.c` and
-//! `firmware/start.S`, built with `riscv64-linux-gnu-gcc -march=rv64ima
-//! -mabi=lp64 -nostdlib`) makes every hart publish a slot, lets hart 0
-//! publish the DONE magic and then run a mailbox service: host requests in a
-//! 16-entry request ring are executed (op 1 = `a + b`, op 2 = the sum of `b`
-//! u64 words at shared-window byte offset `a`) and answered in a completion
-//! ring, the host doorbell value is echoed back to the shared window, and
-//! each batch rings the host through MSI-X.
+//! 16 MiB of DRAM at 0x8000_0000, the shared window lives at 0x8010_0000, a
+//! doorbell page at 0x9100_0000 and a PLIC at 0x9200_0000. The firmware (see
+//! `firmware/hetero.c` and `firmware/start.S`) publishes four hart slots and
+//! runs one job worker per hart plus the legacy mailbox ring on hart 0:
 //!
-//! The outer guest talks to the SoC entirely through the BAR: it reads the
-//! shared window, writes the host doorbell register and (with a future
-//! driver) enables MSI-X for completion interrupts.
+//! - queue 0-3 descriptors live in the shared window; hart h drains queue h;
+//! - the host rings a queue through a BAR doorbell, which raises PLIC source
+//!   h+1; hart 0 also handles the legacy request/completion ring through
+//!   source 5 and echoes the host doorbell value;
+//! - job completions and DMA completions share MSI-X vector 1.
 
 use rhetsim_bus_pci::{PciConfig, PciFunction};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::irq::MsiSender;
+use rhetsim_core::irq::{IrqSink, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
-use rhetsim_cpu_riscv::{RiscvCpu, RiscvCpuType};
+use rhetsim_cpu_riscv::{RiscvCpu, RiscvCpuType, RiscvIrqLine};
+use rhetsim_intc_plic::{Plic, PlicContextLine};
 use rhetsim_mem_dram::Dram;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 mod dma;
 mod msix;
@@ -52,41 +50,11 @@ pub struct RiscvSocOptions {
 
 /// The bare-metal firmware built from `firmware/hetero.c`.
 ///
-/// It runs at 0x8000_0000 with the hart ID in a0 and:
-/// - stores 1 in `shared + 0x10 + 8 * hart`;
-/// - hart 0 waits for the other three slots, stores DONE_MAGIC at
-///   `shared + 0`, then loops: echoes the host doorbell to `shared + 8`,
-///   processes request-ring entries (`shared + 0x40`, 32-byte
-///   {op, a, b, pad}) into the completion ring (`shared + 0x240`, 16-byte
-///   {result, status}), advances `shared + 0x30`/`shared + 0x3c` and rings.
-const FIRMWARE: [u8; 416] = [
-    0x37, 0x11, 0x08, 0x00, 0x1b, 0x01, 0xf1, 0xff, 0x13, 0x11, 0xc1, 0x00, 0x6f, 0x00, 0x40, 0x00,
-    0x93, 0x06, 0x05, 0x00, 0x37, 0x17, 0x80, 0x00, 0x93, 0x87, 0x26, 0x00, 0x93, 0x97, 0x37, 0x00,
-    0x13, 0x17, 0x87, 0x00, 0xb3, 0x87, 0xe7, 0x00, 0x13, 0x06, 0x10, 0x00, 0x23, 0xb0, 0xc7, 0x00,
-    0x63, 0x8c, 0x06, 0x00, 0x73, 0x00, 0x50, 0x10, 0x73, 0x00, 0x50, 0x10, 0x6f, 0xf0, 0x9f, 0xff,
-    0x83, 0x37, 0x07, 0x02, 0x63, 0x9c, 0x07, 0x00, 0x83, 0x37, 0x87, 0x01, 0xe3, 0x9a, 0x07, 0xfe,
-    0x83, 0x37, 0x87, 0x01, 0xe3, 0x8a, 0x07, 0xfe, 0x6f, 0xf0, 0x9f, 0xfe, 0x83, 0x37, 0x87, 0x02,
-    0xe3, 0x84, 0x07, 0xfe, 0xb7, 0x57, 0x53, 0x52, 0x93, 0x87, 0x47, 0xf4, 0x37, 0x13, 0x80, 0x00,
-    0x13, 0x0f, 0x10, 0x09, 0x13, 0x13, 0x83, 0x00, 0x23, 0x30, 0xf7, 0x00, 0x13, 0x1f, 0x8f, 0x01,
-    0x93, 0x07, 0x10, 0x00, 0x23, 0x30, 0xff, 0x00, 0x13, 0x06, 0x00, 0x00, 0x93, 0x07, 0x00, 0x00,
-    0x13, 0x0e, 0x10, 0x00, 0x13, 0x08, 0x03, 0x04, 0x93, 0x0f, 0x20, 0x00, 0xb7, 0xf2, 0x0f, 0x00,
-    0x93, 0x0e, 0x03, 0x24, 0x6f, 0x00, 0x80, 0x04, 0x63, 0x8a, 0xf5, 0x0b, 0x13, 0x07, 0x00, 0x00,
-    0x93, 0x05, 0x10, 0x00, 0x93, 0x96, 0x47, 0x00, 0x93, 0x87, 0x06, 0x00, 0x93, 0x87, 0x87, 0x00,
-    0xb3, 0x86, 0xd6, 0x01, 0x23, 0xb0, 0xe6, 0x00, 0xb3, 0x87, 0xd7, 0x01, 0x23, 0xb0, 0xb7, 0x00,
-    0x1b, 0x06, 0x16, 0x00, 0x63, 0x1a, 0xc5, 0x02, 0x23, 0x28, 0xa3, 0x02, 0x23, 0x2e, 0xa3, 0x02,
-    0x23, 0x30, 0xcf, 0x01, 0x13, 0x06, 0x05, 0x00, 0x93, 0x87, 0x08, 0x00, 0x83, 0x38, 0x8f, 0x00,
-    0x63, 0x86, 0x17, 0x01, 0x23, 0x34, 0x13, 0x01, 0x23, 0x30, 0xcf, 0x01, 0x83, 0x27, 0x43, 0x03,
-    0x1b, 0x85, 0x07, 0x00, 0xe3, 0x00, 0xf6, 0xfe, 0x93, 0x77, 0xf6, 0x00, 0x1b, 0x97, 0x27, 0x00,
-    0x9b, 0x06, 0x17, 0x00, 0x1b, 0x07, 0x27, 0x00, 0x93, 0x96, 0x06, 0x02, 0x13, 0x17, 0x07, 0x02,
-    0x93, 0x95, 0x57, 0x00, 0x93, 0xd6, 0x06, 0x02, 0x13, 0x57, 0x07, 0x02, 0xb3, 0x85, 0x05, 0x01,
-    0x93, 0x96, 0x36, 0x00, 0x13, 0x17, 0x37, 0x00, 0x83, 0xb5, 0x05, 0x00, 0xb3, 0x86, 0x06, 0x01,
-    0x33, 0x07, 0x07, 0x01, 0x83, 0xb6, 0x06, 0x00, 0x03, 0x37, 0x07, 0x00, 0xe3, 0x9e, 0xc5, 0xf5,
-    0x33, 0x07, 0xd7, 0x00, 0x93, 0x05, 0x00, 0x00, 0x6f, 0xf0, 0xdf, 0xf5, 0x63, 0xe8, 0xd2, 0x00,
-    0xb3, 0x83, 0xd2, 0x40, 0x93, 0xd3, 0x33, 0x00, 0x63, 0xf6, 0xe3, 0x00, 0x13, 0x07, 0x00, 0x00,
-    0x6f, 0xf0, 0x5f, 0xf4, 0xb3, 0x86, 0x66, 0x00, 0x63, 0x00, 0x07, 0x02, 0x13, 0x17, 0x37, 0x00,
-    0xb3, 0x03, 0xd7, 0x00, 0x13, 0x07, 0x00, 0x00, 0x83, 0xb5, 0x06, 0x00, 0x93, 0x86, 0x86, 0x00,
-    0x33, 0x07, 0xb7, 0x00, 0xe3, 0x9a, 0xd3, 0xfe, 0x93, 0x05, 0x00, 0x00, 0x6f, 0xf0, 0x9f, 0xf1,
-];
+/// It runs at 0x8000_0000 with the hart ID in a0. Every hart initializes its
+/// job queue and PLIC context, publishes `shared + 0x10 + 8 * hart`, and then
+/// drains its queue; hart 0 waits for the other three slots, stores
+/// DONE_MAGIC at `shared + 0`, and also services the legacy mailbox ring.
+const FIRMWARE: &[u8] = include_bytes!("../firmware/hetero.bin");
 
 pub(crate) struct State {
     pub(crate) config: PciConfig,
@@ -103,6 +71,7 @@ pub struct RiscvSocDevice {
     bdf: (u8, u8, u8),
     state: Arc<Mutex<State>>,
     dram: Arc<Dram>,
+    plic: Arc<Plic>,
     stop: Arc<AtomicBool>,
     dma: Arc<DmaContext>,
     workers: Vec<JoinHandle<()>>,
@@ -156,8 +125,14 @@ impl RiscvSocDevice {
             INNER_DRAM_SIZE,
             INNER_DRAM_BASE,
         ));
-        dram.write_bulk(0, &FIRMWARE)?;
+        dram.write_bulk(0, FIRMWARE)?;
 
+        let plic = Arc::new(Plic::new(
+            "riscv-soc-plic",
+            PLIC_SOURCES,
+            PLIC_CONTEXTS,
+            PLIC_BASE,
+        ));
         let mut bus = MemBus::new("riscv-soc-bus");
         bus.map(
             Arc::clone(&dram) as Arc<dyn MemTarget>,
@@ -166,8 +141,15 @@ impl RiscvSocDevice {
             None,
         )?;
         bus.map(
+            Arc::clone(&plic) as Arc<dyn MemTarget>,
+            PLIC_BASE,
+            MemAttrs::rw(),
+            None,
+        )?;
+        bus.map(
             Arc::new(DoorbellTarget {
                 state: Arc::clone(&state),
+                plic: Arc::clone(&plic),
             }) as Arc<dyn MemTarget>,
             DOORBELL_BASE,
             MemAttrs::rw(),
@@ -187,13 +169,15 @@ impl RiscvSocDevice {
         workers.push(dma.spawn());
         for hart in 0..HART_COUNT {
             let bus = Arc::clone(&bus);
+            let plic = Arc::clone(&plic);
             let stop = Arc::clone(&stop);
-            workers.push(thread::spawn(move || hart_loop(bus, hart, stop)));
+            workers.push(thread::spawn(move || hart_loop(bus, plic, hart, stop)));
         }
         Ok(Self {
             bdf,
             state,
             dram,
+            plic,
             stop,
             dma,
             workers,
@@ -227,6 +211,24 @@ impl RiscvSocDevice {
                 }
                 FEATURES_OFFSET..=0x17 => FEATURES.to_le_bytes()[(at - FEATURES_OFFSET) as usize],
                 at if (DMA_ID_OFFSET..DMA_REG_END).contains(&at) => state.dma.read_byte(at),
+                at if (JOB_ID_OFFSET..JOB_VERSION_OFFSET).contains(&at) => {
+                    JOB_ID.to_le_bytes()[(at - JOB_ID_OFFSET) as usize]
+                }
+                at if (JOB_VERSION_OFFSET..JOB_CAPS_OFFSET).contains(&at) => {
+                    JOB_VERSION.to_le_bytes()[(at - JOB_VERSION_OFFSET) as usize]
+                }
+                at if (JOB_CAPS_OFFSET..JOB_QUEUE_BASE_OFFSET).contains(&at) => {
+                    JOB_CAPS.to_le_bytes()[(at - JOB_CAPS_OFFSET) as usize]
+                }
+                at if (JOB_QUEUE_BASE_OFFSET..JOB_QUEUE_SIZE_OFFSET).contains(&at) => {
+                    JOB_QUEUE_BASE.to_le_bytes()[(at - JOB_QUEUE_BASE_OFFSET) as usize]
+                }
+                at if (JOB_QUEUE_SIZE_OFFSET..JOB_QUEUE_COUNT_OFFSET).contains(&at) => {
+                    (JOB_QUEUE_BYTES as u32).to_le_bytes()[(at - JOB_QUEUE_SIZE_OFFSET) as usize]
+                }
+                at if (JOB_QUEUE_COUNT_OFFSET..JOB_DOORBELL_OFFSET).contains(&at) => {
+                    (JOB_QUEUE_COUNT as u32).to_le_bytes()[(at - JOB_QUEUE_COUNT_OFFSET) as usize]
+                }
                 at if (WHITELIST_OFFSET..WHITELIST_END).contains(&at) => {
                     state.whitelist[(at - WHITELIST_OFFSET) as usize]
                 }
@@ -244,11 +246,17 @@ impl RiscvSocDevice {
     }
 
     fn control_write(&self, offset: u64, data: &[u8]) {
+        if (JOB_DOORBELL_OFFSET..JOB_REG_END).contains(&offset) {
+            self.raise_job_doorbells(offset, data);
+            return;
+        }
         let mut start_dma = false;
+        let mut raise_legacy = false;
         let mut flush = false;
         if let Ok(mut state) = self.state.lock() {
             if offset == HOST_DOORBELL_OFFSET && data.len() >= 4 {
                 state.host_doorbell = u32::from_le_bytes(data[..4].try_into().unwrap());
+                raise_legacy = true;
             } else if (DMA_ID_OFFSET..DMA_REG_END).contains(&offset) {
                 start_dma = state.dma.write_bytes(offset, data);
             } else if offset >= WHITELIST_OFFSET && offset + data.len() as u64 <= WHITELIST_END {
@@ -265,8 +273,31 @@ impl RiscvSocDevice {
         if start_dma {
             self.dma.start();
         }
+        if raise_legacy {
+            let _ = self.plic.raise(PLIC_LEGACY_SOURCE);
+        }
         if flush {
             msix::flush_pending(&self.state);
+        }
+    }
+
+    /// A 4-byte write of 1 raises one queue source. The guest driver uses
+    /// this after publishing the queue tail; other sizes/values are ignored.
+    fn raise_job_doorbells(&self, offset: u64, data: &[u8]) {
+        let mut index = 0usize;
+        while index + 4 <= data.len() {
+            let at = offset + index as u64;
+            if at.is_multiple_of(4)
+                && (JOB_DOORBELL_OFFSET..JOB_REG_END).contains(&at)
+                && at + 4 <= JOB_REG_END
+            {
+                let value = u32::from_le_bytes(data[index..index + 4].try_into().unwrap());
+                let queue = ((at - JOB_DOORBELL_OFFSET) / 4) as usize;
+                if value != 0 && queue < JOB_QUEUE_COUNT {
+                    let _ = self.plic.raise(PLIC_QUEUE_SOURCE + queue as u32);
+                }
+            }
+            index += 4;
         }
     }
 }
@@ -351,9 +382,11 @@ impl Drop for RiscvSocDevice {
 }
 
 /// Inside the SoC, the doorbell page: reads return the host doorbell value,
-/// a write to offset 0 rings the host through MSI-X.
+/// writes at +0/+4 ring the ring/completion MSI-X vectors, and queue/legacy
+/// ack writes lower the corresponding PLIC source.
 struct DoorbellTarget {
     state: Arc<Mutex<State>>,
+    plic: Arc<Plic>,
 }
 
 impl MemTarget for DoorbellTarget {
@@ -370,7 +403,7 @@ impl MemTarget for DoorbellTarget {
     }
 
     fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
-        if offset == 8 {
+        if offset == INNER_DOORBELL_HOST_VALUE {
             let state = self
                 .state
                 .lock()
@@ -382,8 +415,20 @@ impl MemTarget for DoorbellTarget {
     }
 
     fn write(&self, offset: u64, _size: MemAccessSize, _val: u64) -> OmniResult<()> {
-        if offset == 0 {
-            msix::queue_msi(&self.state, 0);
+        match offset {
+            INNER_DOORBELL_RING_MSI => msix::queue_msi(&self.state, 0),
+            INNER_DOORBELL_COMPLETION_MSI => msix::queue_msi(&self.state, 1),
+            INNER_DOORBELL_LEGACY_ACK => {
+                let _ = self.plic.lower(PLIC_LEGACY_SOURCE);
+            }
+            at if (INNER_DOORBELL_QUEUE_ACK
+                ..INNER_DOORBELL_QUEUE_ACK + JOB_QUEUE_COUNT as u64 * 4)
+                .contains(&at) =>
+            {
+                let queue = ((at - INNER_DOORBELL_QUEUE_ACK) / 4) as u32;
+                let _ = self.plic.lower(PLIC_QUEUE_SOURCE + queue);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -398,7 +443,7 @@ fn size_mask(size: MemAccessSize) -> u64 {
     }
 }
 
-fn hart_loop(bus: Arc<MemBus>, hart: usize, stop: Arc<AtomicBool>) {
+fn hart_loop(bus: Arc<MemBus>, plic: Arc<Plic>, hart: usize, stop: Arc<AtomicBool>) {
     let mut cpu = RiscvCpu::with_bus_type(
         &format!("riscv-soc-hart{hart}"),
         bus,
@@ -408,7 +453,15 @@ fn hart_loop(bus: Arc<MemBus>, hart: usize, stop: Arc<AtomicBool>) {
     cpu.set_hartid(hart as u64);
     cpu.set_reg(10, hart as u64); // a0: hart ID for the firmware
     cpu.set_pc(INNER_DRAM_BASE);
+    cpu.set_irq_line(
+        RiscvIrqLine::MExt,
+        Arc::new(PlicContextLine::new(plic, hart * 2)),
+    );
     while !stop.load(Ordering::Relaxed) && !cpu.is_halted() {
+        if cpu.is_waiting_for_interrupt() && !cpu.wake_from_wfi() {
+            thread::sleep(Duration::from_micros(50));
+            continue;
+        }
         if cpu.exec(1_000_000).is_err() {
             if std::env::var_os("RHETSIM_HETERO_DEBUG").is_some() {
                 eprintln!("riscv-soc hart {hart} stopped at pc=0x{:x}", cpu.pc());
@@ -683,6 +736,96 @@ mod tests {
         read_u64(device, MSIX_PBA_OFFSET)
     }
 
+    fn wait_for_done(device: &mut RiscvSocDevice) {
+        wait_until(|| read_u64(device, WINDOW_OFFSET) == DONE_MAGIC);
+    }
+
+    fn queue_offset(queue: usize, field: u64) -> u64 {
+        WINDOW_OFFSET + JOB_QUEUE_OFFSET + queue as u64 * JOB_QUEUE_STRIDE + field
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_queue_job(
+        device: &mut RiscvSocDevice,
+        queue: usize,
+        slot: u32,
+        op: u32,
+        src: u64,
+        dst: u64,
+        len: u64,
+        cookie: u64,
+    ) {
+        let base = queue_offset(
+            queue,
+            JOB_QUEUE_DESC_OFFSET + u64::from(slot & 15) * JOB_DESC_BYTES,
+        );
+        let words = [src, dst, len, cookie, u64::from(op), 0, 0, 0];
+        for (index, word) in words.iter().enumerate() {
+            write_mmio(device, base + index as u64 * 8, &word.to_le_bytes());
+        }
+    }
+
+    fn publish_queue(device: &mut RiscvSocDevice, queue: usize, tail: u32) {
+        write_mmio(
+            device,
+            queue_offset(queue, JOB_QUEUE_TAIL_OFFSET),
+            &tail.to_le_bytes(),
+        );
+        write_mmio(
+            device,
+            JOB_DOORBELL_OFFSET + queue as u64 * 4,
+            &1u32.to_le_bytes(),
+        );
+    }
+
+    fn read_completion(
+        device: &mut RiscvSocDevice,
+        queue: usize,
+        slot: u32,
+    ) -> (u64, u64, u64, u32, u32) {
+        let mut raw = [0u8; 32];
+        assert!(device.mmio_read(
+            queue_offset(
+                queue,
+                JOB_QUEUE_CMP_OFFSET + u64::from(slot & 15) * JOB_CMP_BYTES,
+            ),
+            &mut raw,
+        ));
+        let cookie = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let result = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let status = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let packed = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+        (cookie, result, status, packed as u32, (packed >> 32) as u32)
+    }
+
+    fn wait_queue_completion(device: &mut RiscvSocDevice, queue: usize, target: u32) {
+        wait_until(|| read_u32(device, queue_offset(queue, JOB_QUEUE_CMP_TAIL_OFFSET)) >= target);
+    }
+
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    fn sum_words(data: &[u8]) -> u64 {
+        data.chunks_exact(8).fold(0u64, |sum, word| {
+            sum.wrapping_add(u64::from_le_bytes(word.try_into().unwrap()))
+        })
+    }
+
+    fn submit_inner(
+        device: &mut RiscvSocDevice,
+        queue: usize,
+        op: u32,
+        src: u64,
+        dst: u64,
+        len: u64,
+        cookie: u64,
+    ) -> (u64, u64, u64, u32, u32) {
+        let tail = read_u32(device, queue_offset(queue, JOB_QUEUE_TAIL_OFFSET));
+        let cmp = read_u32(device, queue_offset(queue, JOB_QUEUE_CMP_TAIL_OFFSET));
+        write_queue_job(device, queue, tail, op, src, dst, len, cookie);
+        publish_queue(device, queue, tail + 1);
+        wait_queue_completion(device, queue, cmp + 1);
+        read_completion(device, queue, cmp)
+    }
+
     #[test]
     fn dma_registers_and_msix_layout() {
         let recorder = Arc::new(Recorder::default());
@@ -703,6 +846,18 @@ mod tests {
         );
         assert_eq!(read_u64(&mut device, DMA_INNER_BASE_OFFSET), DMA_INNER_BASE);
         assert_eq!(read_u32(&mut device, DMA_INNER_SIZE_OFFSET), DMA_INNER_SIZE);
+        assert_eq!(read_u32(&mut device, JOB_ID_OFFSET), JOB_ID);
+        assert_eq!(read_u32(&mut device, JOB_VERSION_OFFSET), JOB_VERSION);
+        assert_eq!(read_u64(&mut device, JOB_CAPS_OFFSET), JOB_CAPS);
+        assert_eq!(read_u64(&mut device, JOB_QUEUE_BASE_OFFSET), JOB_QUEUE_BASE);
+        assert_eq!(
+            read_u32(&mut device, JOB_QUEUE_SIZE_OFFSET),
+            JOB_QUEUE_BYTES as u32
+        );
+        assert_eq!(
+            read_u32(&mut device, JOB_QUEUE_COUNT_OFFSET),
+            JOB_QUEUE_COUNT as u32
+        );
         assert_eq!(
             device.config_read(0x42, 2) as u16 & 0x7ff,
             MSIX_TABLE_SIZE_FIELD
@@ -882,6 +1037,23 @@ mod tests {
                 DMA_OP_COPY_H2D,
                 STATUS_ERANGE,
             ),
+            // Legacy metadata page.
+            (0x1000, DMA_INNER_BASE, 16, DMA_OP_COPY_H2D, STATUS_ERANGE),
+            // Inner job queue block.
+            (
+                0x1000,
+                JOB_QUEUE_BASE,
+                0x1000,
+                DMA_OP_COPY_H2D,
+                STATUS_ERANGE,
+            ),
+            (
+                0x1000,
+                JOB_QUEUE_BASE - 8,
+                16,
+                DMA_OP_COPY_H2D,
+                STATUS_ERANGE,
+            ),
             // Host address overflow.
             (u64::MAX, safe_inner, 16, DMA_OP_COPY_H2D, STATUS_ERANGE),
         ];
@@ -961,5 +1133,108 @@ mod tests {
         let desc = sent.iter().find(|desc| desc.vector == 1).unwrap();
         assert_eq!(desc.addr, 0xFEE0_1000);
         assert_eq!(desc.data, 0x43);
+    }
+
+    #[test]
+    fn inner_jobs_run_on_four_queues() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 5), recorder.clone()).unwrap();
+        wait_for_done(&mut device);
+
+        program_msix(&mut device, 0, 0xFEE0_0000, 0x42, false);
+        program_msix(&mut device, 1, 0xFEE0_1000, 0x43, false);
+        enable_msix(&mut device);
+
+        let len = 0x4000usize;
+        let data: Vec<u8> = (0..len * HART_COUNT)
+            .map(|index| (index.wrapping_mul(7) + 3) as u8)
+            .collect();
+        assert!(device.mmio_write(WINDOW_OFFSET + 0x1_0000, &data));
+
+        for queue in 0..HART_COUNT {
+            let src = DMA_INNER_BASE + 0x1_0000 + queue as u64 * len as u64;
+            write_queue_job(
+                &mut device,
+                queue,
+                0,
+                JOB_OP_CHECKSUM64,
+                src,
+                0,
+                len as u64,
+                0x100 + queue as u64,
+            );
+            publish_queue(&mut device, queue, 1);
+        }
+
+        let mut workers = 0u32;
+        for queue in 0..HART_COUNT {
+            wait_queue_completion(&mut device, queue, 1);
+            let (cookie, result, status, worker, seq) = read_completion(&mut device, queue, 0);
+            assert_eq!(cookie, 0x100 + queue as u64);
+            assert_eq!(status, u64::from(STATUS_OK));
+            assert_eq!(result, sum_words(&data[queue * len..(queue + 1) * len]));
+            assert_eq!(worker, queue as u32);
+            assert_eq!(seq, 0);
+            workers |= 1 << worker;
+        }
+        assert_eq!(workers, 0xf);
+        wait_until(|| vector_count(&recorder, 1) >= 1);
+
+        let copy_len = 0x1000u64;
+        let copy_dst = DMA_INNER_BASE + 0x6_0000;
+        let (_, _, status, worker, _) = submit_inner(
+            &mut device,
+            0,
+            JOB_OP_COPY64,
+            DMA_INNER_BASE + 0x1_0000,
+            copy_dst,
+            copy_len,
+            0x200,
+        );
+        assert_eq!(status, u64::from(STATUS_OK));
+        assert_eq!(worker, 0);
+
+        let mut copied = vec![0u8; copy_len as usize];
+        assert!(device.mmio_read(WINDOW_OFFSET + 0x6_0000, &mut copied));
+        assert_eq!(copied, data[..copy_len as usize]);
+    }
+
+    #[test]
+    fn inner_jobs_validate_descriptors() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 6), recorder).unwrap();
+        wait_for_done(&mut device);
+
+        let safe = DMA_INNER_BASE + 0x1_0000;
+        let cases = [
+            (9, safe, 0, 0x1000, STATUS_EOPNOTSUPP),
+            (JOB_OP_CHECKSUM64, safe, 0, 0, STATUS_EINVAL),
+            (JOB_OP_CHECKSUM64, safe, 0, 4, STATUS_EINVAL),
+            (
+                JOB_OP_CHECKSUM64,
+                DMA_INNER_BASE - 8,
+                0,
+                0x1000,
+                STATUS_ERANGE,
+            ),
+            (JOB_OP_COPY64, safe, JOB_QUEUE_BASE, 0x1000, STATUS_ERANGE),
+            (JOB_OP_COPY64, safe, JOB_QUEUE_BASE - 8, 16, STATUS_ERANGE),
+        ];
+
+        for (index, (op, src, dst, len, code)) in cases.iter().enumerate() {
+            let (_, result, status, worker, seq) =
+                submit_inner(&mut device, 0, *op, *src, *dst, *len, index as u64);
+            assert_eq!(result, 0);
+            assert_eq!(status, u64::from(*code), "case {index}");
+            assert_eq!(worker, 0);
+            assert_eq!(seq, index as u32);
+        }
+
+        let word = 0x1122_3344_5566_7788u64;
+        write_mmio(&mut device, WINDOW_OFFSET + 0x1_0000, &word.to_le_bytes());
+        let (_, result, status, _, _) =
+            submit_inner(&mut device, 0, JOB_OP_CHECKSUM64, safe, 0, 8, 0x99);
+        assert_eq!(status, u64::from(STATUS_OK));
+        assert_eq!(result, word);
     }
 }

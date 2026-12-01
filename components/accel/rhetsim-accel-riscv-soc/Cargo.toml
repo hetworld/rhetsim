@@ -7,4 +7,5 @@ edition = "2021"
 rhetsim-core = { workspace = true }
 rhetsim-bus-pci = { path = "../../bus/rhetsim-bus-pci" }
 rhetsim-cpu-riscv = { path = "../../cpu/rhetsim-cpu-riscv" }
+rhetsim-intc-plic = { path = "../../intc/rhetsim-intc-plic" }
 rhetsim-mem-dram = { path = "../../memory/rhetsim-mem-dram" }

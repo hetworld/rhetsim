@@ -592,6 +592,7 @@ dependencies = [
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-cpu-riscv",
+ "rhetsim-intc-plic",
  "rhetsim-mem-dram",
 ]
 
