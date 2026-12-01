@@ -2217,6 +2217,10 @@ impl RawTermGuard {
             libc::tcgetattr(libc::STDIN_FILENO, &mut orig);
             let mut raw = orig;
             libc::cfmakeraw(&mut raw);
+            // Keep output newline translation: cfmakeraw() clears OPOST, which
+            // would make every simulator log and guest "\n" continue at the
+            // previous column instead of returning to the left margin.
+            raw.c_oflag |= libc::OPOST | libc::ONLCR;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
             Self { orig }
         }
