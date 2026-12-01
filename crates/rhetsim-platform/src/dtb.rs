@@ -14,6 +14,13 @@ use thiserror::Error;
 /// First virtio-mmio window; PLIC source 1 and up (the UART owns source 10).
 const VIRTIO_MMIO_BASE: u64 = 0x1000_1000;
 const VIRTIO_MMIO_SIZE: u64 = 0x1000;
+/// QEMU virt SiFive test finisher; the syscon poweroff/reboot consumers point
+/// their regmap at this node. OpenSBI's generic platform binds them for SBI
+/// system reset, which Linux uses for poweroff and reboot.
+const SIFIVE_TEST_BASE: u64 = 0x10_0000;
+const SIFIVE_TEST_SIZE: u64 = 0x1000;
+const SIFIVE_TEST_POWEROFF: u32 = 0x5555;
+const SIFIVE_TEST_REBOOT: u32 = 0x7777;
 
 #[derive(Debug, Error)]
 pub enum DtbError {
@@ -292,6 +299,33 @@ impl<'a> DtbBuilder<'a> {
         }
 
         root.add_child(soc);
+
+        let test_phandle = alloc_phandle()?;
+        let mut test = Node::new(format!("test@{SIFIVE_TEST_BASE:x}"));
+        test.set_property(Property::strings(
+            "compatible",
+            &["sifive,test1", "sifive,test0", "syscon"],
+        ));
+        test.set_property(Property::cells(
+            "reg",
+            &reg_cells(SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE),
+        ));
+        test.set_property(Property::cells("phandle", &[test_phandle]));
+        root.add_child(test);
+
+        let mut poweroff = Node::new("poweroff");
+        poweroff.set_property(Property::string("compatible", "syscon-poweroff"));
+        poweroff.set_property(Property::cells("regmap", &[test_phandle]));
+        poweroff.set_property(Property::cells("offset", &[0]));
+        poweroff.set_property(Property::cells("value", &[SIFIVE_TEST_POWEROFF]));
+        root.add_child(poweroff);
+
+        let mut reboot = Node::new("reboot");
+        reboot.set_property(Property::string("compatible", "syscon-reboot"));
+        reboot.set_property(Property::cells("regmap", &[test_phandle]));
+        reboot.set_property(Property::cells("offset", &[0]));
+        reboot.set_property(Property::cells("value", &[SIFIVE_TEST_REBOOT]));
+        root.add_child(reboot);
 
         Ok(Fdt { root })
     }
@@ -620,6 +654,41 @@ mod tests {
         let plic = fdt.find("/soc/interrupt-controller@c000000").expect("plic");
         let phandle = plic.cells("phandle").expect("plic phandle")[0];
         assert_eq!(node.cells("interrupt-parent"), Some(vec![phandle]));
+    }
+
+    #[test]
+    fn emits_syscon_reset_nodes() {
+        let fdt = build("riscv-virt-advanced.toml");
+        let test = fdt.find("/test@100000").expect("test finisher node");
+        assert_eq!(
+            test.property("compatible")
+                .and_then(|property| property.as_strings()),
+            Some(vec!["sifive,test1", "sifive,test0", "syscon"])
+        );
+        assert_eq!(test.cells("reg"), Some(vec![0, 0x10_0000, 0, 0x1000]));
+        let phandle = test.cells("phandle").expect("test phandle")[0];
+
+        let poweroff = fdt.find("/poweroff").expect("poweroff node");
+        assert_eq!(
+            poweroff
+                .property("compatible")
+                .and_then(|property| property.as_strings()),
+            Some(vec!["syscon-poweroff"])
+        );
+        assert_eq!(poweroff.cells("regmap"), Some(vec![phandle]));
+        assert_eq!(poweroff.cells("offset"), Some(vec![0]));
+        assert_eq!(poweroff.cells("value"), Some(vec![0x5555]));
+
+        let reboot = fdt.find("/reboot").expect("reboot node");
+        assert_eq!(
+            reboot
+                .property("compatible")
+                .and_then(|property| property.as_strings()),
+            Some(vec!["syscon-reboot"])
+        );
+        assert_eq!(reboot.cells("regmap"), Some(vec![phandle]));
+        assert_eq!(reboot.cells("offset"), Some(vec![0]));
+        assert_eq!(reboot.cells("value"), Some(vec![0x7777]));
     }
 
     #[test]
