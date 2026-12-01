@@ -239,13 +239,15 @@ impl Qcow2Disk {
             .checked_mul(512)
             .ok_or_else(|| invalid("qcow2 compressed size overflow"))?;
         let offset = entry & offset_mask;
-        let end = offset
-            .checked_add(csize)
-            .ok_or_else(|| invalid("qcow2 compressed offset overflow"))?;
-        if end > self.file_len {
+        if offset >= self.file_len {
             return Err(invalid("qcow2 compressed cluster lies outside the image"));
         }
-        let mut compressed = vec![0u8; csize as usize];
+        // The entry's sector count is the allocated size, rounded up to a
+        // 512-byte sector. The final compressed cluster may end before the
+        // padded size, so read only the bytes actually present in the file;
+        // the DEFLATE stream itself still has to fit.
+        let available = (self.file_len - offset).min(csize);
+        let mut compressed = vec![0u8; available as usize];
         self.file
             .read_exact_at(&mut compressed, offset)
             .map_err(|error| {
@@ -650,6 +652,41 @@ mod tests {
         disk.read_at(256, &mut cross).unwrap();
         assert!(cross[..256].iter().all(|byte| *byte == 0xab));
         assert!(cross[256..].iter().all(|byte| *byte == 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompresses_a_tail_cluster_padded_past_the_file_end() {
+        let dir = temp_dir("compressed-tail");
+        let path = dir.join("tail.qcow2");
+        let mut image = vec![0u8; 4 * 512];
+        image[0..4].copy_from_slice(&QCOW2_MAGIC.to_be_bytes());
+        image[4..8].copy_from_slice(&3u32.to_be_bytes());
+        image[20..24].copy_from_slice(&9u32.to_be_bytes());
+        image[24..32].copy_from_slice(&2048u64.to_be_bytes());
+        image[36..40].copy_from_slice(&1u32.to_be_bytes());
+        image[40..48].copy_from_slice(&512u64.to_be_bytes());
+        image[100..104].copy_from_slice(&(HEADER_V3_LEN as u32).to_be_bytes());
+        image[512..520].copy_from_slice(&(1024u64 | (1 << 63)).to_be_bytes());
+
+        let mut compressed = Vec::new();
+        {
+            let mut encoder = DeflateEncoder::new(&mut compressed, Compression::default());
+            encoder.write_all(&[0xcd; 512]).unwrap();
+            encoder.finish().unwrap();
+        }
+        // One allocated sector at 1600 bytes would end at 2112, past the
+        // 2048-byte file; only the actual DEFLATE stream is present.
+        let offset = 1600u64;
+        assert!(offset + compressed.len() as u64 <= image.len() as u64);
+        image[offset as usize..offset as usize + compressed.len()].copy_from_slice(&compressed);
+        image[1024..1032].copy_from_slice(&(offset | QCOW_OFLAG_COMPRESSED).to_be_bytes());
+        fs::write(&path, &image).unwrap();
+
+        let mut disk = Qcow2Disk::open(&path).unwrap();
+        let mut buf = vec![0u8; 512];
+        disk.read_at(0, &mut buf).unwrap();
+        assert!(buf.iter().all(|byte| *byte == 0xcd));
         let _ = fs::remove_dir_all(&dir);
     }
 
