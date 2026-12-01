@@ -19,6 +19,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
+      # libslirp-sys panics in its build script when pkg-config cannot find
+      # slirp; GitHub-hosted runners do not install the development package.
+      - name: Install libslirp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libslirp-dev libglib2.0-dev pkg-config
+
       - name: Format check
         run: cargo fmt --all -- --check
 
