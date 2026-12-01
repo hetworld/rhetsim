@@ -20,6 +20,7 @@ use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
 use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
+use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
 use rhetsim_runtime::scheduler::Scheduler;
 use rhetsim_virtio::{VirtioMmio, VIRTIO_MMIO_SIZE};
 use rhetsim_virtio_blk::VirtioBlk;
@@ -125,6 +126,9 @@ fn print_usage() {
     eprintln!("  --time <ns>     Simulation duration in nanoseconds (default: 10000)");
     eprintln!("  --quantum <ns>  Scheduler quantum in nanoseconds (default: 1000000)");
     eprintln!("  --steps <n>     Max instruction steps for boot mode (default: 100000000)");
+    eprintln!(
+        "  --max-reboots <n>  Reboot the guest up to N times on a SiFive test reset (default: 0)"
+    );
     eprintln!("  --firmware <path>  Override firmware binary path");
     eprintln!("  --kernel <path>    Override kernel image path");
     eprintln!("  --initrd <path>    Override initrd/initramfs path");
@@ -861,151 +865,12 @@ pub(crate) fn boot_riscv_linux(
         Some(dtb_harts) => info!(target: "boot", "  HARTs   {} (DTB {})", num_harts, dtb_harts),
         None => info!(target: "boot", "  HARTs   {}", num_harts),
     }
+    info!(target: "boot", "  TEST    @ 0x{:08X}  (poweroff/reboot)", SIFIVE_TEST_BASE);
 
-    let dram = Arc::new(rhetsim_mem_dram::Dram::with_base(
-        &dram_desc.id,
-        dram_size,
-        dram_base,
-    ));
-    let clint = Arc::new(rhetsim_intc_clint::Clint::new(
-        &clint_desc.id,
-        clint_harts,
-        clint_base,
-    ));
-    let plic = Arc::new(rhetsim_intc_plic::Plic::new(
-        &plic_desc.id,
-        plic_sources,
-        plic_contexts,
-        plic_base,
-    ));
-    let uart = Arc::new(rhetsim_io_uart::Uart::new("uart0"));
+    let max_reboots = parse_opt(args, "--max-reboots", 0);
 
-    let uart_base = find_target_base(manifest, "uart0").unwrap_or(0x1000_0000);
-
-    let mut bus = MemBus::new("sys-bus");
-    bus.map(
-        dram.clone() as Arc<dyn MemTarget>,
-        dram_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-    bus.map(
-        clint.clone() as Arc<dyn MemTarget>,
-        clint_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-    bus.map(
-        plic.clone() as Arc<dyn MemTarget>,
-        plic_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-    bus.map(
-        uart.clone() as Arc<dyn MemTarget>,
-        uart_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-
-    for device in &devices {
-        let backend = match VirtioBlk::from_path(Path::new(&device.disk)) {
-            Ok(backend) => backend,
-            Err(err) => {
-                error!(
-                    target: "boot",
-                    "cannot open virtio-blk disk '{}': {err}", device.disk
-                );
-                std::process::exit(1);
-            }
-        };
-        let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
-        let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, device.irq);
-        let mmio = Arc::new(VirtioMmio::new(
-            device.base,
-            device.size,
-            Box::new(backend),
-            guest_mem,
-            irq,
-        ));
-        bus.map(
-            mmio as Arc<dyn MemTarget>,
-            device.base,
-            MemAttrs::rw(),
-            None,
-        )
-        .unwrap();
-        info!(
-            target: "boot",
-            "  virtio-blk @ 0x{:08X} (IRQ {}) <- {}",
-            device.base, device.irq, device.disk
-        );
-    }
-    let bus = Arc::new(bus);
-
-    // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
-    // M-mode output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
-    uart.set_irq_line(IrqLine::new(
-        plic.clone() as Arc<dyn IrqSink>,
-        UART_PLIC_IRQ,
-    ));
-
-    let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);
-    for (hart, desc) in cpu_descs.iter().enumerate() {
-        let hart_mem_base = cfg_u64(&desc.config, "mem_base", dram_base);
-        let cpu_type = match cfg_riscv_cpu_type(&desc.config) {
-            Ok(cpu_type) => cpu_type,
-            Err(err) => {
-                error!(target: "boot", "{}", err);
-                std::process::exit(1);
-            }
-        };
-        let mut cpu = rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
-            &desc.id,
-            bus.clone(),
-            hart_mem_base,
-            cpu_type,
-        );
-        let time_clint = clint.clone();
-        cpu.set_time_source(Arc::new(move || time_clint.mtime()));
-        cpu.set_hartid(hart as u64);
-        cpu.set_irq_line(
-            RiscvIrqLine::MTimer,
-            Arc::new(ClintLine::new(clint.clone(), hart, true)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::MSoft,
-            Arc::new(ClintLine::new(clint.clone(), hart, false)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::MExt,
-            Arc::new(PlicContextLine::new(plic.clone(), hart * 2)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::SExt,
-            Arc::new(PlicContextLine::new(plic.clone(), hart * 2 + 1)),
-        );
-        cpus.push(cpu);
-    }
-
-    // Per-instruction trace must not run through cached JIT basic blocks.
-    if diag.trace_enabled(TraceCategory::Exec) || diag.trace_enabled(TraceCategory::Cpu) {
-        info!(target: "boot", "instruction trace enabled; JIT disabled");
-        for cpu in &mut cpus {
-            cpu.set_jit_enabled(false);
-        }
-    }
-    if args.iter().any(|a| a == "--no-jit") {
-        info!(target: "boot", "JIT disabled by --no-jit");
-        for cpu in &mut cpus {
-            cpu.set_jit_enabled(false);
-        }
-    }
-
+    // MTTCG policy is static across reboots; the per-boot mode is recomputed
+    // once the DRAM buffer exists.
     let jit_disabled = diag.trace_enabled(TraceCategory::Exec)
         || diag.trace_enabled(TraceCategory::Cpu)
         || args.iter().any(|a| a == "--no-jit");
@@ -1013,18 +878,6 @@ pub(crate) fn boot_riscv_linux(
         && num_harts > 1
         && !diag.trace_enabled(TraceCategory::Exec)
         && !diag.trace_enabled(TraceCategory::Cpu);
-    let mut mttcg_mode = if mttcg_active {
-        mttcg.effective_mode(!jit_disabled)
-    } else {
-        mttcg::MttcgMode::Safe
-    };
-    if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast && !cfg!(target_arch = "x86_64") {
-        warn!(
-            target: "boot",
-            "MTTCG fast mode is only validated on x86-64; using safe mode"
-        );
-        mttcg_mode = mttcg::MttcgMode::Safe;
-    }
     if mttcg.enabled && !mttcg_active {
         warn!(
             target: "boot",
@@ -1032,65 +885,8 @@ pub(crate) fn boot_riscv_linux(
         );
     }
 
-    // Firmware, kernel and DTB are shared in DRAM; load them through hart 0.
-    let fw_result = load_image(&mut cpus[0], &fw_data, fw_addr, dram_base, "Firmware");
-    let _kernel_result = load_image(&mut cpus[0], &kernel_data, kernel_addr, dram_base, "Kernel");
-    cpus[0].load_binary(&dtb_data, dtb_addr - dram_base);
-    info!(target: "loader", "  DTB       {:>8} bytes -> 0x{:08X} (raw)", dtb_data.len(), dtb_addr);
-    trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", dtb_addr), size = dtb_data.len(), "load dtb raw");
-
-    if let Some(data) = initrd_data.as_ref() {
-        cpus[0].load_binary(data, initrd_addr - dram_base);
-        info!(target: "loader", "  Initrd    {:>8} bytes -> 0x{:08X} (raw)", data.len(), initrd_addr);
-        trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", initrd_addr), size = data.len(), "load initrd raw");
-    }
-
-    let entry_pc = fw_result.entry.unwrap_or(fw_addr);
-
-    // MTTCG safe mode routes every guest access through the locked bus, so
-    // the direct-DRAM fast path is disabled there. Fast mode uses a raw
-    // shared DRAM buffer plus the direct pointer.
-    if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
-        match dram.enable_mttcg_raw() {
-            Some(dm) => info!(
-                target: "boot",
-                "MTTCG fast mode: raw DRAM at 0x{:08X} ({} MiB)",
-                dm.base(),
-                dm.size() / (1024 * 1024)
-            ),
-            None => {
-                warn!(
-                    target: "boot",
-                    "DRAM buffer is not 8-byte aligned; falling back to MTTCG safe mode"
-                );
-                mttcg_mode = mttcg::MttcgMode::Safe;
-            }
-        }
-    }
-    let use_direct_dram = !mttcg_active || mttcg_mode == mttcg::MttcgMode::Fast;
-    let direct_dram = if use_direct_dram {
-        Some(dram.host_info())
-    } else {
-        None
-    };
-    for (hart, cpu) in cpus.iter_mut().enumerate() {
-        if let Some((dram_ptr, dram_host_base, dram_sz)) = direct_dram {
-            cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
-        }
-        cpu.set_reg(10, hart as u64); // a0 = hartid
-        cpu.set_reg(11, dtb_addr); // a1 = DTB
-        cpu.set_pc(entry_pc);
-    }
-    info!(target: "boot", "  Entry PC  0x{:08X} ({} harts)", entry_pc, num_harts);
-
-    let _raw_guard = if interactive {
-        info!(target: "boot", "Booting interactive (Ctrl-A X to quit)...");
-        uart.set_console(true);
-        Some(RawTermGuard::enter())
-    } else {
-        info!(target: "boot", "Booting... (max {} steps)", max_steps);
-        None
-    };
+    let uart = Arc::new(rhetsim_io_uart::Uart::new("uart0"));
+    let uart_base = find_target_base(manifest, "uart0").unwrap_or(0x1000_0000);
 
     // Guest console: a data path, separate from simulator logs. In batch mode
     // stream UART bytes as they are produced (stdout or --uart-log file);
@@ -1110,18 +906,26 @@ pub(crate) fn boot_riscv_linux(
         Some(Box::new(std::io::stdout()))
     };
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let _raw_guard = if interactive {
+        info!(target: "boot", "Booting interactive (Ctrl-A X to quit)...");
+        uart.set_console(true);
+        Some(RawTermGuard::enter())
+    } else {
+        None
+    };
+
+    // The stdin reader outlives individual boots. Ctrl-A X raises the current
+    // boot's stop flag, so a rebooted guest keeps its console.
+    let stop_slot: Arc<Mutex<Arc<AtomicBool>>> =
+        Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
     let stdin_thread = if interactive {
         let uart_ref = uart.clone();
-        let stop_ref = stop.clone();
+        let slot_ref = stop_slot.clone();
         Some(std::thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 64];
             let mut ctrl_a = false;
             loop {
-                if stop_ref.load(Ordering::Relaxed) {
-                    break;
-                }
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -1129,7 +933,9 @@ pub(crate) fn boot_riscv_linux(
                             if ctrl_a {
                                 ctrl_a = false;
                                 if b == b'x' || b == b'X' {
-                                    stop_ref.store(true, Ordering::Relaxed);
+                                    if let Ok(stop) = slot_ref.lock() {
+                                        stop.store(true, Ordering::Relaxed);
+                                    }
                                     return;
                                 }
                                 uart_ref.push_input(&[0x01, b]);
@@ -1150,125 +956,371 @@ pub(crate) fn boot_riscv_linux(
         None
     };
 
-    let mut total_steps = 0u64;
-    let mut idle_ticks = 0u64;
     let mut all_output = Vec::new();
+    let mut steps_total = 0u64;
+    let mut idle_ticks_total = 0u64;
+    let mut reboots = 0u64;
+    let mut poweroff = false;
+    let mut guest_failure = false;
+    let mut reset_exhausted = false;
+    // Always overwritten after the first boot; the loop runs at least once.
+    #[allow(unused_assignments)]
+    let mut last_pc = fw_addr;
+    #[allow(unused_assignments)]
+    let mut last_mode = 0u8;
+    #[allow(unused_assignments)]
+    let mut last_halted = false;
 
-    if mttcg_active {
-        let stats = match mttcg::run_mttcg_boot(
-            &mut cpus,
-            clint.clone(),
-            plic.clone(),
-            uart.clone(),
-            stop.clone(),
-            max_steps,
-            interactive,
-            &mttcg,
-            mttcg_mode,
-            &mut console_out,
-            &mut all_output,
-        ) {
-            Ok(stats) => stats,
-            Err(err) => {
-                error!(target: "boot", "MTTCG failed: {err}");
-                std::process::exit(1);
+    loop {
+        let boot_stop = Arc::new(AtomicBool::new(false));
+        if interactive {
+            if let Ok(mut slot) = stop_slot.lock() {
+                *slot = boot_stop.clone();
             }
-        };
-        total_steps = stats.steps;
-        idle_ticks = stats.idle_ticks;
-    } else {
-        let batch = 10_000u64;
-        let mut idle_rounds = 0u64;
-        let mut next_progress = 10_000_000u64;
-        let mut idle_batches = 0u32;
-        let mut last_uart_len = 0usize;
+        }
+        let finisher = Arc::new(SiFiveTest::with_stop(boot_stop.clone()));
 
-        while cpus.iter().any(|c| !c.is_halted())
-            && total_steps < max_steps
-            && !stop.load(Ordering::Relaxed)
-        {
-            // Parked harts must not execute the guest idle loop. When every
-            // non-halted hart is parked, advance virtual time to the next timer
-            // deadline (paced to real time interactively) or wait for input.
-            let all_idle = cpus
-                .iter()
-                .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
-            let mut tick_time = true;
-            if all_idle {
-                let mtime_before = clint.mtime();
-                let outcome = idle_wait(&clint, &mut cpus, interactive);
-                idle_ticks += clint.mtime() - mtime_before;
-                match outcome {
-                    IdleOutcome::Woke => {
-                        // idle_wait advanced time to the wake event (or an
-                        // external IRQ woke a hart); do not tick again or a newly
-                        // armed timer deadline could be skipped into the past.
-                        tick_time = false;
-                    }
-                    IdleOutcome::Continue => {
-                        idle_rounds += 1;
-                        if !interactive && idle_rounds > IDLE_BATCH_ROUNDS {
-                            warn!(target: "boot", "all harts idle with no reachable timer; stopping");
-                            break;
+        let dram = Arc::new(rhetsim_mem_dram::Dram::with_base(
+            &dram_desc.id,
+            dram_size,
+            dram_base,
+        ));
+        let clint = Arc::new(rhetsim_intc_clint::Clint::new(
+            &clint_desc.id,
+            clint_harts,
+            clint_base,
+        ));
+        let plic = Arc::new(rhetsim_intc_plic::Plic::new(
+            &plic_desc.id,
+            plic_sources,
+            plic_contexts,
+            plic_base,
+        ));
+        let mut bus = MemBus::new("sys-bus");
+        bus.map(
+            dram.clone() as Arc<dyn MemTarget>,
+            dram_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            clint.clone() as Arc<dyn MemTarget>,
+            clint_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            plic.clone() as Arc<dyn MemTarget>,
+            plic_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            uart.clone() as Arc<dyn MemTarget>,
+            uart_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            finisher.clone() as Arc<dyn MemTarget>,
+            SIFIVE_TEST_BASE,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+
+        for device in &devices {
+            let backend = match VirtioBlk::from_path(Path::new(&device.disk)) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    error!(
+                        target: "boot",
+                        "cannot open virtio-blk disk '{}': {err}", device.disk
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, device.irq);
+            let mmio = Arc::new(VirtioMmio::new(
+                device.base,
+                device.size,
+                Box::new(backend),
+                guest_mem,
+                irq,
+            ));
+            bus.map(
+                mmio as Arc<dyn MemTarget>,
+                device.base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(
+                target: "boot",
+                "  virtio-blk @ 0x{:08X} (IRQ {}) <- {}",
+                device.base, device.irq, device.disk
+            );
+        }
+        let bus = Arc::new(bus);
+
+        // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
+        // M-mode output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
+        uart.set_irq_line(IrqLine::new(
+            plic.clone() as Arc<dyn IrqSink>,
+            UART_PLIC_IRQ,
+        ));
+
+        let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);
+        for (hart, desc) in cpu_descs.iter().enumerate() {
+            let hart_mem_base = cfg_u64(&desc.config, "mem_base", dram_base);
+            let cpu_type = match cfg_riscv_cpu_type(&desc.config) {
+                Ok(cpu_type) => cpu_type,
+                Err(err) => {
+                    error!(target: "boot", "{}", err);
+                    std::process::exit(1);
+                }
+            };
+            let mut cpu = rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
+                &desc.id,
+                bus.clone(),
+                hart_mem_base,
+                cpu_type,
+            );
+            let time_clint = clint.clone();
+            cpu.set_time_source(Arc::new(move || time_clint.mtime()));
+            cpu.set_hartid(hart as u64);
+            cpu.set_irq_line(
+                RiscvIrqLine::MTimer,
+                Arc::new(ClintLine::new(clint.clone(), hart, true)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MSoft,
+                Arc::new(ClintLine::new(clint.clone(), hart, false)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MExt,
+                Arc::new(PlicContextLine::new(plic.clone(), hart * 2)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::SExt,
+                Arc::new(PlicContextLine::new(plic.clone(), hart * 2 + 1)),
+            );
+            cpus.push(cpu);
+        }
+
+        // Per-instruction trace must not run through cached JIT basic blocks.
+        if diag.trace_enabled(TraceCategory::Exec) || diag.trace_enabled(TraceCategory::Cpu) {
+            info!(target: "boot", "instruction trace enabled; JIT disabled");
+            for cpu in &mut cpus {
+                cpu.set_jit_enabled(false);
+            }
+        }
+        if args.iter().any(|a| a == "--no-jit") {
+            info!(target: "boot", "JIT disabled by --no-jit");
+            for cpu in &mut cpus {
+                cpu.set_jit_enabled(false);
+            }
+        }
+
+        let mut mttcg_mode = if mttcg_active {
+            mttcg.effective_mode(!jit_disabled)
+        } else {
+            mttcg::MttcgMode::Safe
+        };
+        if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast && !cfg!(target_arch = "x86_64") {
+            warn!(
+                target: "boot",
+                "MTTCG fast mode is only validated on x86-64; using safe mode"
+            );
+            mttcg_mode = mttcg::MttcgMode::Safe;
+        }
+
+        // Firmware, kernel and DTB are shared in DRAM; load them through hart 0.
+        let fw_result = load_image(&mut cpus[0], &fw_data, fw_addr, dram_base, "Firmware");
+        let _kernel_result =
+            load_image(&mut cpus[0], &kernel_data, kernel_addr, dram_base, "Kernel");
+        cpus[0].load_binary(&dtb_data, dtb_addr - dram_base);
+        info!(target: "loader", "  DTB       {:>8} bytes -> 0x{:08X} (raw)", dtb_data.len(), dtb_addr);
+        trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", dtb_addr), size = dtb_data.len(), "load dtb raw");
+
+        if let Some(data) = initrd_data.as_ref() {
+            cpus[0].load_binary(data, initrd_addr - dram_base);
+            info!(target: "loader", "  Initrd    {:>8} bytes -> 0x{:08X} (raw)", data.len(), initrd_addr);
+            trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", initrd_addr), size = data.len(), "load initrd raw");
+        }
+
+        let entry_pc = fw_result.entry.unwrap_or(fw_addr);
+
+        // MTTCG safe mode routes every guest access through the locked bus, so
+        // the direct-DRAM fast path is disabled there. Fast mode uses a raw
+        // shared DRAM buffer plus the direct pointer.
+        if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
+            match dram.enable_mttcg_raw() {
+                Some(dm) => info!(
+                    target: "boot",
+                    "MTTCG fast mode: raw DRAM at 0x{:08X} ({} MiB)",
+                    dm.base(),
+                    dm.size() / (1024 * 1024)
+                ),
+                None => {
+                    warn!(
+                        target: "boot",
+                        "DRAM buffer is not 8-byte aligned; falling back to MTTCG safe mode"
+                    );
+                    mttcg_mode = mttcg::MttcgMode::Safe;
+                }
+            }
+        }
+        let use_direct_dram = !mttcg_active || mttcg_mode == mttcg::MttcgMode::Fast;
+        let direct_dram = if use_direct_dram {
+            Some(dram.host_info())
+        } else {
+            None
+        };
+        for (hart, cpu) in cpus.iter_mut().enumerate() {
+            if let Some((dram_ptr, dram_host_base, dram_sz)) = direct_dram {
+                cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
+            }
+            cpu.set_reg(10, hart as u64); // a0 = hartid
+            cpu.set_reg(11, dtb_addr); // a1 = DTB
+            cpu.set_pc(entry_pc);
+        }
+        info!(target: "boot", "  Entry PC  0x{:08X} ({} harts)", entry_pc, num_harts);
+
+        if !interactive {
+            if reboots == 0 {
+                info!(target: "boot", "Booting... (max {} steps)", max_steps);
+            } else {
+                info!(target: "boot", "Rebooting... (max {} steps)", max_steps);
+            }
+        }
+
+        let mut boot_steps = 0u64;
+        let mut boot_idle_ticks = 0u64;
+
+        if mttcg_active {
+            let mut boot_output = Vec::new();
+            let stats = match mttcg::run_mttcg_boot(
+                &mut cpus,
+                clint.clone(),
+                plic.clone(),
+                uart.clone(),
+                boot_stop.clone(),
+                max_steps,
+                interactive,
+                &mttcg,
+                mttcg_mode,
+                &mut console_out,
+                &mut boot_output,
+            ) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    error!(target: "boot", "MTTCG failed: {err}");
+                    std::process::exit(1);
+                }
+            };
+            all_output.extend_from_slice(&boot_output);
+            boot_steps = stats.steps;
+            boot_idle_ticks = stats.idle_ticks;
+        } else {
+            let batch = 10_000u64;
+            let mut idle_rounds = 0u64;
+            let mut next_progress = 10_000_000u64;
+            let mut idle_batches = 0u32;
+            let output_base = all_output.len();
+            let mut last_uart_len = all_output.len();
+
+            while cpus.iter().any(|c| !c.is_halted())
+                && boot_steps < max_steps
+                && !boot_stop.load(Ordering::Relaxed)
+            {
+                // Parked harts must not execute the guest idle loop. When every
+                // non-halted hart is parked, advance virtual time to the next timer
+                // deadline (paced to real time interactively) or wait for input.
+                let all_idle = cpus
+                    .iter()
+                    .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
+                let mut tick_time = true;
+                if all_idle {
+                    let mtime_before = clint.mtime();
+                    let outcome = idle_wait(&clint, &mut cpus, interactive);
+                    boot_idle_ticks += clint.mtime() - mtime_before;
+                    match outcome {
+                        IdleOutcome::Woke => {
+                            // idle_wait advanced time to the wake event (or an
+                            // external IRQ woke a hart); do not tick again or a newly
+                            // armed timer deadline could be skipped into the past.
+                            tick_time = false;
                         }
+                        IdleOutcome::Continue => {
+                            idle_rounds += 1;
+                            if !interactive && idle_rounds > IDLE_BATCH_ROUNDS {
+                                warn!(target: "boot", "all harts idle with no reachable timer; stopping");
+                                break;
+                            }
+                            continue;
+                        }
+                        IdleOutcome::NoSource => {
+                            // WFI is architecturally allowed to be a NOP.
+                            for cpu in cpus.iter_mut() {
+                                cpu.resume_from_wfi();
+                            }
+                        }
+                    }
+                }
+
+                if tick_time {
+                    clint.tick(batch);
+                    for cpu in cpus.iter_mut() {
+                        if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
+                            // Time passes for a parked hart; its timer may now fire.
+                            cpu.advance_idle_time(batch);
+                            cpu.wake_from_wfi();
+                        }
+                    }
+                }
+
+                let mut iter_steps = 0u64;
+                for cpu in cpus.iter_mut() {
+                    if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
                         continue;
                     }
-                    IdleOutcome::NoSource => {
-                        // WFI is architecturally allowed to be a NOP.
-                        for cpu in cpus.iter_mut() {
-                            cpu.resume_from_wfi();
+                    iter_steps += cpu.exec(batch).unwrap();
+                }
+                boot_steps += iter_steps;
+                idle_rounds = 0;
+
+                if !interactive {
+                    let out = uart.take_output();
+                    if !out.is_empty() {
+                        if let Some(writer) = console_out.as_mut() {
+                            writer.write_all(&out).unwrap_or_else(|e| {
+                                error!(target: "console", "Failed to write UART output: {e}");
+                                std::process::exit(1);
+                            });
+                            let _ = writer.flush();
                         }
+                        all_output.extend_from_slice(&out);
+                    }
+                    if all_output[output_base..]
+                        .windows(INIT_OK_MARKER.len())
+                        .any(|w| w == INIT_OK_MARKER)
+                    {
+                        info!(target: "boot", "initramfs /init reached; stopping early");
+                        break;
                     }
                 }
-            }
 
-            if tick_time {
-                clint.tick(batch);
-                for cpu in cpus.iter_mut() {
-                    if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
-                        // Time passes for a parked hart; its timer may now fire.
-                        cpu.advance_idle_time(batch);
-                        cpu.wake_from_wfi();
-                    }
-                }
-            }
-
-            let mut iter_steps = 0u64;
-            for cpu in cpus.iter_mut() {
-                if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
-                    continue;
-                }
-                iter_steps += cpu.exec(batch).unwrap();
-            }
-            total_steps += iter_steps;
-            idle_rounds = 0;
-
-            if !interactive {
-                let out = uart.take_output();
-                if !out.is_empty() {
-                    if let Some(writer) = console_out.as_mut() {
-                        writer.write_all(&out).unwrap_or_else(|e| {
-                            error!(target: "console", "Failed to write UART output: {e}");
-                            std::process::exit(1);
-                        });
-                        let _ = writer.flush();
-                    }
-                    all_output.extend_from_slice(&out);
-                }
-                if all_output
-                    .windows(INIT_OK_MARKER.len())
-                    .any(|w| w == INIT_OK_MARKER)
-                {
-                    info!(target: "boot", "initramfs /init reached; stopping early");
-                    break;
-                }
-            }
-
-            if !interactive {
-                if total_steps >= next_progress {
-                    let cpu0 = &mut cpus[0];
-                    cpu0.sync_interrupts();
-                    debug!(target: "boot", steps = total_steps, harts = num_harts,
+                if !interactive {
+                    if boot_steps >= next_progress {
+                        let cpu0 = &mut cpus[0];
+                        cpu0.sync_interrupts();
+                        debug!(target: "boot", steps = boot_steps, harts = num_harts,
                     pc = format_args!("0x{:X}", cpu0.pc()),
                     mode = cpu0.priv_mode(), uart_bytes = all_output.len(),
                     mip = format_args!("0x{:X}", cpu0.csr().mip),
@@ -1281,41 +1333,75 @@ pub(crate) fn boot_riscv_linux(
                     stimecmp = format_args!("0x{:X}", cpu0.csr().stimecmp),
                     timer_pending = clint.timer_pending(0),
                     "progress");
-                    for (hart, cpu) in cpus.iter().enumerate().skip(1) {
-                        debug!(target: "boot", hart,
+                        for (hart, cpu) in cpus.iter().enumerate().skip(1) {
+                            debug!(target: "boot", hart,
                             pc = format_args!("0x{:X}", cpu.pc()),
                             mode = cpu.priv_mode(),
                             mip = format_args!("0x{:X}", cpu.csr().mip),
                             "hart state");
+                        }
+                        next_progress += 10_000_000;
                     }
-                    next_progress += 10_000_000;
-                }
 
-                if num_harts == 1
-                    && all_output.len() > 1000
-                    && cpus[0].priv_mode() == csr::PRV_M
-                    && all_output.len() == last_uart_len
-                {
-                    idle_batches += 1;
-                    if idle_batches > 100 {
-                        warn!(target: "boot", "CPU idle in M-mode for 100 idle polls, stopping.");
-                        break;
+                    if num_harts == 1
+                        && all_output.len() > 1000
+                        && cpus[0].priv_mode() == csr::PRV_M
+                        && all_output.len() == last_uart_len
+                    {
+                        idle_batches += 1;
+                        if idle_batches > 100 {
+                            warn!(target: "boot", "CPU idle in M-mode for 100 idle polls, stopping.");
+                            break;
+                        }
+                    } else {
+                        idle_batches = 0;
                     }
-                } else {
-                    idle_batches = 0;
+                    last_uart_len = all_output.len();
                 }
-                last_uart_len = all_output.len();
             }
+        }
+
+        steps_total += boot_steps;
+        idle_ticks_total += boot_idle_ticks;
+
+        let request = finisher.take_request();
+        last_pc = cpus[0].pc();
+        last_mode = cpus[0].priv_mode();
+        last_halted = cpus.iter().all(|c| c.is_halted());
+
+        match request {
+            Some(ResetRequest::PowerOff) => {
+                info!(target: "boot", "guest poweroff requested");
+                poweroff = true;
+                break;
+            }
+            Some(ResetRequest::Failure) => {
+                error!(target: "boot", "guest reported failure via the SiFive test finisher");
+                guest_failure = true;
+                break;
+            }
+            Some(ResetRequest::Reset) => {
+                if reboots >= max_reboots {
+                    warn!(target: "boot", "guest reset requested but --max-reboots ({max_reboots}) is exhausted");
+                    reset_exhausted = true;
+                    break;
+                }
+                reboots += 1;
+                info!(target: "boot", "guest reset: rebooting ({reboots}/{max_reboots})");
+                continue;
+            }
+            None => break,
         }
     }
 
     drop(_raw_guard);
-    if let Some(t) = stdin_thread {
-        let _ = t.join();
-    }
+    drop(stdin_thread);
 
     if interactive {
-        info!(target: "boot", "Exited ({} steps, {} harts, {} idle ticks)", total_steps, num_harts, idle_ticks);
+        info!(target: "boot", "Exited ({} steps, {} harts, {} idle ticks)", steps_total, num_harts, idle_ticks_total);
+        if guest_failure {
+            std::process::exit(1);
+        }
     } else {
         if let Some(mut writer) = console_out.take() {
             let _ = writer.flush();
@@ -1324,11 +1410,22 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "console", "UART output written to {} ({} bytes)", path, all_output.len());
         }
 
-        info!(target: "boot", steps = total_steps, harts = num_harts,
-            idle_ticks = idle_ticks,
-            halted = cpus.iter().all(|c| c.is_halted()),
-            pc = format_args!("0x{:X}", cpus[0].pc()), mode = cpus[0].priv_mode(),
+        info!(target: "boot", steps = steps_total, harts = num_harts,
+            idle_ticks = idle_ticks_total,
+            halted = last_halted,
+            pc = format_args!("0x{:X}", last_pc), mode = last_mode,
             "simulation finished");
+
+        if guest_failure {
+            std::process::exit(1);
+        }
+        if poweroff {
+            info!(target: "boot", "Boot SUCCESS: guest powered off");
+            return;
+        }
+        if reset_exhausted {
+            return;
+        }
 
         let output_str = String::from_utf8_lossy(&all_output);
         // The kernel prints "Run <init> as init process" once it execs the
@@ -1338,7 +1435,7 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "boot", "Boot SUCCESS: Linux started its init process");
         } else {
             warn!(target: "boot", "Boot INCOMPLETE: Linux never started an init process ({} bytes output in {} steps)",
-                all_output.len(), total_steps);
+                all_output.len(), steps_total);
             std::process::exit(1);
         }
     }
