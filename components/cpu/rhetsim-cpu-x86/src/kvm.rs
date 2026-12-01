@@ -19,6 +19,7 @@
 //! The real-mode entry point matches where an x86 boot loader starts, so the
 //! same lifecycle can grow into the Linux bzImage boot path later.
 
+use crate::iommu::{IovaGuestMem, IovaMap, VirtioIommu, VIRTIO_F_ACCESS_PLATFORM};
 use crate::uart::Serial8250;
 use kvm_bindings::{
     kvm_msi, kvm_msr_entry, kvm_pit_config, kvm_segment, kvm_userspace_memory_region, Msrs,
@@ -663,6 +664,8 @@ pub struct KvmCpu {
     bus: Option<Arc<MemBus>>,
     /// PCI host bridge and virtio-pci devices.
     pci: Arc<Mutex<PciHost>>,
+    /// Shared IOVA map when a virtio-iommu function is attached.
+    iommu_map: Option<Arc<IovaMap>>,
     /// Host-side RX kick state for socket/TAP net backends.
     rx: Arc<RxKickerState>,
     /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
@@ -913,6 +916,7 @@ impl KvmCpu {
             mode,
             bus: None,
             pci: Arc::new(Mutex::new(PciHost::new())),
+            iommu_map: None,
             rx: Arc::new(RxKickerState::new()),
             irqchip,
             pit,
@@ -988,6 +992,28 @@ impl KvmCpu {
         self.attach_virtio(Box::new(VirtioRng::new()?))
     }
 
+    /// Attach a virtio-iommu PCI function and return its BDF (segment 0).
+    ///
+    /// Must be called before `BzImage::load` so ACPI can build the VIOT table
+    /// and the rest of the PCI devices are associated with it.
+    pub fn add_virtio_iommu(&mut self) -> OmniResult<u16> {
+        let mem: Arc<dyn GuestMem> = self.mem.clone();
+        let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
+            vm: Arc::clone(&self.vm),
+        });
+        let map = Arc::new(IovaMap::new());
+        let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        let bdf = bus.next_bdf().ok_or_else(|| {
+            OmniError::InvalidConfig("no free PCIe root port for virtio-iommu".into())
+        })?;
+        let mut device =
+            VirtioPci::new(bdf, Box::new(VirtioIommu::new(Arc::clone(&map))), mem, msi);
+        device.set_interrupt_line(ROOT_PORT_GSI_BASE.wrapping_add(bdf.0 - 1));
+        bus.add_device(Box::new(device))?;
+        self.iommu_map = Some(map);
+        Ok((u16::from(bdf.0) << 8) | (u16::from(bdf.1) << 3) | u16::from(bdf.2))
+    }
+
     /// Attach the heterogeneous PCIe endpoint with its four-hart RISC-V SoC.
     ///
     /// The device gets the guest-memory view so its DMA engine can copy
@@ -1046,6 +1072,11 @@ impl KvmCpu {
         }
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let guest_size = self.mem.size() as u64;
+        let iommu_map = self.iommu_map.clone();
+        let endpoint_mem: Arc<dyn GuestMem> = match &iommu_map {
+            Some(map) => Arc::new(IovaGuestMem::new(Arc::clone(&mem), Arc::clone(map))),
+            None => Arc::clone(&mem),
+        };
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
         });
@@ -1080,11 +1111,16 @@ impl KvmCpu {
                 let service = service.ok_or_else(|| {
                     OmniError::InvalidConfig("inner virtio service was not created".into())
                 })?;
-                Box::new(InnerVirtioBlk::new(service, fallback))
+                Box::new(InnerVirtioBlk::new(service, fallback, iommu_map.clone()))
             } else {
                 Box::new(fallback)
             };
-            let mut function = VirtioPci::new((bdf.0, 0, 1), backend, mem, msi);
+            let backend: Box<dyn VirtioBackend> = if iommu_map.is_some() {
+                Box::new(AccessPlatformBackend { inner: backend })
+            } else {
+                backend
+            };
+            let mut function = VirtioPci::new((bdf.0, 0, 1), backend, endpoint_mem, msi);
             function.set_multifunction();
             function.set_interrupt_line(ROOT_PORT_GSI_BASE.wrapping_add(bdf.0 - 1));
             bus.add_device(Box::new(function))?;
@@ -1964,14 +2000,62 @@ impl ExecutionBackend for KvmCpu {
     }
 }
 
+struct AccessPlatformBackend {
+    inner: Box<dyn VirtioBackend>,
+}
+
+impl VirtioBackend for AccessPlatformBackend {
+    fn device_type(&self) -> u16 {
+        self.inner.device_type()
+    }
+
+    fn class_code(&self) -> u32 {
+        self.inner.class_code()
+    }
+
+    fn features(&self) -> u64 {
+        self.inner.features() | VIRTIO_F_ACCESS_PLATFORM
+    }
+
+    fn num_queues(&self) -> u16 {
+        self.inner.num_queues()
+    }
+
+    fn config_read(&self, offset: u64) -> u8 {
+        self.inner.config_read(offset)
+    }
+
+    fn handle(
+        &mut self,
+        queue: u16,
+        chain: &[VirtioDesc],
+        mem: &dyn GuestMem,
+    ) -> OmniResult<Option<u32>> {
+        self.inner.handle(queue, chain, mem)
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
 struct InnerVirtioBlk {
     service: Arc<VirtioService>,
     fallback: VirtioBlk,
+    iova_map: Option<Arc<IovaMap>>,
 }
 
 impl InnerVirtioBlk {
-    fn new(service: Arc<VirtioService>, fallback: VirtioBlk) -> Self {
-        Self { service, fallback }
+    fn new(
+        service: Arc<VirtioService>,
+        fallback: VirtioBlk,
+        iova_map: Option<Arc<IovaMap>>,
+    ) -> Self {
+        Self {
+            service,
+            fallback,
+            iova_map,
+        }
     }
 }
 
@@ -2007,12 +2091,20 @@ impl VirtioBackend for InnerVirtioBlk {
         }
         let descs: Vec<VirtioChainDesc> = chain
             .iter()
-            .map(|desc| VirtioChainDesc {
-                addr: desc.addr,
-                len: desc.len,
-                flags: u32::from(desc.flags),
+            .map(|desc| {
+                let addr = match &self.iova_map {
+                    Some(map) => map
+                        .translate(desc.addr, u64::from(desc.len))
+                        .ok_or(OmniError::AddressNotMapped(desc.addr))?,
+                    None => desc.addr,
+                };
+                Ok(VirtioChainDesc {
+                    addr,
+                    len: desc.len,
+                    flags: u32::from(desc.flags),
+                })
             })
-            .collect();
+            .collect::<OmniResult<Vec<_>>>()?;
         self.service.submit(queue, &descs).map(Some)
     }
 

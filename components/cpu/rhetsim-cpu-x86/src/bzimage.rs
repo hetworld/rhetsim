@@ -84,6 +84,8 @@ pub struct BzImageOptions<'a> {
     pub cpu_count: usize,
     /// Install ACPI tables and set `boot_params.acpi_rsdp_addr`.
     pub acpi: bool,
+    /// Optional virtio-iommu BDF for an ACPI VIOT table.
+    pub viot_iommu_bdf: Option<u16>,
 }
 
 /// Result of a successful load.
@@ -240,7 +242,7 @@ impl<'a> BzImage<'a> {
             put_u32(&mut boot_params, RAMDISK_SIZE_OFFSET, size as u32);
         }
         if options.acpi {
-            let rsdp = crate::acpi::install(cpu, options.cpu_count)?;
+            let rsdp = crate::acpi::install(cpu, options.cpu_count, options.viot_iommu_bdf)?;
             boot_params[ACPI_RSDP_ADDR_OFFSET..ACPI_RSDP_ADDR_OFFSET + 8]
                 .copy_from_slice(&rsdp.to_le_bytes());
         }

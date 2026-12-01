@@ -20,6 +20,7 @@ const MADT_ADDR: u64 = 0x000e_0240;
 const DSDT_ADDR: u64 = 0x000e_0c00;
 const FACS_ADDR: u64 = 0x000e_1000;
 const MCFG_ADDR: u64 = 0x000e_1100;
+const VIOT_ADDR: u64 = 0x000e_1200;
 const IOAPIC_ADDR: u32 = 0xfec0_0000;
 const LOCAL_APIC_ADDR: u32 = 0xfee0_0000;
 
@@ -194,10 +195,41 @@ fn xsdt_entry(table: &mut [u8], index: usize, address: u64) {
     put_u64(table, 36 + index * 8, address);
 }
 
+fn viot(iommu_bdf: u16) -> Vec<u8> {
+    // VIOT: a PCI range covering buses 2-15 plus the virtio-iommu PCI node.
+    let mut table = table_header(b"VIOT", 0, 88);
+    put_u16(&mut table, 36, 2); // node_count
+    put_u16(&mut table, 38, 48); // node_offset
+
+    // acpi_viot_pci_range at table offset 48.
+    table[48] = 0x01;
+    put_u16(&mut table, 50, 24);
+    put_u32(&mut table, 52, 0); // endpoint_start
+    put_u16(&mut table, 56, 0); // segment_start
+    put_u16(&mut table, 58, 0); // segment_end
+    put_u16(&mut table, 60, 0x0200); // BDF start: bus 2
+    put_u16(&mut table, 62, 0x0fff); // BDF end: bus 15, all dev/fn
+    put_u16(&mut table, 64, 72); // output IOMMU node offset
+
+    // acpi_viot_virtio_iommu_pci at table offset 72.
+    table[72] = 0x03;
+    put_u16(&mut table, 74, 16);
+    put_u16(&mut table, 76, 0); // segment
+    put_u16(&mut table, 78, iommu_bdf);
+    finish(&mut table);
+    table
+}
+
 /// Build and load the ACPI tables for `cpu_count` local APICs.
 ///
-/// Returns the RSDP address to store in `boot_params.acpi_rsdp_addr`.
-pub(crate) fn install(cpu: &mut KvmCpu, cpu_count: usize) -> OmniResult<u64> {
+/// When `viot_iommu_bdf` is set, a VIOT table associates PCI buses 2-15 with
+/// that virtio-iommu PCI function. Returns the RSDP address to store in
+/// `boot_params.acpi_rsdp_addr`.
+pub(crate) fn install(
+    cpu: &mut KvmCpu,
+    cpu_count: usize,
+    viot_iommu_bdf: Option<u16>,
+) -> OmniResult<u64> {
     if cpu_count == 0 || cpu_count > 256 {
         return Err(OmniError::InvalidConfig(format!(
             "invalid ACPI CPU count {cpu_count}"
@@ -210,18 +242,26 @@ pub(crate) fn install(cpu: &mut KvmCpu, cpu_count: usize) -> OmniResult<u64> {
     let madt = madt(cpu_count);
     let mcfg = mcfg();
 
-    let mut rsdt = table_header(b"RSDT", 1, 36 + 4 * 4);
+    let viot_table = viot_iommu_bdf.map(viot);
+    let entry_count = if viot_table.is_some() { 5 } else { 4 };
+    let mut rsdt = table_header(b"RSDT", 1, 36 + 4 * entry_count);
     rsdt_entry(&mut rsdt, 0, FADT_ADDR as u32);
     rsdt_entry(&mut rsdt, 1, MADT_ADDR as u32);
     rsdt_entry(&mut rsdt, 2, DSDT_ADDR as u32);
     rsdt_entry(&mut rsdt, 3, MCFG_ADDR as u32);
+    if viot_table.is_some() {
+        rsdt_entry(&mut rsdt, 4, VIOT_ADDR as u32);
+    }
     finish(&mut rsdt);
 
-    let mut xsdt = table_header(b"XSDT", 1, 36 + 4 * 8);
+    let mut xsdt = table_header(b"XSDT", 1, 36 + 8 * entry_count);
     xsdt_entry(&mut xsdt, 0, FADT_ADDR);
     xsdt_entry(&mut xsdt, 1, MADT_ADDR);
     xsdt_entry(&mut xsdt, 2, DSDT_ADDR);
     xsdt_entry(&mut xsdt, 3, MCFG_ADDR);
+    if viot_table.is_some() {
+        xsdt_entry(&mut xsdt, 4, VIOT_ADDR);
+    }
     finish(&mut xsdt);
 
     let mut rsdp = vec![0u8; 36];
@@ -241,6 +281,48 @@ pub(crate) fn install(cpu: &mut KvmCpu, cpu_count: usize) -> OmniResult<u64> {
     cpu.load(MADT_ADDR, &madt)?;
     cpu.load(DSDT_ADDR, &dsdt)?;
     cpu.load(MCFG_ADDR, &mcfg)?;
+    if let Some(viot) = viot_table {
+        cpu.load(VIOT_ADDR, &viot)?;
+    }
     cpu.load(FACS_ADDR, &facs)?;
     Ok(RSDP_ADDR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+    }
+
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn viot_pci_range_and_iommu_node_layout() {
+        let table = viot(0x0100);
+        assert_eq!(&table[0..4], b"VIOT");
+        assert_eq!(u32_at(&table, 4), 88);
+        assert_eq!(checksum(&table), 0);
+        assert_eq!(u16_at(&table, 36), 2); // node_count
+        assert_eq!(u16_at(&table, 38), 48); // node_offset
+
+        // PCI range node: buses 2-15, endpoint_start 0, output IOMMU node.
+        assert_eq!(table[48], 0x01);
+        assert_eq!(u16_at(&table, 50), 24);
+        assert_eq!(u32_at(&table, 52), 0);
+        assert_eq!(u16_at(&table, 56), 0); // segment_start
+        assert_eq!(u16_at(&table, 58), 0); // segment_end
+        assert_eq!(u16_at(&table, 60), 0x0200);
+        assert_eq!(u16_at(&table, 62), 0x0fff);
+        assert_eq!(u16_at(&table, 64), 72);
+
+        // Virtio-iommu PCI node at offset 72, BDF 0x0100.
+        assert_eq!(table[72], 0x03);
+        assert_eq!(u16_at(&table, 74), 16);
+        assert_eq!(u16_at(&table, 76), 0);
+        assert_eq!(u16_at(&table, 78), 0x0100);
+    }
 }

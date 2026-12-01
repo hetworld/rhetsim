@@ -86,6 +86,9 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
             "--riscv-soc-virtio-inner requires --riscv-soc, --inner-os and a bzImage".to_string(),
         );
     }
+    if config.riscv_soc_iommu {
+        return Err("--riscv-soc-iommu requires --riscv-soc, virtio-blk and a bzImage".to_string());
+    }
     if harts != 1 {
         return Err(format!(
             "x86-kvm flat payloads support one vCPU (got -smp {harts}); -smp applies to bzImage boot"
@@ -223,11 +226,18 @@ fn run_bzimage(
     let max_reboots = crate::parse_opt(args, "--max-reboots", 0);
     let virtio_inner = config.riscv_soc_virtio_inner;
     let virtio_blk = config.riscv_soc_virtio_blk || virtio_inner;
+    let virtio_iommu = config.riscv_soc_iommu;
     if virtio_blk && !args.iter().any(|arg| arg == "--riscv-soc") {
         return Err("--riscv-soc-virtio-blk requires --riscv-soc".to_string());
     }
     if virtio_inner && config.inner_os.is_none() {
         return Err("--riscv-soc-virtio-inner requires --inner-os".to_string());
+    }
+    if virtio_iommu && !virtio_blk {
+        return Err(
+            "--riscv-soc-iommu requires --riscv-soc-virtio-blk or --riscv-soc-virtio-inner"
+                .to_string(),
+        );
     }
     let inner_os = match config.inner_os.as_deref() {
         Some(dir) => {
@@ -279,6 +289,7 @@ fn run_bzimage(
             inner_uart_log.as_deref(),
             virtio_blk,
             virtio_inner,
+            virtio_iommu,
         )?;
         let reset = if cpu_count > 1 || crate::parse_str_opt(args, "--boot-timeout").is_some() {
             stream_output_smp(&mut cpu, args, sink.as_mut())?
@@ -315,6 +326,7 @@ fn build_bzimage_cpu(
     inner_uart_log: Option<&std::path::Path>,
     virtio_blk: bool,
     virtio_inner: bool,
+    virtio_iommu: bool,
 ) -> Result<KvmCpu, String> {
     let bzimage = BzImage::parse(payload).map_err(|error| error.to_string())?;
     let mut cpu = if cpu_count > 1 {
@@ -325,6 +337,14 @@ fn build_bzimage_cpu(
     .map_err(|error| error.to_string())?;
     cpu.set_max_exits(crate::parse_opt(args, "--max-exits", 0));
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
+    let viot_iommu_bdf = if virtio_iommu {
+        Some(
+            cpu.add_virtio_iommu()
+                .map_err(|error| format!("virtio-iommu: {error}"))?,
+        )
+    } else {
+        None
+    };
     let boot = bzimage
         .load(
             &mut cpu,
@@ -333,6 +353,7 @@ fn build_bzimage_cpu(
                 initrd,
                 cpu_count,
                 acpi: true,
+                viot_iommu_bdf,
             },
         )
         .map_err(|error| error.to_string())?;

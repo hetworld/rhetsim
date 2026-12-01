@@ -66,6 +66,7 @@ fn synthetic_bzimage_boots_32bit_payload() {
                 initrd: None,
                 cpu_count: 1,
                 acpi: false,
+                viot_iommu_bdf: None,
             },
         )
         .expect("load bzImage");
@@ -133,6 +134,7 @@ fn bzimage_loads_initrd_below_memory() {
                 initrd: Some(&initrd),
                 cpu_count: 1,
                 acpi: false,
+                viot_iommu_bdf: None,
             },
         )
         .expect("load bzImage with initrd");
@@ -175,6 +177,7 @@ fn acpi_tables_are_valid() {
                 initrd: None,
                 cpu_count: 1,
                 acpi: true,
+                viot_iommu_bdf: None,
             },
         )
         .expect("load bzImage with ACPI");
@@ -271,6 +274,7 @@ fn acpi_madt_lists_requested_cpus() {
                 initrd: None,
                 cpu_count: 2,
                 acpi: true,
+                viot_iommu_bdf: None,
             },
         )
         .expect("load bzImage with ACPI and two CPUs");

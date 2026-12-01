@@ -49,6 +49,8 @@ pub struct QuickConfig {
     pub riscv_soc_virtio_blk: bool,
     /// Use the inner OpenSBI/Linux service for virtio-blk.
     pub riscv_soc_virtio_inner: bool,
+    /// Attach a virtio-iommu and route endpoint DMA through IOVA translation.
+    pub riscv_soc_iommu: bool,
 }
 
 impl Default for QuickConfig {
@@ -72,6 +74,7 @@ impl Default for QuickConfig {
             inner_uart_log: None,
             riscv_soc_virtio_blk: false,
             riscv_soc_virtio_inner: false,
+            riscv_soc_iommu: false,
         }
     }
 }
@@ -154,6 +157,7 @@ pub fn is_quick_flag(arg: &str) -> bool {
             | "--inner-uart-log"
             | "--riscv-soc-virtio-blk"
             | "--riscv-soc-virtio-inner"
+            | "--riscv-soc-iommu"
     )
 }
 
@@ -221,6 +225,9 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             }
             "--riscv-soc-virtio-inner" => {
                 config.riscv_soc_virtio_inner = true;
+            }
+            "--riscv-soc-iommu" => {
+                config.riscv_soc_iommu = true;
             }
             "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
             | "--virtio-rng" | "--riscv-soc" => {}

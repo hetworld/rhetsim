@@ -101,6 +101,39 @@ fn create_bzimage(
         None => None,
     };
     let acpi = config_bool(&desc.config, &["acpi"]).unwrap_or(true);
+    let riscv_soc = config_bool(&desc.config, &["riscv_soc"]).unwrap_or(false);
+    let riscv_soc_virtio_inner =
+        config_bool(&desc.config, &["riscv_soc_virtio_inner"]).unwrap_or(false);
+    let riscv_soc_virtio_blk = config_bool(&desc.config, &["riscv_soc_virtio_blk"])
+        .unwrap_or(false)
+        || riscv_soc_virtio_inner;
+    let riscv_soc_iommu = config_bool(&desc.config, &["riscv_soc_iommu"]).unwrap_or(false);
+    let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]);
+    let inner_uart_log = config_str(&desc.config, &["riscv_soc_inner_uart_log"]);
+    if !riscv_soc
+        && (inner_os.is_some()
+            || inner_uart_log.is_some()
+            || riscv_soc_virtio_blk
+            || riscv_soc_virtio_inner
+            || riscv_soc_iommu)
+    {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu require riscv_soc = true",
+            desc.id
+        ));
+    }
+    if riscv_soc_virtio_inner && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_virtio_inner requires riscv_soc_inner_os",
+            desc.id
+        ));
+    }
+    if riscv_soc_iommu && !riscv_soc_virtio_blk {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_iommu requires riscv_soc_virtio_blk or riscv_soc_virtio_inner",
+            desc.id
+        ));
+    }
 
     let bzimage =
         BzImage::parse(image).map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
@@ -111,6 +144,14 @@ fn create_bzimage(
     }
     .map_err(|error| error.to_string())?;
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
+    let viot_iommu_bdf = if riscv_soc_iommu {
+        Some(
+            cpu.add_virtio_iommu()
+                .map_err(|error| format!("x86 CPU '{}': virtio-iommu: {error}", desc.id))?,
+        )
+    } else {
+        None
+    };
     let boot = bzimage
         .load(
             &mut cpu,
@@ -119,6 +160,7 @@ fn create_bzimage(
                 initrd: initrd.as_deref(),
                 cpu_count: vcpus,
                 acpi,
+                viot_iommu_bdf,
             },
         )
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
@@ -157,31 +199,6 @@ fn create_bzimage(
     } else if config_str(&desc.config, &["net_backend"]).is_some() {
         return Err(format!(
             "x86 CPU '{}': config.net_backend requires config.virtio_net",
-            desc.id
-        ));
-    }
-    let riscv_soc = config_bool(&desc.config, &["riscv_soc"]).unwrap_or(false);
-    let riscv_soc_virtio_inner =
-        config_bool(&desc.config, &["riscv_soc_virtio_inner"]).unwrap_or(false);
-    let riscv_soc_virtio_blk = config_bool(&desc.config, &["riscv_soc_virtio_blk"])
-        .unwrap_or(false)
-        || riscv_soc_virtio_inner;
-    let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]);
-    let inner_uart_log = config_str(&desc.config, &["riscv_soc_inner_uart_log"]);
-    if !riscv_soc
-        && (inner_os.is_some()
-            || inner_uart_log.is_some()
-            || riscv_soc_virtio_blk
-            || riscv_soc_virtio_inner)
-    {
-        return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner require riscv_soc = true",
-            desc.id
-        ));
-    }
-    if riscv_soc_virtio_inner && inner_os.is_none() {
-        return Err(format!(
-            "x86 CPU '{}': riscv_soc_virtio_inner requires riscv_soc_inner_os",
             desc.id
         ));
     }

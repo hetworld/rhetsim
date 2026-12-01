@@ -5,6 +5,8 @@ mod acpi;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 pub mod bzimage;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+mod iommu;
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 mod kvm;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 mod uart;
