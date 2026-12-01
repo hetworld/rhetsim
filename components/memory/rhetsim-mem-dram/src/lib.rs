@@ -237,6 +237,42 @@ impl Dram {
         (data.as_ptr() as *mut u8, self.base, data.len() as u64)
     }
 
+    /// Copy `out.len()` bytes starting at guest physical `offset`.
+    pub fn read_bytes(&self, offset: u64, out: &mut [u8]) -> OmniResult<()> {
+        let data = self
+            .data
+            .read()
+            .map_err(|error| OmniError::Internal(error.to_string()))?;
+        let start = usize::try_from(offset)
+            .ok()
+            .filter(|start| {
+                start
+                    .checked_add(out.len())
+                    .is_some_and(|end| end <= data.len())
+            })
+            .ok_or(OmniError::AddressNotMapped(self.base + offset))?;
+        out.copy_from_slice(&data[start..start + out.len()]);
+        Ok(())
+    }
+
+    /// Write bytes starting at guest physical `offset`.
+    pub fn write_bytes(&self, offset: u64, bytes: &[u8]) -> OmniResult<()> {
+        let mut data = self
+            .data
+            .write()
+            .map_err(|error| OmniError::Internal(error.to_string()))?;
+        let start = usize::try_from(offset)
+            .ok()
+            .filter(|start| {
+                start
+                    .checked_add(bytes.len())
+                    .is_some_and(|end| end <= data.len())
+            })
+            .ok_or(OmniError::AddressNotMapped(self.base + offset))?;
+        data[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// Enable the MTTCG fast path: data accesses switch to raw pointer
     /// reads/writes and host atomics. Returns the shared handle, or `None` if
     /// the backing buffer is not 8-byte aligned. Must be called before any

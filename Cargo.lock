@@ -643,6 +643,8 @@ dependencies = [
  "rhetsim-mem-sram",
  "rhetsim-platform",
  "rhetsim-runtime",
+ "rhetsim-virtio",
+ "rhetsim-virtio-blk",
  "rhetsim-virtio-console",
  "serde_json",
  "tracing",

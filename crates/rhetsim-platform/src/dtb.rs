@@ -11,6 +11,10 @@ use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
 use std::path::Path;
 use thiserror::Error;
 
+/// First virtio-mmio window; PLIC source 1 and up (the UART owns source 10).
+const VIRTIO_MMIO_BASE: u64 = 0x1000_1000;
+const VIRTIO_MMIO_SIZE: u64 = 0x1000;
+
 #[derive(Debug, Error)]
 pub enum DtbError {
     #[error("{0}")]
@@ -274,6 +278,19 @@ impl<'a> DtbBuilder<'a> {
         uart.set_property(Property::cells("reg-io-width", &[1]));
         soc.add_child(uart);
 
+        for (index, device) in units.virtio_blks.iter().enumerate() {
+            let default_base = VIRTIO_MMIO_BASE + index as u64 * VIRTIO_MMIO_SIZE;
+            let base = unit_base(self.manifest, device, default_base);
+            let size = unit_size(self.manifest, device, VIRTIO_MMIO_SIZE);
+            let irq = config_u64(&device.config, "irq").unwrap_or(1 + index as u64) as u32;
+            let mut virtio = Node::new(format!("virtio_mmio@{base:x}"));
+            virtio.set_property(Property::strings("compatible", &["virtio,mmio"]));
+            virtio.set_property(Property::cells("reg", &reg_cells(base, size)));
+            virtio.set_property(Property::cells("interrupt-parent", &[plic_phandle]));
+            virtio.set_property(Property::cells("interrupts", &[irq]));
+            soc.add_child(virtio);
+        }
+
         root.add_child(soc);
 
         Ok(Fdt { root })
@@ -307,6 +324,10 @@ impl<'a> DtbBuilder<'a> {
             .iter()
             .find(|unit| unit.kind == "rhetsim-io-uart")
             .ok_or_else(|| DtbError::invalid("manifest has no rhetsim-io-uart unit"))?;
+        let virtio_blks = units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-io-virtio-blk")
+            .collect();
 
         Ok(PlatformUnits {
             cpus,
@@ -314,6 +335,7 @@ impl<'a> DtbBuilder<'a> {
             clint,
             plic,
             uart,
+            virtio_blks,
         })
     }
 
@@ -419,6 +441,7 @@ struct PlatformUnits<'a> {
     clint: &'a UnitDesc,
     plic: &'a UnitDesc,
     uart: &'a UnitDesc,
+    virtio_blks: Vec<&'a UnitDesc>,
 }
 
 fn config_u64(config: &serde_json::Value, key: &str) -> Option<u64> {
@@ -549,6 +572,54 @@ mod tests {
         let serial = fdt.find("/soc/serial@10000000").expect("serial");
         let plic_phandle = plic.cells("phandle").expect("plic phandle")[0];
         assert_eq!(serial.cells("interrupt-parent"), Some(vec![plic_phandle]));
+    }
+
+    #[test]
+    fn emits_virtio_mmio_nodes() {
+        let mut manifest = load_from_file(&reference("riscv-virt-advanced.toml")).expect("load");
+        manifest.units.push(UnitDesc {
+            id: "virtio-blk0".to_string(),
+            kind: "rhetsim-io-virtio-blk".to_string(),
+            template: None,
+            backend: Default::default(),
+            timing: Default::default(),
+            config: serde_json::json!({
+                "disk": "disk.img",
+                "base": 0x1000_1000u64,
+                "irq": 1,
+            }),
+            sub_units: Vec::new(),
+            count: None,
+            depends_on: Vec::new(),
+        });
+        for bus in &mut manifest.buses {
+            if let BusDesc::Mem { targets, .. } = bus {
+                targets.push(rhetsim_manifest::manifest::MemTargetDesc {
+                    unit: "virtio-blk0".to_string(),
+                    base: 0x1000_1000,
+                    size: Some(0x1000),
+                    visible_to: None,
+                });
+            }
+        }
+        let bytes = DtbBuilder::new(&manifest, &RiscvProfileSource)
+            .expect("builder")
+            .build()
+            .expect("build DTB");
+        let fdt = Fdt::parse(&bytes).expect("parse");
+        let node = fdt
+            .find("/soc/virtio_mmio@10001000")
+            .expect("virtio-mmio node");
+        assert_eq!(
+            node.property("compatible")
+                .and_then(|property| property.as_strings()),
+            Some(vec!["virtio,mmio"])
+        );
+        assert_eq!(node.cells("reg"), Some(vec![0, 0x1000_1000, 0, 0x1000]));
+        assert_eq!(node.cells("interrupts"), Some(vec![1]));
+        let plic = fdt.find("/soc/interrupt-controller@c000000").expect("plic");
+        let phandle = plic.cells("phandle").expect("plic phandle")[0];
+        assert_eq!(node.cells("interrupt-parent"), Some(vec![phandle]));
     }
 
     #[test]

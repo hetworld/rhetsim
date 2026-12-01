@@ -11,14 +11,18 @@ mod x86_manifest;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
+use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqLine, IrqSink};
-use rhetsim_core::mem::{MemAttrs, MemTarget};
+use rhetsim_core::mem::{GuestMem, MemAttrs, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps};
 use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
+use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
 use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
 use rhetsim_runtime::scheduler::Scheduler;
+use rhetsim_virtio::{VirtioMmio, VIRTIO_MMIO_SIZE};
+use rhetsim_virtio_blk::VirtioBlk;
 use std::collections::HashMap;
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::Path;
@@ -456,6 +460,246 @@ fn idle_wait(
     }
 }
 
+/// First virtio-mmio window and PLIC source used by `--virtio-blk`.
+const VIRTIO_MMIO_FIRST_BASE: u64 = 0x1000_1000;
+/// UART0 occupies PLIC source 10; virtio-mmio devices start at source 1.
+const VIRTIO_MMIO_FIRST_IRQ: u32 = 1;
+
+struct VirtioBlkSpec {
+    disk: String,
+    base: u64,
+    irq: u32,
+    size: u64,
+}
+
+/// Collect virtio-mmio block devices declared by manifest units.
+fn manifest_virtio_blk_specs(manifest: &Manifest, manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
+    let mut specs = Vec::new();
+    for unit in manifest
+        .units
+        .iter()
+        .filter(|unit| unit.kind == "rhetsim-io-virtio-blk")
+    {
+        let Some(disk) = unit.config.get("disk").and_then(|value| value.as_str()) else {
+            warn!(target: "platform", "virtio-blk unit '{}' has no disk path", unit.id);
+            continue;
+        };
+        let index = specs.len() as u64;
+        let base = unit
+            .config
+            .get("base")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(VIRTIO_MMIO_FIRST_BASE + index * VIRTIO_MMIO_SIZE);
+        let irq = unit
+            .config
+            .get("irq")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(u64::from(VIRTIO_MMIO_FIRST_IRQ) + index) as u32;
+        let size = unit
+            .config
+            .get("size")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(VIRTIO_MMIO_SIZE);
+        specs.push(VirtioBlkSpec {
+            disk: resolve_disk(disk, manifest_dir),
+            base,
+            irq,
+            size,
+        });
+    }
+    specs
+}
+
+/// Collect virtio-mmio block devices from `--virtio-blk` flags.
+fn cli_virtio_blk_specs(args: &[String], manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
+    parse_str_all(args, "--virtio-blk")
+        .iter()
+        .enumerate()
+        .map(|(index, disk)| VirtioBlkSpec {
+            disk: resolve_disk(disk, manifest_dir),
+            base: VIRTIO_MMIO_FIRST_BASE + index as u64 * VIRTIO_MMIO_SIZE,
+            irq: VIRTIO_MMIO_FIRST_IRQ + index as u32,
+            size: VIRTIO_MMIO_SIZE,
+        })
+        .collect()
+}
+
+fn resolve_disk(path: &str, manifest_dir: &Path) -> String {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_string_lossy().into_owned()
+    } else {
+        manifest_dir.join(path).to_string_lossy().into_owned()
+    }
+}
+
+/// Parse a decimal or `0x`-prefixed address argument.
+fn parse_addr(args: &[String], flag: &str, default: u64) -> u64 {
+    let Some(value) = parse_str_opt(args, flag) else {
+        return default;
+    };
+    let parsed = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .or_else(|| value.parse().ok());
+    match parsed {
+        Some(addr) => addr,
+        None => {
+            error!(target: "boot", "invalid address '{value}' for {flag}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Parse a `--memory` override for manifest-mode boots.
+fn memory_override_size(args: &[String]) -> Option<u64> {
+    let value = parse_str_opt(args, "--memory").or_else(|| parse_str_opt(args, "-m"))?;
+    match quick::parse_size(&value) {
+        Ok(size) if size > 0 => Some(size),
+        _ => {
+            error!(target: "boot", "invalid memory size '{value}'");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Patch `/chosen`, the memory size and virtio-mmio nodes into a DTB.
+fn patch_boot_dtb(
+    data: &[u8],
+    bootargs: Option<&str>,
+    initrd: Option<(u64, u64)>,
+    memory_size: Option<u64>,
+    devices: &[VirtioBlkSpec],
+) -> Result<Vec<u8>, String> {
+    let mut fdt = Fdt::parse(data).map_err(|error| error.to_string())?;
+    fdt.patch_chosen(&ChosenPatch {
+        bootargs: bootargs.map(str::to_string),
+        initrd,
+    })
+    .map_err(|error| error.to_string())?;
+    if let Some(size) = memory_size {
+        let node = find_node_with_device_type(&mut fdt.root, "memory")
+            .ok_or_else(|| "DTB has no memory node".to_string())?;
+        let base = node
+            .cells("reg")
+            .and_then(|cells| match cells.as_slice() {
+                [high, low, ..] => Some((u64::from(*high) << 32) | u64::from(*low)),
+                _ => None,
+            })
+            .ok_or_else(|| "memory node has no usable reg property".to_string())?;
+        node.set_property(Property::cells("reg", &address_size_cells(base, size)));
+    }
+    if !devices.is_empty() {
+        let plic = plic_phandle(&fdt.root).ok_or_else(|| "DTB has no PLIC phandle".to_string())?;
+        let nodes: Vec<Node> = devices
+            .iter()
+            .map(|device| {
+                let mut node = Node::new(format!("virtio_mmio@{:x}", device.base));
+                node.set_property(Property::strings("compatible", &["virtio,mmio"]));
+                node.set_property(Property::cells(
+                    "reg",
+                    &address_size_cells(device.base, device.size),
+                ));
+                node.set_property(Property::cells("interrupt-parent", &[plic]));
+                node.set_property(Property::cells("interrupts", &[device.irq]));
+                node
+            })
+            .collect();
+        let parent = match fdt
+            .root
+            .children
+            .iter()
+            .position(|child| child.name == "soc")
+        {
+            Some(index) => &mut fdt.root.children[index],
+            None => &mut fdt.root,
+        };
+        for node in nodes {
+            // Generated DTBs already carry the nodes; only add missing ones.
+            if parent.child(&node.name).is_none() {
+                parent.add_child(node);
+            }
+        }
+    }
+    fdt.to_bytes().map_err(|error| error.to_string())
+}
+
+fn address_size_cells(base: u64, size: u64) -> Vec<u32> {
+    vec![
+        (base >> 32) as u32,
+        base as u32,
+        (size >> 32) as u32,
+        size as u32,
+    ]
+}
+
+fn find_node_with_device_type<'a>(node: &'a mut Node, kind: &str) -> Option<&'a mut Node> {
+    if node.string("device_type") == Some(kind) {
+        return Some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = find_node_with_device_type(child, kind) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn plic_phandle(node: &Node) -> Option<u32> {
+    let compatible = node.property("compatible")?;
+    let is_plic = compatible
+        .as_strings()
+        .is_some_and(|values| values.contains(&"riscv,plic0"))
+        || compatible.as_str() == Some("riscv,plic0");
+    if is_plic {
+        return node
+            .cells("phandle")
+            .and_then(|cells| cells.first().copied());
+    }
+    node.children.iter().find_map(plic_phandle)
+}
+
+/// [`GuestMem`] view over a DRAM unit for device DMA.
+struct DramGuestMem {
+    dram: Arc<rhetsim_mem_dram::Dram>,
+    base: u64,
+}
+
+impl DramGuestMem {
+    fn new(dram: Arc<rhetsim_mem_dram::Dram>, base: u64) -> Self {
+        Self { dram, base }
+    }
+
+    fn check(&self, addr: u64, len: usize) -> OmniResult<()> {
+        let end = addr
+            .checked_add(len as u64)
+            .ok_or(OmniError::AddressNotMapped(addr))?;
+        let limit = self
+            .base
+            .checked_add(self.dram.size())
+            .ok_or(OmniError::AddressNotMapped(addr))?;
+        if addr < self.base || end > limit {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(())
+    }
+}
+
+impl GuestMem for DramGuestMem {
+    fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+        self.check(addr, len)?;
+        let mut out = vec![0u8; len];
+        self.dram.read_bytes(addr - self.base, &mut out)?;
+        Ok(out)
+    }
+
+    fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
+        self.check(addr, data.len())?;
+        self.dram.write_bytes(addr - self.base, data)
+    }
+}
+
 pub(crate) fn boot_riscv_linux(
     manifest: &Manifest,
     manifest_dir: &Path,
@@ -482,6 +726,16 @@ pub(crate) fn boot_riscv_linux(
     let kernel_data = read_required(&kernel_path, "kernel");
     let mut dtb_data = read_required(&dtb_path, "DTB");
     let initrd_data = initrd_path.as_deref().map(|p| read_required(p, "initrd"));
+    let memory_size = memory_override_size(args);
+    // Quick mode materializes `--virtio-blk` into manifest units; prefer the
+    // manifest so a quick-mode boot does not attach every disk twice.
+    let mut devices = manifest_virtio_blk_specs(manifest, manifest_dir);
+    if devices.is_empty() {
+        devices = cli_virtio_blk_specs(args, manifest_dir);
+    }
+    let bootargs = parse_str_opt(args, "--append")
+        .or_else(|| parse_str_opt(args, "-append"))
+        .or_else(|| boot.append.clone());
 
     let dram_desc = manifest
         .units
@@ -534,11 +788,13 @@ pub(crate) fn boot_riscv_linux(
         }
     }
 
-    let dram_size = cfg_usize(
-        &dram_desc.config,
-        "size",
-        cfg_usize(&dram_desc.config, "size_mb", 64) * 1024 * 1024,
-    );
+    let dram_size = memory_size.map(|size| size as usize).unwrap_or_else(|| {
+        cfg_usize(
+            &dram_desc.config,
+            "size",
+            cfg_usize(&dram_desc.config, "size_mb", 64) * 1024 * 1024,
+        )
+    });
     let dram_base = cfg_u64(&dram_desc.config, "base", 0x8000_0000);
     let clint_harts = cfg_usize(&clint_desc.config, "num_harts", num_harts).max(num_harts);
     let clint_base = cfg_u64(&clint_desc.config, "base", 0x0200_0000);
@@ -548,15 +804,23 @@ pub(crate) fn boot_riscv_linux(
         cfg_usize(&plic_desc.config, "num_contexts", num_harts * 2).max(num_harts * 2);
 
     let fw_addr = boot.firmware_addr.unwrap_or(dram_base);
-    let kernel_addr = boot.kernel_addr.unwrap_or(dram_base + 0x0020_0000);
-    let dtb_addr = boot.dtb_addr.unwrap_or(dram_base + 0x0200_0000);
-    let initrd_addr = parse_opt(
+    let kernel_addr = parse_addr(
+        args,
+        "--kernel-addr",
+        boot.kernel_addr.unwrap_or(dram_base + 0x0020_0000),
+    );
+    let dtb_addr = parse_addr(
+        args,
+        "--dtb-addr",
+        boot.dtb_addr.unwrap_or(dram_base + 0x0200_0000),
+    );
+    let initrd_addr = parse_addr(
         args,
         "--initrd-addr",
         boot.initrd_addr.unwrap_or(dram_base + 0x0300_0000),
     );
 
-    if let Some(data) = initrd_data.as_ref() {
+    let initrd_range = if let Some(data) = initrd_data.as_ref() {
         let initrd_end = match initrd_addr.checked_add(data.len() as u64) {
             Some(v) => v,
             None => {
@@ -570,11 +834,23 @@ pub(crate) fn boot_riscv_linux(
                 initrd_addr, initrd_end, dram_base, dram_base + dram_size as u64);
             std::process::exit(1);
         }
-        if let Err(e) = patch_dtb_initrd(&mut dtb_data, initrd_addr, initrd_end) {
-            error!(target: "boot", "failed to patch DTB for initrd: {e}");
+        info!(target: "boot", "  Initrd  @ 0x{:08X}  ({} bytes)", initrd_addr, data.len());
+        Some((initrd_addr, initrd_end))
+    } else {
+        None
+    };
+    match patch_boot_dtb(
+        &dtb_data,
+        bootargs.as_deref(),
+        initrd_range,
+        memory_size,
+        &devices,
+    ) {
+        Ok(patched) => dtb_data = patched,
+        Err(err) => {
+            error!(target: "boot", "failed to patch DTB: {err}");
             std::process::exit(1);
         }
-        info!(target: "boot", "  Initrd  @ 0x{:08X}  ({} bytes)", initrd_addr, data.len());
     }
 
     info!(target: "boot", "Boot layout:");
@@ -635,6 +911,40 @@ pub(crate) fn boot_riscv_linux(
         None,
     )
     .unwrap();
+
+    for device in &devices {
+        let backend = match VirtioBlk::from_path(Path::new(&device.disk)) {
+            Ok(backend) => backend,
+            Err(err) => {
+                error!(
+                    target: "boot",
+                    "cannot open virtio-blk disk '{}': {err}", device.disk
+                );
+                std::process::exit(1);
+            }
+        };
+        let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+        let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, device.irq);
+        let mmio = Arc::new(VirtioMmio::new(
+            device.base,
+            device.size,
+            Box::new(backend),
+            guest_mem,
+            irq,
+        ));
+        bus.map(
+            mmio as Arc<dyn MemTarget>,
+            device.base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        info!(
+            target: "boot",
+            "  virtio-blk @ 0x{:08X} (IRQ {}) <- {}",
+            device.base, device.irq, device.disk
+        );
+    }
     let bus = Arc::new(bus);
 
     // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
@@ -1041,136 +1351,6 @@ fn resolve_opt_path(
         return Some(cli_val);
     }
     manifest_val.map(|name| manifest_dir.join(name).to_string_lossy().into_owned())
-}
-
-fn fdt_be32(data: &[u8], off: usize) -> Result<u32, String> {
-    data.get(off..off + 4)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| "truncated FDT".to_string())
-}
-
-fn fdt_cstr(data: &[u8], start: usize, end: usize) -> Result<String, String> {
-    if start >= end || end > data.len() {
-        return Err("bad FDT string range".to_string());
-    }
-    let bytes = &data[start..end];
-    let len = bytes
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| "unterminated FDT string".to_string())?;
-    std::str::from_utf8(&bytes[..len])
-        .map(|s| s.to_string())
-        .map_err(|e| format!("invalid FDT string: {e}"))
-}
-
-/// Write the initrd range into /chosen's linux,initrd-start/end properties.
-/// The DTB must be compiled from a DTS that already contains both properties.
-fn patch_dtb_initrd(dtb: &mut [u8], start: u64, end: u64) -> Result<(), String> {
-    const FDT_MAGIC: u32 = 0xd00d_feed;
-    if dtb.len() < 40 {
-        return Err("DTB too small".to_string());
-    }
-    if fdt_be32(dtb, 0)? != FDT_MAGIC {
-        return Err("bad DTB magic".to_string());
-    }
-    let off_struct = fdt_be32(dtb, 8)? as usize;
-    let off_strings = fdt_be32(dtb, 12)? as usize;
-    let size_strings = fdt_be32(dtb, 32)? as usize;
-    let size_struct = fdt_be32(dtb, 36)? as usize;
-    let end_struct = off_struct
-        .checked_add(size_struct)
-        .ok_or_else(|| "bad FDT structure range".to_string())?;
-    let end_strings = off_strings
-        .checked_add(size_strings)
-        .ok_or_else(|| "bad FDT strings range".to_string())?;
-    if end_struct > dtb.len() || end_strings > dtb.len() {
-        return Err("FDT block exceeds file".to_string());
-    }
-
-    let mut pos = off_struct;
-    let mut depth = 0usize;
-    let mut in_chosen = false;
-    let mut found_start = false;
-    let mut found_end = false;
-
-    while pos + 4 <= end_struct {
-        let token = fdt_be32(dtb, pos)?;
-        pos += 4;
-        match token {
-            1 => {
-                // FDT_BEGIN_NODE
-                let name_start = pos;
-                while pos < end_struct && dtb[pos] != 0 {
-                    pos += 1;
-                }
-                if pos >= end_struct {
-                    return Err("unterminated FDT node name".to_string());
-                }
-                let name = std::str::from_utf8(&dtb[name_start..pos]).unwrap_or("");
-                pos += 1;
-                pos = (pos + 3) & !3;
-                depth += 1;
-                if depth == 2 && name == "chosen" {
-                    in_chosen = true;
-                }
-            }
-            2 => {
-                // FDT_END_NODE
-                if in_chosen && depth == 2 {
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-            }
-            3 => {
-                // FDT_PROP
-                let len = fdt_be32(dtb, pos)? as usize;
-                pos += 4;
-                let nameoff = fdt_be32(dtb, pos)? as usize;
-                pos += 4;
-                let value_off = pos;
-                if value_off + len > end_struct {
-                    return Err("FDT property exceeds structure block".to_string());
-                }
-                if in_chosen && depth == 2 {
-                    let name_start = off_strings
-                        .checked_add(nameoff)
-                        .ok_or_else(|| "bad FDT property name offset".to_string())?;
-                    let name = fdt_cstr(dtb, name_start, end_strings)?;
-                    let (is_start, is_end) = match name.as_str() {
-                        "linux,initrd-start" => (true, false),
-                        "linux,initrd-end" => (false, true),
-                        _ => (false, false),
-                    };
-                    if is_start || is_end {
-                        if len != 8 {
-                            return Err(format!(
-                                "{name} must be 2 address cells (8 bytes), got {len}"
-                            ));
-                        }
-                        let value = if is_start { start } else { end };
-                        dtb[value_off..value_off + 8].copy_from_slice(&value.to_be_bytes());
-                        if is_start {
-                            found_start = true;
-                        }
-                        if is_end {
-                            found_end = true;
-                        }
-                    }
-                }
-                pos += (len + 3) & !3;
-            }
-            4 => {}     // FDT_NOP
-            9 => break, // FDT_END
-            other => return Err(format!("unknown FDT token 0x{other:x}")),
-        }
-    }
-
-    if !found_start || !found_end {
-        return Err(
-            "DTB lacks /chosen linux,initrd-start/end; rebuild it from the updated DTS".to_string(),
-        );
-    }
-    Ok(())
 }
 
 fn resolve_path(

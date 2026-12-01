@@ -37,6 +37,8 @@ pub struct QuickConfig {
     pub initrd: Option<String>,
     pub dtb: Option<String>,
     pub append: Option<String>,
+    /// Disk images attached through virtio-mmio block devices.
+    pub virtio_blk: Vec<String>,
     pub nographic: bool,
     pub dtb_out: Option<String>,
     pub print_manifest: bool,
@@ -71,6 +73,7 @@ impl Default for QuickConfig {
             initrd: None,
             dtb: None,
             append: None,
+            virtio_blk: Vec::new(),
             nographic: false,
             dtb_out: None,
             print_manifest: false,
@@ -211,6 +214,11 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "-append" | "--append" => {
                 config.append = Some(take_value(args, &mut index, inline, flag)?);
             }
+            "--virtio-blk" => {
+                config
+                    .virtio_blk
+                    .push(take_value(args, &mut index, inline, flag)?);
+            }
             "-nographic" | "--nographic" => {
                 config.nographic = true;
             }
@@ -246,11 +254,11 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             }
             "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
             | "--virtio-rng" | "--riscv-soc" => {}
-            "--steps" | "--initrd-addr" | "--uart-log" | "--log-level" | "--log-file"
-            | "--trace" | "--trace-file" | "--time" | "--quantum" | "--mttcg-mode"
-            | "--mttcg-clock" | "--mttcg-slice" | "--load-addr" | "--entry" | "--stack"
-            | "--max-exits" | "--mode" | "--boot-timeout" | "--virtio-blk" | "--net-backend"
-            | "--max-reboots" => {
+            "--steps" | "--initrd-addr" | "--kernel-addr" | "--dtb-addr" | "--uart-log"
+            | "--log-level" | "--log-file" | "--trace" | "--trace-file" | "--time"
+            | "--quantum" | "--mttcg-mode" | "--mttcg-clock" | "--mttcg-slice" | "--load-addr"
+            | "--entry" | "--stack" | "--max-exits" | "--mode" | "--boot-timeout"
+            | "--net-backend" | "--max-reboots" => {
                 if inline.is_none() {
                     index += 1;
                 }
@@ -334,7 +342,7 @@ fn parse_smp(value: &str) -> Result<(usize, Option<usize>), String> {
     Ok((smp, sockets))
 }
 
-fn parse_size(value: &str) -> Result<u64, String> {
+pub(crate) fn parse_size(value: &str) -> Result<u64, String> {
     let mut text = value.trim().to_ascii_lowercase();
     if text.is_empty() {
         return Err("-m requires a size".to_string());
@@ -417,16 +425,32 @@ pub fn build_manifest(config: &QuickConfig) -> Result<Manifest, String> {
         initiators.push(id);
     }
 
+    let mut targets = vec![
+        target("dram0", DRAM_BASE, config.memory),
+        target("clint0", CLINT_BASE, CLINT_SIZE),
+        target("plic0", PLIC_BASE, PLIC_SIZE),
+        target("uart0", UART_BASE, UART_SIZE),
+    ];
+    for (index, disk) in config.virtio_blk.iter().enumerate() {
+        let id = format!("virtio-blk{index}");
+        let base = crate::VIRTIO_MMIO_FIRST_BASE + index as u64 * rhetsim_virtio::VIRTIO_MMIO_SIZE;
+        units.push(unit(
+            &id,
+            "rhetsim-io-virtio-blk",
+            json!({
+                "disk": disk,
+                "base": base,
+                "irq": crate::VIRTIO_MMIO_FIRST_IRQ + index as u32,
+            }),
+        ));
+        targets.push(target(&id, base, rhetsim_virtio::VIRTIO_MMIO_SIZE));
+    }
+
     let buses = vec![BusDesc::Mem {
         id: "sys-bus".to_string(),
         overlap: false,
         initiators,
-        targets: vec![
-            target("dram0", DRAM_BASE, config.memory),
-            target("clint0", CLINT_BASE, CLINT_SIZE),
-            target("plic0", PLIC_BASE, PLIC_SIZE),
-            target("uart0", UART_BASE, UART_SIZE),
-        ],
+        targets,
     }];
 
     Ok(Manifest {
@@ -783,6 +807,48 @@ mod tests {
         assert!(config.nographic);
         assert_eq!(config.dtb_out.as_deref(), Some("out.dtb"));
         assert_eq!(config.cpu_profile().unwrap(), "rhetsim-rv64-advanced");
+    }
+
+    #[test]
+    fn parses_virtio_blk_flags() {
+        let args = vec![
+            "rhetsim-cli".to_string(),
+            "-machine".to_string(),
+            "advanced".to_string(),
+            "--virtio-blk".to_string(),
+            "disk.img".to_string(),
+            "--virtio-blk=other.qcow2".to_string(),
+        ];
+        let config = parse(&args).expect("parse");
+        assert_eq!(config.virtio_blk, vec!["disk.img", "other.qcow2"]);
+    }
+
+    #[test]
+    fn manifest_attaches_virtio_blk_units() {
+        let config = QuickConfig {
+            virtio_blk: vec!["disk.img".to_string()],
+            memory: 512 * 1024 * 1024,
+            ..QuickConfig::default()
+        };
+        let manifest = build_manifest(&config).expect("manifest");
+        let unit = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-io-virtio-blk")
+            .expect("virtio-blk unit");
+        assert_eq!(unit.config["disk"], "disk.img");
+        assert_eq!(unit.config["irq"], 1);
+        let target = manifest
+            .buses
+            .iter()
+            .find_map(|bus| match bus {
+                BusDesc::Mem { targets, .. } => {
+                    targets.iter().find(|target| target.unit == unit.id)
+                }
+                _ => None,
+            })
+            .expect("bus target");
+        assert_eq!(target.base, crate::VIRTIO_MMIO_FIRST_BASE);
     }
 
     #[test]
