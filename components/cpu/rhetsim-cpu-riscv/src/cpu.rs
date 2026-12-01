@@ -867,16 +867,24 @@ impl RiscvCpu {
             if lo & 0x3 != 0x3 {
                 Ok(lo as u64)
             } else {
-                if !pmp::check(
-                    &cpu.csr,
-                    cpu.effective_priv(mmu::AccessType::Fetch),
-                    pa,
-                    4,
-                    mmu::AccessType::Fetch,
-                ) {
+                // A 32-bit instruction crossing a page boundary needs its own
+                // translation for the second halfword; physical pages are not
+                // guaranteed to be contiguous.
+                let hi_pa = if pc & 0xfff == 0xffe {
+                    match cpu.translate(pc + 2, mmu::AccessType::Fetch, 2) {
+                        Ok(hi_pa) => hi_pa,
+                        Err(fault) => return Err((fault.cause, fault.tval)),
+                    }
+                } else {
+                    pa + 2
+                };
+                let mode = cpu.effective_priv(mmu::AccessType::Fetch);
+                if !pmp::check(&cpu.csr, mode, pa, 2, mmu::AccessType::Fetch)
+                    || !pmp::check(&cpu.csr, mode, hi_pa, 2, mmu::AccessType::Fetch)
+                {
                     return Err((1, pc));
                 }
-                let hi = cpu.phys_read(pa + 2, 2) as u16;
+                let hi = cpu.phys_read(hi_pa, 2) as u16;
                 Ok(((hi as u64) << 16) | lo as u64)
             }
         };
@@ -1046,11 +1054,27 @@ impl RiscvCpu {
         } else {
             self.insn_size = 4;
             let mode = self.effective_priv(mmu::AccessType::Fetch);
-            if !pmp::check(&self.csr, mode, fetch_pa, 4, mmu::AccessType::Fetch) {
+            // A 32-bit instruction crossing a page boundary needs its own
+            // translation for the second halfword; physical pages are not
+            // guaranteed to be contiguous.
+            let hi_pa = if self.pc & 0xfff == 0xffe {
+                match self.translate(self.pc + 2, mmu::AccessType::Fetch, 2) {
+                    Ok(pa) => pa,
+                    Err(fault) => {
+                        self.take_trap(fault.cause, fault.tval);
+                        return;
+                    }
+                }
+            } else {
+                fetch_pa + 2
+            };
+            if !pmp::check(&self.csr, mode, fetch_pa, 2, mmu::AccessType::Fetch)
+                || !pmp::check(&self.csr, mode, hi_pa, 2, mmu::AccessType::Fetch)
+            {
                 self.take_trap(1, self.pc);
                 return;
             }
-            let raw = (self.phys_read(fetch_pa + 2, 2) as u32) << 16 | half as u32;
+            let raw = (self.phys_read(hi_pa, 2) as u32) << 16 | half as u32;
             (raw, decode(raw))
         };
 
@@ -3950,6 +3974,18 @@ mod tests {
         assert_eq!(jit_cpu.reg(19), u64::MAX);
         assert_eq!(jit_cpu.reg(24), u64::MAX);
         assert_ne!(jit_cpu.csr().fcsr & (1 << 4), 0, "NV flag missing");
+    }
+
+    #[test]
+    fn negative_load_offset() {
+        // ld a5, -1970(a5); ecall
+        let mut cpu = cpu_with(&[0x84E7_B783, 0x0000_0073]);
+        cpu.load_binary(&0x1122_3344_5566_7788u64.to_le_bytes(), 0x100);
+        cpu.set_reg(15, 0x8000_0000 + 0x100 + 1970);
+        cpu.set_pc(0x8000_0000);
+        cpu.set_jit_enabled(false);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(15), 0x1122_3344_5566_7788);
     }
 
     #[test]
