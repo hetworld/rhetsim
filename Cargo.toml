@@ -29,6 +29,7 @@ members = [
     "components/char/rhetsim-virtio-rng",
     "components/io/rhetsim-io-dma",
     "components/io/rhetsim-io-mailbox",
+    "components/misc/rhetsim-misc-sifive-test",
     "components/accel/rhetsim-accel-gpgpu",
     "components/accel/rhetsim-accel-dpu",
     "components/accel/rhetsim-accel-riscv-soc",
