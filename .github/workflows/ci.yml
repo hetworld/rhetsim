@@ -51,4 +51,5 @@ jobs:
               -A4 /tmp/cargo-test.log | head -160 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          grep -E "^test .* FAILED" /tmp/cargo-test.log | head -10 | sed 's/^/::error::/' || true
+          grep -E "^(failures:|test .* FAILED|thread .* panicked|assertion)" \
+            /tmp/cargo-test.log | head -10 | sed 's/^/::error::/' || true
