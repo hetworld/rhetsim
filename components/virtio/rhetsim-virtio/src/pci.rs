@@ -7,7 +7,7 @@
 
 use rhetsim_bus_pci::{PciConfig, PciFunction};
 use rhetsim_core::error::OmniResult;
-use rhetsim_core::irq::{MsiDesc, MsiSender};
+use rhetsim_core::irq::{IrqLine, MsiDesc, MsiSender};
 use rhetsim_core::mem::GuestMem;
 use std::sync::Arc;
 
@@ -116,6 +116,8 @@ pub struct VirtioPci {
     msix_table: [MsixEntry; MSIX_TABLE_ENTRIES],
     /// GSI currently asserted through the legacy INTx line.
     intx_line: Option<u32>,
+    /// Direct level-triggered INTx line (RISC-V PLIC, tests).
+    intx: Option<IrqLine>,
 }
 
 impl VirtioPci {
@@ -178,7 +180,14 @@ impl VirtioPci {
             isr: 0,
             msix_table: [MsixEntry::default(); MSIX_TABLE_ENTRIES],
             intx_line: None,
+            intx: None,
         }
+    }
+
+    /// Route INTx to a level-triggered line (for example a PLIC source)
+    /// instead of the machine-specific `MsiSender::set_irq_line` path.
+    pub fn set_intx_line(&mut self, line: IrqLine) {
+        self.intx = Some(line);
     }
 
     /// Set the legacy INTx Interrupt Line register (the `_PRT` GSI).
@@ -376,6 +385,10 @@ impl VirtioPci {
     /// Assert the legacy INTx line using the GSI the guest programmed into the
     /// Interrupt Line register.
     fn assert_intx(&mut self) {
+        if let Some(line) = &self.intx {
+            let _ = line.raise();
+            return;
+        }
         if self.intx_line.is_some() {
             return;
         }
@@ -398,6 +411,10 @@ impl VirtioPci {
 
     /// Deassert INTx; the guest acknowledges it by reading the ISR.
     fn clear_intx(&mut self) {
+        if let Some(line) = &self.intx {
+            let _ = line.lower();
+            return;
+        }
         if let Some(gsi) = self.intx_line.take() {
             if std::env::var_os("RHETSIM_INTX_DEBUG").is_some() {
                 eprintln!("virtio-intx clear bdf={:?} gsi={gsi}", self.bdf);

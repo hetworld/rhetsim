@@ -216,6 +216,8 @@ pub struct PciHost {
     config_address: u32,
     host_bridge: HostBridge,
     root_ports: Vec<RootPort>,
+    /// Base of the ECAM (MMCONFIG) window; x86 defaults to [`ECAM_BASE`].
+    ecam_base: u64,
 }
 
 impl Default for PciHost {
@@ -226,6 +228,14 @@ impl Default for PciHost {
 
 impl PciHost {
     pub fn new() -> Self {
+        Self::with_ecam_base(ECAM_BASE)
+    }
+
+    /// Build a host bridge whose ECAM window starts at `ecam_base`.
+    ///
+    /// The x86 machine keeps the legacy 0xE000_0000 default; RISC-V virt uses
+    /// the QEMU-compatible 0x3000_0000 window.
+    pub fn with_ecam_base(ecam_base: u64) -> Self {
         let config = {
             // Q35-style host bridge / DRAM controller.
             let mut config = PciConfig::new(0x8086, 0x29c0, 0, 0x0006_0000, 0);
@@ -239,6 +249,7 @@ impl PciHost {
                 config,
             },
             root_ports: Vec::new(),
+            ecam_base,
         }
     }
 
@@ -315,8 +326,8 @@ impl PciHost {
         Some((bus, device, function, register))
     }
 
-    fn decode_ecam(addr: u64, len: usize) -> Option<((u8, u8, u8), usize)> {
-        let offset = addr.checked_sub(ECAM_BASE)?;
+    fn decode_ecam(&self, addr: u64, len: usize) -> Option<((u8, u8, u8), usize)> {
+        let offset = addr.checked_sub(self.ecam_base)?;
         let end = offset.checked_add(len as u64)?;
         if end > ECAM_SIZE {
             return None;
@@ -333,7 +344,7 @@ impl PciHost {
 
     /// Handle an ECAM (MMCONFIG) read; returns false outside the window.
     pub fn ecam_read(&mut self, addr: u64, data: &mut [u8]) -> bool {
-        let Some((bdf, register)) = Self::decode_ecam(addr, data.len()) else {
+        let Some((bdf, register)) = self.decode_ecam(addr, data.len()) else {
             return false;
         };
         let mut offset = 0;
@@ -352,7 +363,7 @@ impl PciHost {
 
     /// Handle an ECAM (MMCONFIG) write; returns false outside the window.
     pub fn ecam_write(&mut self, addr: u64, data: &[u8]) -> bool {
-        let Some((bdf, register)) = Self::decode_ecam(addr, data.len()) else {
+        let Some((bdf, register)) = self.decode_ecam(addr, data.len()) else {
             return false;
         };
         let mut offset = 0;
