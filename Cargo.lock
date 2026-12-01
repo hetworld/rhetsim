@@ -589,6 +589,7 @@ dependencies = [
 name = "rhetsim-accel-riscv-soc"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-cpu-riscv",

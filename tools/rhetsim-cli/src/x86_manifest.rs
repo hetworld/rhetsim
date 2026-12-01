@@ -112,6 +112,7 @@ fn create_bzimage(
         config_bool(&desc.config, &["riscv_soc_iommu"]).unwrap_or(false) || riscv_soc_vdpa;
     let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]);
     let inner_uart_log = config_str(&desc.config, &["riscv_soc_inner_uart_log"]);
+    let inner_uart_input = config_str(&desc.config, &["riscv_soc_inner_uart_input"]);
     if !riscv_soc
         && (inner_os.is_some()
             || inner_uart_log.is_some()
@@ -134,6 +135,12 @@ fn create_bzimage(
     if riscv_soc_vdpa && inner_os.is_none() {
         return Err(format!(
             "x86 CPU '{}': riscv_soc_vdpa requires riscv_soc_inner_os",
+            desc.id
+        ));
+    }
+    if inner_uart_input.is_some() && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_inner_uart_input requires riscv_soc_inner_os",
             desc.id
         ));
     }
@@ -210,6 +217,9 @@ fn create_bzimage(
             "x86 CPU '{}': config.net_backend requires config.virtio_net",
             desc.id
         ));
+    }
+    if let Some(path) = inner_uart_input {
+        cpu.set_riscv_inner_uart_input(Some(resolve(manifest_dir, path)));
     }
     if let Some(dir) = inner_os {
         let dir = resolve(manifest_dir, dir);

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+libc = { workspace = true }
 rhetsim-core = { workspace = true }
 rhetsim-fdt = { workspace = true }
 rhetsim-bus-pci = { path = "../../bus/rhetsim-bus-pci" }

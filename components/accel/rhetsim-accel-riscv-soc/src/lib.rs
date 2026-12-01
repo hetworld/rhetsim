@@ -30,8 +30,11 @@ use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::{Plic, PlicContextLine};
 use rhetsim_io_uart::Uart;
 use rhetsim_mem_dram::Dram;
+use std::ffi::CString;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -122,6 +125,8 @@ pub struct RiscvSocOptions {
     pub inner_os: Option<Arc<InnerOsBundle>>,
     /// Where to write the inner UART. `None` mirrors it to stdout.
     pub inner_uart_log: Option<PathBuf>,
+    /// FIFO for host keyboard input to the inner UART. `None` is output-only.
+    pub inner_uart_input: Option<PathBuf>,
     /// Map outer guest RAM into the inner SoC and run the M5-D service.
     pub inner_virtio: bool,
 }
@@ -208,6 +213,7 @@ impl RiscvSocDevice {
             guest_size,
             inner_os,
             inner_uart_log,
+            inner_uart_input,
             inner_virtio,
         } = options;
         let os_mode = inner_os.is_some();
@@ -368,6 +374,13 @@ impl RiscvSocDevice {
                 let drain_stop = Arc::clone(&stop);
                 workers.push(thread::spawn(move || {
                     uart_drain_loop(drain_uart, sink, drain_stop);
+                }));
+            }
+            if let Some(input) = inner_uart_input {
+                let input_uart = Arc::clone(&uart);
+                let input_stop = Arc::clone(&stop);
+                workers.push(thread::spawn(move || {
+                    uart_input_loop(input_uart, input, input_stop);
                 }));
             }
         }
@@ -733,6 +746,38 @@ fn load_inner_os_images(dram: &Dram, bundle: &InnerOsBundle) -> OmniResult<()> {
 
 fn ranges_overlap(first_start: u64, first_end: u64, second_start: u64, second_end: u64) -> bool {
     first_start < second_end && second_start < first_end
+}
+
+/// Read host bytes from a FIFO and feed them to the inner UART. A FIFO opened
+/// read-only with `O_NONBLOCK` succeeds before a writer exists; reads return 0
+/// while no writer is connected, so the loop sleeps instead of spinning.
+fn uart_input_loop(uart: Arc<Uart>, path: PathBuf, stop: Arc<AtomicBool>) {
+    let path_bytes = path.as_os_str().as_bytes();
+    let Ok(c_path) = CString::new(path_bytes) else {
+        return;
+    };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut buf = [0u8; 256];
+    while !stop.load(Ordering::Relaxed) {
+        match file.read(&mut buf) {
+            Ok(0) => thread::sleep(Duration::from_millis(10)),
+            Ok(n) => uart.push_input(&buf[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
 }
 
 fn uart_drain_loop(uart: Arc<Uart>, mut sink: Box<dyn Write + Send>, stop: Arc<AtomicBool>) {

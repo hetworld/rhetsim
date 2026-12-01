@@ -178,6 +178,7 @@ fn print_usage() {
         "  --inner-os <dir>     Boot OpenSBI/Linux inside the SoC (fw_jump.bin, Image, inner.dtb, initramfs.cpio)"
     );
     eprintln!("  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)");
+    eprintln!("  --inner-uart-input <fifo>  Feed host keyboard bytes to the inner SoC UART");
     eprintln!("  --riscv-soc-virtio-blk  Attach endpoint virtio-blk function backed by SoC SRAM");
     eprintln!("  --riscv-soc-iommu    Attach virtio-iommu + ACPI VIOT and translate endpoint DMA");
     eprintln!("  --riscv-soc-vdpa     Give the endpoint to the host vDPA subsystem");
@@ -206,6 +207,7 @@ fn print_usage() {
     eprintln!("  config.riscv_soc     Attach the heterogeneous PCIe RISC-V SoC endpoint");
     eprintln!("  config.riscv_soc_inner_os      Boot an OpenSBI/Linux bundle inside the SoC");
     eprintln!("  config.riscv_soc_inner_uart_log  Inner SoC UART log path (default: stdout)");
+    eprintln!("  config.riscv_soc_inner_uart_input  FIFO for keyboard input to the inner UART");
     eprintln!("  config.riscv_soc_virtio_blk    Attach the endpoint virtio-blk function");
     eprintln!("  config.riscv_soc_virtio_inner  Backend virtio-blk with the inner Linux service");
     eprintln!("  config.riscv_soc_iommu  Attach virtio-iommu + ACPI VIOT for endpoint DMA");

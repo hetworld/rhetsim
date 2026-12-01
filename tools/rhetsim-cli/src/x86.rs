@@ -78,6 +78,9 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     if config.inner_uart_log.is_some() {
         return Err("--inner-uart-log requires --inner-os".to_string());
     }
+    if config.inner_uart_input.is_some() {
+        return Err("--inner-uart-input requires --inner-os and a bzImage".to_string());
+    }
     if config.riscv_soc_virtio_blk {
         return Err("--riscv-soc-virtio-blk requires --riscv-soc and a bzImage".to_string());
     }
@@ -267,6 +270,9 @@ fn run_bzimage(
         }
         path => path.map(PathBuf::from),
     };
+    if config.inner_uart_input.is_some() && inner_os.is_none() {
+        return Err("--inner-uart-input requires --inner-os".to_string());
+    }
 
     // Keep one stdin reader across guest reboots; only the vCPU kicker changes.
     let (console_input, _stdin_thread) = if args.iter().any(|arg| arg == "--virtio-console") {
@@ -400,6 +406,9 @@ fn build_bzimage_cpu(
             .map_err(|error| error.to_string())?;
     } else if net_backend.is_some() {
         return Err("--net-backend requires --virtio-net".to_string());
+    }
+    if let Some(path) = crate::parse_str_opt(args, "--inner-uart-input") {
+        cpu.set_riscv_inner_uart_input(Some(PathBuf::from(path)));
     }
     if args.iter().any(|arg| arg == "--riscv-soc") {
         match (inner_os, virtio_blk, virtio_inner) {

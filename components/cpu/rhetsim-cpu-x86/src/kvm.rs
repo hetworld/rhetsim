@@ -666,6 +666,8 @@ pub struct KvmCpu {
     pci: Arc<Mutex<PciHost>>,
     /// Shared IOVA map when a virtio-iommu function is attached.
     iommu_map: Option<Arc<IovaMap>>,
+    /// FIFO for host keyboard input to the inner SoC UART.
+    riscv_inner_uart_input: Option<PathBuf>,
     /// Host-side RX kick state for socket/TAP net backends.
     rx: Arc<RxKickerState>,
     /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
@@ -917,6 +919,7 @@ impl KvmCpu {
             bus: None,
             pci: Arc::new(Mutex::new(PciHost::new())),
             iommu_map: None,
+            riscv_inner_uart_input: None,
             rx: Arc::new(RxKickerState::new()),
             irqchip,
             pit,
@@ -1014,6 +1017,14 @@ impl KvmCpu {
         Ok((u16::from(bdf.0) << 8) | (u16::from(bdf.1) << 3) | u16::from(bdf.2))
     }
 
+    /// Route host keyboard input from `path` (a FIFO) to the inner UART.
+    ///
+    /// Only used in the OpenSBI/Linux inner mode; the path is opened when the
+    /// endpoint is attached.
+    pub fn set_riscv_inner_uart_input(&mut self, path: Option<PathBuf>) {
+        self.riscv_inner_uart_input = path;
+    }
+
     /// Attach the heterogeneous PCIe endpoint with its four-hart RISC-V SoC.
     ///
     /// The device gets the guest-memory view so its DMA engine can copy
@@ -1092,6 +1103,7 @@ impl KvmCpu {
                 guest_size,
                 inner_os,
                 inner_uart_log,
+                inner_uart_input: self.riscv_inner_uart_input.clone(),
                 inner_virtio: virtio_inner,
             },
         )?;
