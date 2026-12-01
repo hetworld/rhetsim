@@ -605,6 +605,11 @@ impl BridgeConfig {
     }
 
     fn is_writable(offset: usize) -> bool {
+        // Root Status (PCIe capability + 0x20, config 0x60) is read-only in
+        // this model. Its PME status bit is write-1-to-clear in hardware, but
+        // there is no PME source, so a write must not set it: Linux clears it
+        // by writing 1, and storing that write would leave a permanent
+        // pending PME that the shared INTx handler reports as spurious.
         matches!(
             offset,
             0x04..=0x05
@@ -618,7 +623,6 @@ impl BridgeConfig {
                 | 0x50..=0x51
                 | 0x58..=0x59
                 | 0x5c..=0x5d
-                | 0x60..=0x63
         )
     }
 }
