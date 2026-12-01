@@ -47,7 +47,7 @@ use regs::*;
 
 pub use regs::{
     DEVICE_ID, HART_COUNT, INNER_OS_DRAM_SIZE, INNER_OS_DTB_ADDR, INNER_OS_FW_ADDR,
-    INNER_OS_INITRD_ADDR, INNER_OS_KERNEL_ADDR, VENDOR_ID,
+    INNER_OS_INITRD_ADDR, INNER_OS_KERNEL_ADDR, VENDOR_ID, VIRTIO_SRAM_BASE, VIRTIO_SRAM_SIZE,
 };
 
 /// Files in an inner OS bundle directory.
@@ -155,6 +155,7 @@ pub struct RiscvSocDevice {
     bdf: (u8, u8, u8),
     state: Arc<Mutex<State>>,
     dram: Arc<Dram>,
+    virtio_sram: Arc<Dram>,
     plic: Arc<Plic>,
     stop: Arc<AtomicBool>,
     dma: Arc<DmaContext>,
@@ -234,6 +235,11 @@ impl RiscvSocDevice {
         } else {
             dram.write_bulk(0, FIRMWARE)?;
         }
+        let virtio_sram = Arc::new(Dram::with_base(
+            "riscv-soc-virtio-sram",
+            VIRTIO_SRAM_SIZE,
+            VIRTIO_SRAM_BASE,
+        ));
 
         let plic = Arc::new(Plic::new(
             "riscv-soc-plic",
@@ -269,6 +275,12 @@ impl RiscvSocDevice {
         bus.map(
             Arc::clone(&uart) as Arc<dyn MemTarget>,
             UART_BASE,
+            MemAttrs::rw(),
+            None,
+        )?;
+        bus.map(
+            Arc::clone(&virtio_sram) as Arc<dyn MemTarget>,
+            VIRTIO_SRAM_BASE,
             MemAttrs::rw(),
             None,
         )?;
@@ -354,11 +366,24 @@ impl RiscvSocDevice {
             bdf,
             state,
             dram,
+            virtio_sram,
             plic: context.plic.clone(),
             stop: context.stop.clone(),
             dma,
             workers,
         })
+    }
+
+    /// Endpoint-local SRAM used by an attached virtio-blk function.
+    pub fn virtio_sram(&self) -> Arc<Dram> {
+        Arc::clone(&self.virtio_sram)
+    }
+
+    /// Mark function 0 as part of a multifunction PCIe device.
+    pub fn set_multifunction(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.config.set_multifunction();
+        }
     }
 
     fn control_read(&self, offset: u64, data: &mut [u8]) {
@@ -1472,6 +1497,23 @@ mod tests {
         let mut copied = vec![0u8; copy_len as usize];
         assert!(device.mmio_read(WINDOW_OFFSET + 0x6_0000, &mut copied));
         assert_eq!(copied, data[..copy_len as usize]);
+    }
+
+    #[test]
+    fn endpoint_virtio_sram_and_multifunction_header() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 11), recorder).unwrap();
+        let sram = device.virtio_sram();
+        assert_eq!(sram.base(), VIRTIO_SRAM_BASE);
+        assert_eq!(sram.size(), VIRTIO_SRAM_SIZE as u64);
+        sram.write_bulk(0x1000, b"virtio").unwrap();
+        let mut data = [0u8; 6];
+        sram.read_bulk(0x1000, &mut data).unwrap();
+        assert_eq!(&data, b"virtio");
+
+        assert_eq!(device.config_read(0x0e, 1) & 0x80, 0);
+        device.set_multifunction();
+        assert_eq!(device.config_read(0x0e, 1) & 0x80, 0x80);
     }
 
     fn tiny_inner_os_bundle() -> InnerOsBundle {

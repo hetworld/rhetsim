@@ -45,6 +45,8 @@ pub struct QuickConfig {
     pub inner_os: Option<String>,
     /// File for the inner SoC UART; stdout when omitted.
     pub inner_uart_log: Option<String>,
+    /// Attach the endpoint's virtio-blk function.
+    pub riscv_soc_virtio_blk: bool,
 }
 
 impl Default for QuickConfig {
@@ -66,6 +68,7 @@ impl Default for QuickConfig {
             print_dtb: false,
             inner_os: None,
             inner_uart_log: None,
+            riscv_soc_virtio_blk: false,
         }
     }
 }
@@ -146,6 +149,7 @@ pub fn is_quick_flag(arg: &str) -> bool {
             | "--riscv-soc"
             | "--inner-os"
             | "--inner-uart-log"
+            | "--riscv-soc-virtio-blk"
     )
 }
 
@@ -207,6 +211,9 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             }
             "--inner-uart-log" => {
                 config.inner_uart_log = Some(take_value(args, &mut index, inline, flag)?);
+            }
+            "--riscv-soc-virtio-blk" => {
+                config.riscv_soc_virtio_blk = true;
             }
             "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
             | "--virtio-rng" | "--riscv-soc" => {}
@@ -765,6 +772,21 @@ mod tests {
         let config = parse(&args).expect("parse");
         assert_eq!(config.inner_os.as_deref(), Some("bundle"));
         assert_eq!(config.inner_uart_log.as_deref(), Some("bundle.log"));
+    }
+
+    #[test]
+    fn parses_riscv_soc_virtio_blk() {
+        let args = vec![
+            "rhetsim-cli".to_string(),
+            "-machine".to_string(),
+            "x86-kvm".to_string(),
+            "-kernel".to_string(),
+            "bzImage".to_string(),
+            "--riscv-soc".to_string(),
+            "--riscv-soc-virtio-blk".to_string(),
+        ];
+        let config = parse(&args).expect("parse");
+        assert!(config.riscv_soc_virtio_blk);
     }
 
     #[test]

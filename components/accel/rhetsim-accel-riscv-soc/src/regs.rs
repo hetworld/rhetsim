@@ -36,6 +36,10 @@ pub(crate) const CLINT_BASE: u64 = 0x9000_0000;
 pub(crate) const UART_BASE: u64 = 0x9300_0000;
 pub(crate) const UART_PLIC_IRQ: u32 = 10;
 
+/// Endpoint-local SRAM backing the virtio-blk function.
+pub const VIRTIO_SRAM_BASE: u64 = 0x9400_0000;
+pub const VIRTIO_SRAM_SIZE: usize = 16 * 1024 * 1024;
+
 /// Inner PLIC used for queue/legacy doorbell wakeups and the OS UART.
 pub(crate) const PLIC_BASE: u64 = 0x9200_0000;
 pub(crate) const PLIC_SIZE: u64 = 0x40_0000;

@@ -178,6 +178,7 @@ fn print_usage() {
         "  --inner-os <dir>     Boot OpenSBI/Linux inside the SoC (fw_jump.bin, Image, inner.dtb, initramfs.cpio)"
     );
     eprintln!("  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)");
+    eprintln!("  --riscv-soc-virtio-blk  Attach endpoint virtio-blk function backed by SoC SRAM");
     eprintln!("  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),");
     eprintln!(
         "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]"

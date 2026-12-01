@@ -31,10 +31,11 @@ use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{MsiDesc, MsiSender};
-use rhetsim_core::mem::{GuestMem, MemAccessSize};
+use rhetsim_core::mem::{GuestMem, MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_mem_dram::Dram;
 use rhetsim_virtio::{VirtioBackend, VirtioPci};
-use rhetsim_virtio_blk::VirtioBlk;
+use rhetsim_virtio_blk::{BlockDevice, VirtioBlk, SECTOR_SIZE};
 use rhetsim_virtio_console::{ConsoleInput, VirtioConsole};
 use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
 use rhetsim_virtio_rng::VirtioRng;
@@ -990,7 +991,7 @@ impl KvmCpu {
     /// The device gets the guest-memory view so its DMA engine can copy
     /// between whitelisted guest pages and inner DRAM.
     pub fn add_riscv_soc(&mut self) -> OmniResult<()> {
-        self.attach_riscv_soc(None, None)
+        self.attach_riscv_soc(None, None, false)
     }
 
     /// Attach the endpoint in OpenSBI/Linux mode.
@@ -1003,13 +1004,28 @@ impl KvmCpu {
         inner_os: Arc<InnerOsBundle>,
         inner_uart_log: Option<PathBuf>,
     ) -> OmniResult<()> {
-        self.attach_riscv_soc(Some(inner_os), inner_uart_log)
+        self.attach_riscv_soc(Some(inner_os), inner_uart_log, false)
+    }
+
+    /// Attach the endpoint with a virtio-blk function backed by endpoint SRAM.
+    pub fn add_riscv_soc_with_virtio_blk(&mut self) -> OmniResult<()> {
+        self.attach_riscv_soc(None, None, true)
+    }
+
+    /// Attach the OpenSBI/Linux endpoint plus its virtio-blk function.
+    pub fn add_riscv_soc_with_inner_os_and_virtio_blk(
+        &mut self,
+        inner_os: Arc<InnerOsBundle>,
+        inner_uart_log: Option<PathBuf>,
+    ) -> OmniResult<()> {
+        self.attach_riscv_soc(Some(inner_os), inner_uart_log, true)
     }
 
     fn attach_riscv_soc(
         &mut self,
         inner_os: Option<Arc<InnerOsBundle>>,
         inner_uart_log: Option<PathBuf>,
+        virtio_blk: bool,
     ) -> OmniResult<()> {
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let guest_size = self.mem.size() as u64;
@@ -1020,16 +1036,32 @@ impl KvmCpu {
         let bdf = bus.next_bdf().ok_or_else(|| {
             OmniError::InvalidConfig("no free PCIe root port for the RISC-V SoC".into())
         })?;
-        bus.add_device(Box::new(RiscvSocDevice::new_with_options(
+        let mut soc = RiscvSocDevice::new_with_options(
             bdf,
-            msi,
+            Arc::clone(&msi),
             RiscvSocOptions {
-                guest_mem: Some(mem),
+                guest_mem: Some(Arc::clone(&mem)),
                 guest_size,
                 inner_os,
                 inner_uart_log,
             },
-        )?))?;
+        )?;
+        let sram = soc.virtio_sram();
+        if virtio_blk {
+            soc.set_multifunction();
+        }
+        bus.add_device(Box::new(soc))?;
+        if virtio_blk {
+            let mut function = VirtioPci::new(
+                (bdf.0, 0, 1),
+                Box::new(VirtioBlk::with_device(Box::new(SramDisk::new(sram)))),
+                mem,
+                msi,
+            );
+            function.set_multifunction();
+            function.set_interrupt_line(ROOT_PORT_GSI_BASE.wrapping_add(bdf.0 - 1));
+            bus.add_device(Box::new(function))?;
+        }
         Ok(())
     }
 
@@ -1902,5 +1934,52 @@ impl ExecutionBackend for KvmCpu {
 
     fn backend_name(&self) -> &'static str {
         "kvm"
+    }
+}
+
+struct SramDisk {
+    mem: Arc<Dram>,
+    sectors: u64,
+}
+
+impl SramDisk {
+    fn new(mem: Arc<Dram>) -> Self {
+        let sectors = mem.size() / SECTOR_SIZE as u64;
+        Self { mem, sectors }
+    }
+}
+
+impl BlockDevice for SramDisk {
+    fn sector_count(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> OmniResult<()> {
+        self.mem.read_bulk(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> OmniResult<()> {
+        self.mem.write_bulk(offset, data)
+    }
+
+    fn flush(&mut self) -> OmniResult<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sram_disk_roundtrip() {
+        let mem = Arc::new(Dram::with_base("test-sram", 4096, 0x9400_0000));
+        let mut disk = SramDisk::new(mem);
+        assert_eq!(disk.sector_count(), 8);
+        disk.write_at(512, b"endpoint").unwrap();
+        let mut data = [0u8; 8];
+        disk.read_at(512, &mut data).unwrap();
+        assert_eq!(&data, b"endpoint");
+        disk.flush().unwrap();
     }
 }

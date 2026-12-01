@@ -710,6 +710,7 @@ dependencies = [
  "rhetsim-accel-riscv-soc",
  "rhetsim-bus-pci",
  "rhetsim-core",
+ "rhetsim-mem-dram",
  "rhetsim-virtio",
  "rhetsim-virtio-blk",
  "rhetsim-virtio-console",

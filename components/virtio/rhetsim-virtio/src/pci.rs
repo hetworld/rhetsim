@@ -188,6 +188,11 @@ impl VirtioPci {
         self.config.data_mut()[0x3c] = line;
     }
 
+    /// Mark this function as part of a multifunction device.
+    pub fn set_multifunction(&mut self) {
+        self.config.set_multifunction();
+    }
+
     fn reset_device(&mut self) {
         self.clear_intx();
         for queue in &mut self.queues {

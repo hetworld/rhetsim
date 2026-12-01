@@ -105,6 +105,11 @@ impl PciConfig {
         &mut self.data
     }
 
+    /// Mark a type-0 function as part of a multifunction device.
+    pub fn set_multifunction(&mut self) {
+        self.data[0x0e] |= 0x80;
+    }
+
     pub fn bar0_base(&self) -> u64 {
         if self.bar0_size == 0 || self.bar0_probing {
             return 0;
@@ -239,7 +244,11 @@ impl PciHost {
 
     /// BDF for the next endpoint, creating a root port if needed.
     pub fn next_bdf(&mut self) -> Option<(u8, u8, u8)> {
-        if let Some(port) = self.root_ports.iter().find(|port| port.endpoint.is_none()) {
+        if let Some(port) = self
+            .root_ports
+            .iter()
+            .find(|port| port.functions[0].is_none())
+        {
             return Some((port.secondary(), 0, 0));
         }
         if self.root_ports.len() >= MAX_ROOT_PORTS {
@@ -251,17 +260,26 @@ impl PciHost {
         Some((secondary, 0, 0))
     }
 
-    /// Attach an endpoint behind the first free root port.
+    /// Attach a function at the BDF's root port and function index.
     pub fn add_device(&mut self, device: Box<dyn PciFunction>) -> OmniResult<()> {
-        for port in &mut self.root_ports {
-            if port.endpoint.is_none() {
-                port.endpoint = Some(device);
-                return Ok(());
-            }
+        let (bus, device_number, function) = device.bdf();
+        let port = self
+            .root_ports
+            .iter_mut()
+            .find(|port| port.secondary() == bus)
+            .ok_or_else(|| OmniError::InvalidConfig(format!("no PCIe root port on bus {bus}")))?;
+        if device_number != 0 || function as usize >= port.functions.len() {
+            return Err(OmniError::InvalidConfig(format!(
+                "invalid endpoint BDF {bus:02x}:{device_number:02x}.{function}"
+            )));
         }
-        Err(OmniError::InvalidConfig(
-            "no free PCIe root port for endpoint".into(),
-        ))
+        if port.functions[function as usize].is_some() {
+            return Err(OmniError::InvalidConfig(format!(
+                "PCIe function {bus:02x}:{device_number:02x}.{function} is already occupied"
+            )));
+        }
+        port.functions[function as usize] = Some(device);
+        Ok(())
     }
 
     fn device(&mut self, bdf: (u8, u8, u8)) -> Option<&mut dyn PciFunction> {
@@ -276,14 +294,14 @@ impl PciHost {
                 .find(|port| device == port.device && function == 0)
                 .map(|port| port as &mut dyn PciFunction);
         }
-        self.root_ports
+        let port = self
+            .root_ports
             .iter_mut()
-            .find(|port| port.secondary() == bus && device == 0 && function == 0)
-            .and_then(|port| {
-                port.endpoint
-                    .as_mut()
-                    .map(|endpoint| &mut **endpoint as &mut dyn PciFunction)
-            })
+            .find(|port| port.secondary() == bus && device == 0)?;
+        port.functions
+            .get_mut(function as usize)?
+            .as_mut()
+            .map(|endpoint| &mut **endpoint as &mut dyn PciFunction)
     }
 
     fn decode_address(&self) -> Option<(u8, u8, u8, usize)> {
@@ -407,7 +425,7 @@ impl PciHost {
             return true;
         }
         for port in &mut self.root_ports {
-            if let Some(endpoint) = port.endpoint.as_mut() {
+            for endpoint in port.functions.iter_mut().flatten() {
                 if let Some((base, size)) = endpoint.bar0() {
                     if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
                         return endpoint.mmio_read(addr - base, data);
@@ -423,7 +441,7 @@ impl PciHost {
             return true;
         }
         for port in &mut self.root_ports {
-            if let Some(endpoint) = port.endpoint.as_mut() {
+            for endpoint in port.functions.iter_mut().flatten() {
                 if let Some((base, size)) = endpoint.bar0() {
                     if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
                         return endpoint.mmio_write(addr - base, data);
@@ -437,7 +455,7 @@ impl PciHost {
     /// Poll every function for host-side receive data.
     pub fn poll_rx(&mut self) {
         for port in &mut self.root_ports {
-            if let Some(endpoint) = port.endpoint.as_mut() {
+            for endpoint in port.functions.iter_mut().flatten() {
                 endpoint.poll_rx();
             }
         }
@@ -483,7 +501,7 @@ impl PciFunction for HostBridge {
 struct RootPort {
     device: u8,
     config: BridgeConfig,
-    endpoint: Option<Box<dyn PciFunction>>,
+    functions: Vec<Option<Box<dyn PciFunction>>>,
 }
 
 impl RootPort {
@@ -491,7 +509,7 @@ impl RootPort {
         Self {
             device: ROOT_PORT_DEVICES[index],
             config: BridgeConfig::new(index, secondary),
-            endpoint: None,
+            functions: (0..8).map(|_| None).collect(),
         }
     }
 
@@ -647,6 +665,7 @@ mod tests {
     struct TestEndpoint {
         bdf: (u8, u8, u8),
         config: PciConfig,
+        value: u32,
     }
 
     impl TestEndpoint {
@@ -654,6 +673,7 @@ mod tests {
             Self {
                 bdf,
                 config: PciConfig::new(0x1234, 0x5678, 0, 0x020000, 0x1000),
+                value: 0,
             }
         }
     }
@@ -676,12 +696,20 @@ mod tests {
             (base != 0).then_some((base, 0x1000))
         }
 
-        fn mmio_read(&mut self, _offset: u64, _data: &mut [u8]) -> bool {
-            false
+        fn mmio_read(&mut self, _offset: u64, data: &mut [u8]) -> bool {
+            for (index, byte) in data.iter_mut().enumerate() {
+                *byte = (self.value >> (8 * index.min(3))) as u8;
+            }
+            true
         }
 
-        fn mmio_write(&mut self, _offset: u64, _data: &[u8]) -> bool {
-            false
+        fn mmio_write(&mut self, _offset: u64, data: &[u8]) -> bool {
+            let mut value = 0u32;
+            for (index, byte) in data.iter().enumerate().take(4) {
+                value |= (*byte as u32) << (8 * index);
+            }
+            self.value = value;
+            true
         }
     }
 
@@ -725,6 +753,46 @@ mod tests {
         assert!(host.ecam_write(root_port + 0x19, &[0x01]));
 
         assert_eq!(host.next_bdf(), Some((2, 0, 0)));
+    }
+
+    #[test]
+    fn multifunction_config_and_mmio_routing() {
+        let mut host = PciHost::new();
+        let bdf = host.next_bdf().expect("first root port");
+        let mut function0 = TestEndpoint::new(bdf);
+        function0.config.set_multifunction();
+        host.add_device(Box::new(function0)).unwrap();
+        let function1_bdf = (bdf.0, 0, 1);
+        let mut function1 = TestEndpoint::new(function1_bdf);
+        function1.config.set_multifunction();
+        host.add_device(Box::new(function1)).unwrap();
+
+        // The second function is visible through ECAM and has its own config.
+        let endpoint = ECAM_BASE + (u64::from(bdf.0) << 20) + (1 << 12);
+        let mut id = [0u8; 4];
+        assert!(host.ecam_read(endpoint, &mut id));
+        assert_eq!(u32::from_le_bytes(id), 0x5678_1234);
+        let mut header = [0u8; 1];
+        assert!(host.ecam_read(endpoint + 0x0e, &mut header));
+        assert_eq!(header[0], 0x80);
+
+        // Program distinct BARs and verify MMIO reaches the right function.
+        let endpoint0 = ECAM_BASE + (u64::from(bdf.0) << 20);
+        assert!(host.ecam_write(endpoint0 + 0x10, &0x8000_0000u32.to_le_bytes()));
+        assert!(host.ecam_write(endpoint + 0x10, &0x8000_1000u32.to_le_bytes()));
+        let mut value = [0u8; 4];
+        assert!(host.mmio_read(0x8000_0000, &mut value));
+        assert_eq!(u32::from_le_bytes(value), 0);
+        assert!(host.mmio_write(0x8000_1000, &0x1122_3344u32.to_le_bytes()));
+        assert!(host.mmio_read(0x8000_1000, &mut value));
+        assert_eq!(u32::from_le_bytes(value), 0x1122_3344);
+        assert!(host.mmio_read(0x8000_0000, &mut value));
+        assert_eq!(u32::from_le_bytes(value), 0);
+
+        // A second function at an occupied slot is rejected.
+        assert!(host
+            .add_device(Box::new(TestEndpoint::new(function1_bdf)))
+            .is_err());
     }
 
     #[test]
