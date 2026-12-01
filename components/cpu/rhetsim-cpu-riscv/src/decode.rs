@@ -783,6 +783,19 @@ pub fn decode_compressed(half: u16) -> Instruction {
                         funct7: 0,
                     }
                 }
+                0b001 => {
+                    // C.FLDSP: fld rd, offset(sp)
+                    let rd = ((half >> 7) & 0x1F) as u8;
+                    let off = ((half >> 5) & 0x3) << 3
+                        | ((half >> 12) & 0x1) << 5
+                        | ((half >> 2) & 0x7) << 6;
+                    Instruction::FpLoad {
+                        width: 8,
+                        rd,
+                        rs1: 2,
+                        offset: off as i64,
+                    }
+                }
                 0b010 => {
                     // C.LWSP: lw rd, offset(sp)
                     let rd = ((half >> 7) & 0x1F) as u8;
@@ -852,6 +865,17 @@ pub fn decode_compressed(half: u16) -> Instruction {
                                 rs2,
                             }
                         }
+                    }
+                }
+                0b101 => {
+                    // C.FSDSP: fsd rs2, offset(sp)
+                    let rs2 = ((half >> 2) & 0x1F) as u8;
+                    let off = ((half >> 10) & 0x7) << 3 | ((half >> 7) & 0x7) << 6;
+                    Instruction::FpStore {
+                        width: 8,
+                        rs1: 2,
+                        rs2,
+                        offset: off as i64,
                     }
                 }
                 0b110 => {
@@ -1039,6 +1063,36 @@ mod tests {
                 rs1: 9,
                 rs2: 8,
                 offset: 24
+            }
+        );
+    }
+
+    #[test]
+    fn decode_c_fldsp() {
+        // C.FLDSP f13, 16(sp): funct3=001, uimm[4:3]=10, rd=13
+        let half: u16 = (0b001 << 13) | (13 << 7) | (0b10 << 5) | 0b10;
+        assert_eq!(
+            decode_compressed(half),
+            Instruction::FpLoad {
+                width: 8,
+                rd: 13,
+                rs1: 2,
+                offset: 16
+            }
+        );
+    }
+
+    #[test]
+    fn decode_c_fsdsp() {
+        // C.FSDSP f13, 16(sp): funct3=101, uimm[5:3]=010, rs2=13
+        let half: u16 = (0b101 << 13) | (0b010 << 10) | (13 << 2) | 0b10;
+        assert_eq!(
+            decode_compressed(half),
+            Instruction::FpStore {
+                width: 8,
+                rs1: 2,
+                rs2: 13,
+                offset: 16
             }
         );
     }

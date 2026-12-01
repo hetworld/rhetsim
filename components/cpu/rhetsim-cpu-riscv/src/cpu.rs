@@ -3799,6 +3799,27 @@ mod tests {
         assert_eq!(cpu.fp64(9), -42.5);
     }
 
+    #[test]
+    fn compressed_fp_load_store_sp_execute() {
+        let mut cpu = RiscvCpu::new_with_type("test", 4096, 0, RiscvCpuType::RhetSimRv64Advanced);
+        cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
+        cpu.set_reg(2, 0x200); // sp
+        cpu.set_fp64(8, 3.25);
+
+        // c.fsdsp f8, 0(sp) ; c.fldsp f9, 0(sp) ; ecall
+        let insns: [u8; 8] = [
+            0x22, 0xA0, // c.fsdsp f8, 0(sp)
+            0x82, 0x24, // c.fldsp f9, 0(sp)
+            0x73, 0x00, 0x00, 0x00, // ecall
+        ];
+        cpu.load_binary(&insns, 0);
+        cpu.set_pc(0);
+        cpu.set_jit_enabled(false);
+        cpu.exec(10).unwrap();
+
+        assert_eq!(cpu.fp64(9), 3.25);
+    }
+
     // ── JIT lowering parity: F/D, bitmanip and CMO ─────────────
 
     fn fp_load(funct3: u32, rd: u32, rs1: u32, offset: i32) -> u32 {
