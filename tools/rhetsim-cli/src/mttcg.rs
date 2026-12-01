@@ -482,6 +482,7 @@ pub(crate) fn run_mttcg_boot(
     mode: MttcgMode,
     console_out: &mut Option<Box<dyn IoWrite>>,
     all_output: &mut Vec<u8>,
+    poll_io: Option<&dyn Fn()>,
 ) -> Result<MttcgStats, String> {
     let num_harts = cpus.len();
     if num_harts < 2 {
@@ -562,6 +563,11 @@ pub(crate) fn run_mttcg_boot(
         loop {
             if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
                 break;
+            }
+            // Host-side device queues (virtio-net RX) are polled here because
+            // the free-running harts have no CPU exits to hook.
+            if let Some(poll) = poll_io {
+                poll();
             }
             if statuses
                 .iter()

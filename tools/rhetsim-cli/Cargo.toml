@@ -20,6 +20,7 @@ rhetsim-cpu-x86  = { path = "../../components/cpu/rhetsim-cpu-x86", features = [
 rhetsim-virtio-console = { path = "../../components/char/rhetsim-virtio-console" }
 rhetsim-virtio       = { path = "../../components/virtio/rhetsim-virtio" }
 rhetsim-virtio-blk   = { path = "../../components/storage/rhetsim-virtio-blk" }
+rhetsim-virtio-net   = { path = "../../components/net/rhetsim-virtio-net" }
 rhetsim-cpu-mock = { path = "../../components/cpu/rhetsim-cpu-mock" }
 rhetsim-intc-gicv3 = { path = "../../components/intc/rhetsim-intc-gicv3" }
 rhetsim-intc-plic  = { path = "../../components/intc/rhetsim-intc-plic" }

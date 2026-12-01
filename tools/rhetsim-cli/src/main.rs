@@ -22,8 +22,9 @@ use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
 use rhetsim_runtime::scheduler::Scheduler;
-use rhetsim_virtio::{VirtioMmio, VIRTIO_MMIO_SIZE};
+use rhetsim_virtio::{NullKicker, VirtioMmio, VIRTIO_MMIO_SIZE};
 use rhetsim_virtio_blk::VirtioBlk;
+use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::collections::HashMap;
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::Path;
@@ -134,6 +135,10 @@ fn print_usage() {
     eprintln!("  --initrd <path>    Override initrd/initramfs path");
     eprintln!("  --initrd-addr <addr>  Override initrd load address");
     eprintln!("  --dtb <path>       Override device tree blob path");
+    eprintln!("  --virtio-net       Attach a virtio-mmio NIC (default backend: user)");
+    eprintln!(
+        "  --net-backend <spec>  virtio-net backend: null, loopback, user (slirp), socket-*, tap[:NAME]"
+    );
     eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
     eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
     eprintln!(
@@ -468,6 +473,8 @@ fn idle_wait(
 const VIRTIO_MMIO_FIRST_BASE: u64 = 0x1000_1000;
 /// UART0 occupies PLIC source 10; virtio-mmio devices start at source 1.
 const VIRTIO_MMIO_FIRST_IRQ: u32 = 1;
+/// Fixed MAC for the RISC-V virtio-net NIC (QEMU's 52:54:00 prefix).
+const VIRTIO_NET_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
 struct VirtioBlkSpec {
     disk: String,
@@ -574,7 +581,7 @@ fn patch_boot_dtb(
     bootargs: Option<&str>,
     initrd: Option<(u64, u64)>,
     memory_size: Option<u64>,
-    devices: &[VirtioBlkSpec],
+    virtio_nodes: &[(u64, u64, u32)],
 ) -> Result<Vec<u8>, String> {
     let mut fdt = Fdt::parse(data).map_err(|error| error.to_string())?;
     fdt.patch_chosen(&ChosenPatch {
@@ -594,19 +601,16 @@ fn patch_boot_dtb(
             .ok_or_else(|| "memory node has no usable reg property".to_string())?;
         node.set_property(Property::cells("reg", &address_size_cells(base, size)));
     }
-    if !devices.is_empty() {
+    if !virtio_nodes.is_empty() {
         let plic = plic_phandle(&fdt.root).ok_or_else(|| "DTB has no PLIC phandle".to_string())?;
-        let nodes: Vec<Node> = devices
+        let nodes: Vec<Node> = virtio_nodes
             .iter()
-            .map(|device| {
-                let mut node = Node::new(format!("virtio_mmio@{:x}", device.base));
+            .map(|(base, size, irq)| {
+                let mut node = Node::new(format!("virtio_mmio@{base:x}"));
                 node.set_property(Property::strings("compatible", &["virtio,mmio"]));
-                node.set_property(Property::cells(
-                    "reg",
-                    &address_size_cells(device.base, device.size),
-                ));
+                node.set_property(Property::cells("reg", &address_size_cells(*base, *size)));
                 node.set_property(Property::cells("interrupt-parent", &[plic]));
-                node.set_property(Property::cells("interrupts", &[device.irq]));
+                node.set_property(Property::cells("interrupts", &[*irq]));
                 node
             })
             .collect();
@@ -737,6 +741,34 @@ pub(crate) fn boot_riscv_linux(
     if devices.is_empty() {
         devices = cli_virtio_blk_specs(args, manifest_dir);
     }
+    let net_backend = parse_str_opt(args, "--net-backend");
+    let net_kind = if args.iter().any(|a| a == "--virtio-net") {
+        let spec = net_backend.as_deref().unwrap_or("user");
+        match NetBackendKind::parse(spec) {
+            Some(kind) => Some(kind),
+            None => {
+                error!(
+                    target: "boot",
+                    "unknown --net-backend '{spec}' (expected null, loopback, user/slirp, \
+                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        if net_backend.is_some() {
+            error!(target: "boot", "--net-backend requires --virtio-net");
+            std::process::exit(2);
+        }
+        None
+    };
+    // Place the NIC after the block devices in the virtio-mmio window.
+    let mut net_base = VIRTIO_MMIO_FIRST_BASE;
+    let mut net_irq = VIRTIO_MMIO_FIRST_IRQ;
+    for device in &devices {
+        net_base = net_base.max(device.base + device.size);
+        net_irq = net_irq.max(device.irq + 1);
+    }
     let bootargs = parse_str_opt(args, "--append")
         .or_else(|| parse_str_opt(args, "-append"))
         .or_else(|| boot.append.clone());
@@ -843,12 +875,19 @@ pub(crate) fn boot_riscv_linux(
     } else {
         None
     };
+    let mut virtio_nodes: Vec<(u64, u64, u32)> = devices
+        .iter()
+        .map(|device| (device.base, device.size, device.irq))
+        .collect();
+    if net_kind.is_some() {
+        virtio_nodes.push((net_base, VIRTIO_MMIO_SIZE, net_irq));
+    }
     match patch_boot_dtb(
         &dtb_data,
         bootargs.as_deref(),
         initrd_range,
         memory_size,
-        &devices,
+        &virtio_nodes,
     ) {
         Ok(patched) => dtb_data = patched,
         Err(err) => {
@@ -866,6 +905,9 @@ pub(crate) fn boot_riscv_linux(
         None => info!(target: "boot", "  HARTs   {}", num_harts),
     }
     info!(target: "boot", "  TEST    @ 0x{:08X}  (poweroff/reboot)", SIFIVE_TEST_BASE);
+    if net_kind.is_some() {
+        info!(target: "boot", "  NET     @ 0x{:08X}  (IRQ {})", net_base, net_irq);
+    }
 
     let max_reboots = parse_opt(args, "--max-reboots", 0);
 
@@ -1066,6 +1108,35 @@ pub(crate) fn boot_riscv_linux(
                 device.base, device.irq, device.disk
             );
         }
+
+        let mut net_mmios: Vec<Arc<VirtioMmio>> = Vec::new();
+        if let Some(kind) = net_kind.clone() {
+            let backend = match VirtioNet::with_kind(VIRTIO_NET_MAC, kind, Arc::new(NullKicker)) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    error!(target: "boot", "cannot create virtio-net backend: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, net_irq);
+            let mmio = Arc::new(VirtioMmio::new(
+                net_base,
+                VIRTIO_MMIO_SIZE,
+                Box::new(backend),
+                guest_mem,
+                irq,
+            ));
+            bus.map(
+                mmio.clone() as Arc<dyn MemTarget>,
+                net_base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            net_mmios.push(mmio);
+            info!(target: "boot", "  virtio-net @ 0x{:08X} (IRQ {})", net_base, net_irq);
+        }
         let bus = Arc::new(bus);
 
         // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
@@ -1205,6 +1276,16 @@ pub(crate) fn boot_riscv_linux(
 
         if mttcg_active {
             let mut boot_output = Vec::new();
+            let poll_net = || {
+                for net in &net_mmios {
+                    net.poll_rx();
+                }
+            };
+            let poll_io: Option<&dyn Fn()> = if net_mmios.is_empty() {
+                None
+            } else {
+                Some(&poll_net)
+            };
             let stats = match mttcg::run_mttcg_boot(
                 &mut cpus,
                 clint.clone(),
@@ -1217,6 +1298,7 @@ pub(crate) fn boot_riscv_linux(
                 mttcg_mode,
                 &mut console_out,
                 &mut boot_output,
+                poll_io,
             ) {
                 Ok(stats) => stats,
                 Err(err) => {
@@ -1294,6 +1376,10 @@ pub(crate) fn boot_riscv_linux(
                 }
                 boot_steps += iter_steps;
                 idle_rounds = 0;
+
+                for net in &net_mmios {
+                    net.poll_rx();
+                }
 
                 if !interactive {
                     let out = uart.take_output();
