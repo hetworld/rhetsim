@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DmaRegs {
     pub host_addr: u64,
     pub inner_addr: u64,
@@ -21,6 +21,26 @@ pub(crate) struct DmaRegs {
     pub seq: u32,
     pub xferred: u32,
     pub err_addr: u64,
+    /// DMA-safe inner range size: 15 MiB for the bare-metal dataplane and
+    /// one shared window for the OpenSBI/Linux mode.
+    pub inner_size: u32,
+}
+
+impl Default for DmaRegs {
+    fn default() -> Self {
+        Self {
+            host_addr: 0,
+            inner_addr: 0,
+            len: 0,
+            op: 0,
+            ctrl: 0,
+            status: 0,
+            seq: 0,
+            xferred: 0,
+            err_addr: 0,
+            inner_size: DMA_INNER_SIZE,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +67,7 @@ impl DmaRegs {
         match offset {
             0x100..=0x103 => DMA_ID.to_le_bytes()[(offset - 0x100) as usize],
             0x104..=0x107 => DMA_VERSION.to_le_bytes()[(offset - 0x104) as usize],
-            0x108..=0x10f => DMA_CAPS.to_le_bytes()[(offset - 0x108) as usize],
+            0x108..=0x10f => dma_caps(self.inner_size).to_le_bytes()[(offset - 0x108) as usize],
             0x110..=0x117 => self.host_addr.to_le_bytes()[(offset - 0x110) as usize],
             0x118..=0x11f => self.inner_addr.to_le_bytes()[(offset - 0x118) as usize],
             0x120..=0x123 => self.len.to_le_bytes()[(offset - 0x120) as usize],
@@ -58,7 +78,7 @@ impl DmaRegs {
             0x134..=0x137 => self.xferred.to_le_bytes()[(offset - 0x134) as usize],
             0x138..=0x13f => self.err_addr.to_le_bytes()[(offset - 0x138) as usize],
             0x140..=0x147 => DMA_INNER_BASE.to_le_bytes()[(offset - 0x140) as usize],
-            0x148..=0x14b => DMA_INNER_SIZE.to_le_bytes()[(offset - 0x148) as usize],
+            0x148..=0x14b => self.inner_size.to_le_bytes()[(offset - 0x148) as usize],
             _ => 0,
         }
     }
@@ -205,7 +225,7 @@ impl DmaContext {
                     if host_end <= self.guest_size
                         && whitelisted(&guard, host_addr, len, required)
                         && inner_addr >= DMA_INNER_BASE
-                        && inner_end <= DMA_INNER_BASE + u64::from(DMA_INNER_SIZE)
+                        && inner_end <= DMA_INNER_BASE + u64::from(guard.dma.inner_size)
                         && !inner_reserved(inner_addr, len) =>
                 {
                     None
@@ -216,7 +236,7 @@ impl DmaContext {
                     } else if !whitelisted(&guard, host_addr, len, required) {
                         Some((STATUS_ENOREG, host_addr))
                     } else if inner_addr < DMA_INNER_BASE
-                        || inner_end > DMA_INNER_BASE + u64::from(DMA_INNER_SIZE)
+                        || inner_end > DMA_INNER_BASE + u64::from(guard.dma.inner_size)
                         || inner_reserved(inner_addr, len)
                     {
                         Some((STATUS_ERANGE, inner_addr))

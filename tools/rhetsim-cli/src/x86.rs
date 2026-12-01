@@ -8,9 +8,10 @@
 
 use crate::quick::QuickConfig;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
-use rhetsim_cpu_x86::{CpuMode, KvmCpu, NetBackendKind, COM1_PORT};
+use rhetsim_cpu_x86::{CpuMode, InnerOsBundle, KvmCpu, NetBackendKind, COM1_PORT};
 use rhetsim_virtio_console::{spawn_stdin, ConsoleInput};
 use std::io::Write as IoWrite;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
@@ -70,6 +71,12 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
 
     if config.initrd.is_some() {
         return Err("x86-kvm flat payloads do not support -initrd".to_string());
+    }
+    if config.inner_os.is_some() {
+        return Err("--inner-os requires a bzImage payload".to_string());
+    }
+    if config.inner_uart_log.is_some() {
+        return Err("--inner-uart-log requires --inner-os".to_string());
     }
     if harts != 1 {
         return Err(format!(
@@ -206,6 +213,24 @@ fn run_bzimage(
         .clone()
         .unwrap_or_else(|| DEFAULT_BZIMAGE_CMDLINE.to_string());
     let max_reboots = crate::parse_opt(args, "--max-reboots", 0);
+    let inner_os = match config.inner_os.as_deref() {
+        Some(dir) => {
+            if !args.iter().any(|arg| arg == "--riscv-soc") {
+                return Err("--inner-os requires --riscv-soc".to_string());
+            }
+            Some(Arc::new(
+                InnerOsBundle::load(std::path::Path::new(dir))
+                    .map_err(|error| error.to_string())?,
+            ))
+        }
+        None => None,
+    };
+    let inner_uart_log = match config.inner_uart_log.as_deref() {
+        Some(_) if inner_os.is_none() => {
+            return Err("--inner-uart-log requires --inner-os".to_string())
+        }
+        path => path.map(PathBuf::from),
+    };
 
     // Keep one stdin reader across guest reboots; only the vCPU kicker changes.
     let (console_input, _stdin_thread) = if args.iter().any(|arg| arg == "--virtio-console") {
@@ -234,6 +259,8 @@ fn run_bzimage(
             &cmdline,
             args,
             console_input.as_ref(),
+            inner_os.as_ref(),
+            inner_uart_log.as_deref(),
         )?;
         let reset = if cpu_count > 1 || crate::parse_str_opt(args, "--boot-timeout").is_some() {
             stream_output_smp(&mut cpu, args, sink.as_mut())?
@@ -266,6 +293,8 @@ fn build_bzimage_cpu(
     cmdline: &str,
     args: &[String],
     console_input: Option<&Arc<ConsoleInput>>,
+    inner_os: Option<&Arc<InnerOsBundle>>,
+    inner_uart_log: Option<&std::path::Path>,
 ) -> Result<KvmCpu, String> {
     let bzimage = BzImage::parse(payload).map_err(|error| error.to_string())?;
     let mut cpu = if cpu_count > 1 {
@@ -322,7 +351,12 @@ fn build_bzimage_cpu(
         return Err("--net-backend requires --virtio-net".to_string());
     }
     if args.iter().any(|arg| arg == "--riscv-soc") {
-        cpu.add_riscv_soc().map_err(|error| error.to_string())?;
+        match inner_os {
+            Some(bundle) => cpu
+                .add_riscv_soc_with_inner_os(Arc::clone(bundle), inner_uart_log.map(PathBuf::from))
+                .map_err(|error| error.to_string())?,
+            None => cpu.add_riscv_soc().map_err(|error| error.to_string())?,
+        }
     }
 
     info!(

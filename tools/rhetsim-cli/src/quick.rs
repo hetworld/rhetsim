@@ -41,6 +41,10 @@ pub struct QuickConfig {
     pub dtb_out: Option<String>,
     pub print_manifest: bool,
     pub print_dtb: bool,
+    /// OpenSBI/Linux boot bundle for the inner RISC-V SoC (`--riscv-soc`).
+    pub inner_os: Option<String>,
+    /// File for the inner SoC UART; stdout when omitted.
+    pub inner_uart_log: Option<String>,
 }
 
 impl Default for QuickConfig {
@@ -60,6 +64,8 @@ impl Default for QuickConfig {
             dtb_out: None,
             print_manifest: false,
             print_dtb: false,
+            inner_os: None,
+            inner_uart_log: None,
         }
     }
 }
@@ -137,6 +143,9 @@ pub fn is_quick_flag(arg: &str) -> bool {
             | "--virtio-console"
             | "--virtio-rng"
             | "--max-reboots"
+            | "--riscv-soc"
+            | "--inner-os"
+            | "--inner-uart-log"
     )
 }
 
@@ -192,6 +201,12 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             }
             "--print-dtb" => {
                 config.print_dtb = true;
+            }
+            "--inner-os" => {
+                config.inner_os = Some(take_value(args, &mut index, inline, flag)?);
+            }
+            "--inner-uart-log" => {
+                config.inner_uart_log = Some(take_value(args, &mut index, inline, flag)?);
             }
             "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
             | "--virtio-rng" | "--riscv-soc" => {}
@@ -732,6 +747,24 @@ mod tests {
         assert!(config.nographic);
         assert_eq!(config.dtb_out.as_deref(), Some("out.dtb"));
         assert_eq!(config.cpu_profile().unwrap(), "rhetsim-rv64-advanced");
+    }
+
+    #[test]
+    fn parses_inner_os_flags() {
+        let args = vec![
+            "rhetsim-cli".to_string(),
+            "-machine".to_string(),
+            "x86-kvm".to_string(),
+            "-kernel".to_string(),
+            "bzImage".to_string(),
+            "--riscv-soc".to_string(),
+            "--inner-os".to_string(),
+            "bundle".to_string(),
+            "--inner-uart-log=bundle.log".to_string(),
+        ];
+        let config = parse(&args).expect("parse");
+        assert_eq!(config.inner_os.as_deref(), Some("bundle"));
+        assert_eq!(config.inner_uart_log.as_deref(), Some("bundle.log"));
     }
 
     #[test]

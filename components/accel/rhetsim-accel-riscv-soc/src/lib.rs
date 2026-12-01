@@ -22,12 +22,18 @@ use rhetsim_bus_pci::{PciConfig, PciFunction};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::irq::{IrqSink, MsiSender};
+use rhetsim_core::irq::{IrqLine, IrqSink, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
-use rhetsim_cpu_riscv::{RiscvCpu, RiscvCpuType, RiscvIrqLine};
+use rhetsim_cpu_riscv::{AtomicMonitor, RiscvCpu, RiscvCpuType, RiscvIrqLine};
+use rhetsim_fdt::{patch_chosen_bytes, ChosenPatch};
+use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::{Plic, PlicContextLine};
+use rhetsim_io_uart::Uart;
 use rhetsim_mem_dram::Dram;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -39,13 +45,91 @@ mod regs;
 use dma::{DmaContext, DmaRegs};
 use regs::*;
 
-pub use regs::{DEVICE_ID, HART_COUNT, VENDOR_ID};
+pub use regs::{
+    DEVICE_ID, HART_COUNT, INNER_OS_DRAM_SIZE, INNER_OS_DTB_ADDR, INNER_OS_FW_ADDR,
+    INNER_OS_INITRD_ADDR, INNER_OS_KERNEL_ADDR, VENDOR_ID,
+};
+
+/// Files in an inner OS bundle directory.
+const INNER_OS_FW_FILE: &str = "fw_jump.bin";
+const INNER_OS_KERNEL_FILE: &str = "Image";
+const INNER_OS_DTB_FILE: &str = "inner.dtb";
+const INNER_OS_INITRD_FILE: &str = "initramfs.cpio";
+
+/// Inner OpenSBI/Linux boot artifacts.
+///
+/// The DTB is patched with the initrd range when the bundle is loaded so the
+/// device only has to place the four images at their fixed addresses.
+#[derive(Debug, Clone)]
+pub struct InnerOsBundle {
+    pub firmware: Vec<u8>,
+    pub kernel: Vec<u8>,
+    pub dtb: Vec<u8>,
+    pub initrd: Vec<u8>,
+}
+
+impl InnerOsBundle {
+    /// Read `fw_jump.bin`, `Image`, `inner.dtb` and `initramfs.cpio` from a
+    /// bundle directory and patch `/chosen` with the initrd range.
+    pub fn load(dir: &Path) -> OmniResult<Self> {
+        let firmware = read_bundle_file(dir, INNER_OS_FW_FILE)?;
+        let kernel = read_bundle_file(dir, INNER_OS_KERNEL_FILE)?;
+        let dtb = read_bundle_file(dir, INNER_OS_DTB_FILE)?;
+        let initrd = read_bundle_file(dir, INNER_OS_INITRD_FILE)?;
+        let initrd_end = INNER_OS_INITRD_ADDR
+            .checked_add(initrd.len() as u64)
+            .ok_or_else(|| OmniError::InvalidConfig("inner OS initrd range overflows".into()))?;
+        let dtb = patch_chosen_bytes(
+            &dtb,
+            &ChosenPatch {
+                bootargs: None,
+                initrd: Some((INNER_OS_INITRD_ADDR, initrd_end)),
+            },
+        )
+        .map_err(|error| {
+            OmniError::InvalidConfig(format!("patch inner OS DTB {}: {error}", dir.display()))
+        })?;
+        Ok(Self {
+            firmware,
+            kernel,
+            dtb,
+            initrd,
+        })
+    }
+}
+
+fn read_bundle_file(dir: &Path, name: &str) -> OmniResult<Vec<u8>> {
+    let path = dir.join(name);
+    std::fs::read(&path).map_err(|error| {
+        OmniError::InvalidConfig(format!(
+            "read inner OS bundle file '{}': {error}",
+            path.display()
+        ))
+    })
+}
 
 /// Options for the endpoint. DMA is enabled when guest memory is supplied.
 #[derive(Default)]
 pub struct RiscvSocOptions {
     pub guest_mem: Option<Arc<dyn GuestMem>>,
     pub guest_size: u64,
+    /// Opt into the OpenSBI/Linux inner boot. `None` keeps the M5-A
+    /// bare-metal dataplane.
+    pub inner_os: Option<Arc<InnerOsBundle>>,
+    /// Where to write the inner UART. `None` mirrors it to stdout.
+    pub inner_uart_log: Option<PathBuf>,
+}
+
+/// Per-hart runtime shared with the four inner hart threads.
+struct HartContext {
+    bus: Arc<MemBus>,
+    plic: Arc<Plic>,
+    clint: Arc<Clint>,
+    stop: Arc<AtomicBool>,
+    clock: Arc<AtomicU64>,
+    fence_epoch: Arc<AtomicU64>,
+    monitor: Arc<AtomicMonitor>,
+    os_mode: bool,
 }
 
 /// The bare-metal firmware built from `firmware/hetero.c`.
@@ -111,27 +195,57 @@ impl RiscvSocDevice {
             data[0x5c..0x60].copy_from_slice(&0x12u32.to_le_bytes());
             data[0x62..0x64].copy_from_slice(&0x2012u16.to_le_bytes());
         }
+        let RiscvSocOptions {
+            guest_mem,
+            guest_size,
+            inner_os,
+            inner_uart_log,
+        } = options;
+        let os_mode = inner_os.is_some();
+        let dram_size = if os_mode {
+            INNER_OS_DRAM_SIZE
+        } else {
+            INNER_DRAM_SIZE
+        };
+        let dma_inner_size = if os_mode {
+            INNER_OS_DMA_INNER_SIZE
+        } else {
+            DMA_INNER_SIZE
+        };
         let state = Arc::new(Mutex::new(State {
             config,
             host_doorbell: 0,
             msix_table: [0u8; MSIX_TABLE_BYTES],
             msix_pending: 0,
             msi,
-            dma: DmaRegs::default(),
+            dma: DmaRegs {
+                inner_size: dma_inner_size,
+                ..DmaRegs::default()
+            },
             whitelist: [0u8; WHITELIST_BYTES],
         }));
         let dram = Arc::new(Dram::with_base(
             "riscv-soc-dram",
-            INNER_DRAM_SIZE,
+            dram_size,
             INNER_DRAM_BASE,
         ));
-        dram.write_bulk(0, FIRMWARE)?;
+        if let Some(bundle) = inner_os.as_deref() {
+            load_inner_os_images(&dram, bundle)?;
+        } else {
+            dram.write_bulk(0, FIRMWARE)?;
+        }
 
         let plic = Arc::new(Plic::new(
             "riscv-soc-plic",
             PLIC_SOURCES,
             PLIC_CONTEXTS,
             PLIC_BASE,
+        ));
+        let clint = Arc::new(Clint::new("riscv-soc-clint", HART_COUNT, CLINT_BASE));
+        let uart = Arc::new(Uart::new("riscv-soc-uart"));
+        uart.set_irq_line(IrqLine::new(
+            Arc::clone(&plic) as Arc<dyn IrqSink>,
+            UART_PLIC_IRQ,
         ));
         let mut bus = MemBus::new("riscv-soc-bus");
         bus.map(
@@ -147,6 +261,18 @@ impl RiscvSocDevice {
             None,
         )?;
         bus.map(
+            Arc::clone(&clint) as Arc<dyn MemTarget>,
+            CLINT_BASE,
+            MemAttrs::rw(),
+            None,
+        )?;
+        bus.map(
+            Arc::clone(&uart) as Arc<dyn MemTarget>,
+            UART_BASE,
+            MemAttrs::rw(),
+            None,
+        )?;
+        bus.map(
             Arc::new(DoorbellTarget {
                 state: Arc::clone(&state),
                 plic: Arc::clone(&plic),
@@ -157,28 +283,79 @@ impl RiscvSocDevice {
         )?;
         let bus = Arc::new(bus);
 
+        // Create the UART sink before any worker threads start: a failing
+        // path must return an error without leaking the DMA/ticker threads.
+        let uart_sink: Option<Box<dyn Write + Send>> = if os_mode {
+            Some(match inner_uart_log {
+                Some(path) => Box::new(File::create(&path).map_err(|error| {
+                    OmniError::InvalidConfig(format!(
+                        "create inner UART log '{}': {error}",
+                        path.display()
+                    ))
+                })?),
+                None => Box::new(std::io::stdout()),
+            })
+        } else {
+            None
+        };
+
         let stop = Arc::new(AtomicBool::new(false));
         let dma = DmaContext::new(
             Arc::clone(&state),
             Arc::clone(&dram),
-            options.guest_mem,
-            options.guest_size,
+            guest_mem,
+            guest_size,
             Arc::clone(&stop),
         );
-        let mut workers = Vec::with_capacity(HART_COUNT + 1);
+        let mut workers = Vec::with_capacity(HART_COUNT + 3);
         workers.push(dma.spawn());
+        plic.set_smp_claim(os_mode);
+
+        if os_mode {
+            let tick_clint = Arc::clone(&clint);
+            let tick_stop = Arc::clone(&stop);
+            workers.push(thread::spawn(move || {
+                while !tick_stop.load(Ordering::Relaxed) {
+                    tick_clint.tick(10_000);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }));
+            if let Some(sink) = uart_sink {
+                let drain_uart = Arc::clone(&uart);
+                let drain_stop = Arc::clone(&stop);
+                workers.push(thread::spawn(move || {
+                    uart_drain_loop(drain_uart, sink, drain_stop);
+                }));
+            }
+        }
+
+        let clock = if os_mode {
+            clint.shared_clock()
+        } else {
+            Arc::new(AtomicU64::new(0))
+        };
+        let fence_epoch = Arc::new(AtomicU64::new(0));
+        let monitor = Arc::new(AtomicMonitor::new());
+        let context = Arc::new(HartContext {
+            bus,
+            plic,
+            clint,
+            stop,
+            clock,
+            fence_epoch,
+            monitor,
+            os_mode,
+        });
         for hart in 0..HART_COUNT {
-            let bus = Arc::clone(&bus);
-            let plic = Arc::clone(&plic);
-            let stop = Arc::clone(&stop);
-            workers.push(thread::spawn(move || hart_loop(bus, plic, hart, stop)));
+            let context = Arc::clone(&context);
+            workers.push(thread::spawn(move || hart_loop(context, hart)));
         }
         Ok(Self {
             bdf,
             state,
             dram,
-            plic,
-            stop,
+            plic: context.plic.clone(),
+            stop: context.stop.clone(),
             dma,
             workers,
         })
@@ -443,21 +620,118 @@ fn size_mask(size: MemAccessSize) -> u64 {
     }
 }
 
-fn hart_loop(bus: Arc<MemBus>, plic: Arc<Plic>, hart: usize, stop: Arc<AtomicBool>) {
+fn load_inner_os_images(dram: &Dram, bundle: &InnerOsBundle) -> OmniResult<()> {
+    let images = [
+        ("firmware", INNER_OS_FW_ADDR, bundle.firmware.as_slice()),
+        ("kernel", INNER_OS_KERNEL_ADDR, bundle.kernel.as_slice()),
+        ("DTB", INNER_OS_DTB_ADDR, bundle.dtb.as_slice()),
+        ("initrd", INNER_OS_INITRD_ADDR, bundle.initrd.as_slice()),
+    ];
+    let dram_end = INNER_DRAM_BASE + INNER_OS_DRAM_SIZE as u64;
+    let window_end = SHARED_WINDOW_BASE + SHARED_WINDOW_SIZE;
+    for (name, addr, data) in images {
+        if data.is_empty() {
+            return Err(OmniError::InvalidConfig(format!(
+                "inner OS {name} image is empty"
+            )));
+        }
+        let end = addr.checked_add(data.len() as u64).ok_or_else(|| {
+            OmniError::InvalidConfig(format!("inner OS {name} image range overflows"))
+        })?;
+        if addr < INNER_DRAM_BASE || end > dram_end {
+            return Err(OmniError::InvalidConfig(format!(
+                "inner OS {name} image {addr:#x}..{end:#x} is outside inner DRAM"
+            )));
+        }
+        if ranges_overlap(addr, end, SHARED_WINDOW_BASE, window_end) {
+            return Err(OmniError::InvalidConfig(format!(
+                "inner OS {name} image overlaps the shared window"
+            )));
+        }
+    }
+    for (index, (first_name, first_addr, first)) in images.iter().enumerate() {
+        let first_end = *first_addr + first.len() as u64;
+        for (second_name, second_addr, second) in images.iter().skip(index + 1) {
+            let second_end = *second_addr + second.len() as u64;
+            if ranges_overlap(*first_addr, first_end, *second_addr, second_end) {
+                return Err(OmniError::InvalidConfig(format!(
+                    "inner OS images {first_name} and {second_name} overlap"
+                )));
+            }
+        }
+    }
+    for (name, addr, data) in images {
+        dram.write_bulk(addr - INNER_DRAM_BASE, data)
+            .map_err(|error| {
+                OmniError::Internal(format!("load inner OS {name} image into DRAM: {error}"))
+            })?;
+    }
+    Ok(())
+}
+
+fn ranges_overlap(first_start: u64, first_end: u64, second_start: u64, second_end: u64) -> bool {
+    first_start < second_end && second_start < first_end
+}
+
+fn uart_drain_loop(uart: Arc<Uart>, mut sink: Box<dyn Write + Send>, stop: Arc<AtomicBool>) {
+    loop {
+        let data = uart.take_output();
+        if !data.is_empty() {
+            let _ = sink.write_all(&data);
+            let _ = sink.flush();
+        }
+        if stop.load(Ordering::Relaxed) {
+            let data = uart.take_output();
+            if !data.is_empty() {
+                let _ = sink.write_all(&data);
+                let _ = sink.flush();
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn hart_loop(context: Arc<HartContext>, hart: usize) {
     let mut cpu = RiscvCpu::with_bus_type(
         &format!("riscv-soc-hart{hart}"),
-        bus,
+        Arc::clone(&context.bus),
         INNER_DRAM_BASE,
         RiscvCpuType::default(),
     );
     cpu.set_hartid(hart as u64);
-    cpu.set_reg(10, hart as u64); // a0: hart ID for the firmware
+    cpu.set_reg(10, hart as u64); // a0: hart ID
+    if context.os_mode {
+        cpu.set_reg(11, INNER_OS_DTB_ADDR); // a1: DTB for OpenSBI
+    }
     cpu.set_pc(INNER_DRAM_BASE);
     cpu.set_irq_line(
         RiscvIrqLine::MExt,
-        Arc::new(PlicContextLine::new(plic, hart * 2)),
+        Arc::new(PlicContextLine::new(Arc::clone(&context.plic), hart * 2)),
     );
-    while !stop.load(Ordering::Relaxed) && !cpu.is_halted() {
+    if context.os_mode {
+        cpu.set_irq_line(
+            RiscvIrqLine::MTimer,
+            Arc::new(ClintLine::new(Arc::clone(&context.clint), hart, true)),
+        );
+        cpu.set_irq_line(
+            RiscvIrqLine::MSoft,
+            Arc::new(ClintLine::new(Arc::clone(&context.clint), hart, false)),
+        );
+        cpu.set_irq_line(
+            RiscvIrqLine::SExt,
+            Arc::new(PlicContextLine::new(
+                Arc::clone(&context.plic),
+                hart * 2 + 1,
+            )),
+        );
+        cpu.enable_mttcg(
+            Arc::clone(&context.clock),
+            Arc::clone(&context.fence_epoch),
+            Arc::clone(&context.monitor),
+        );
+    }
+    while !context.stop.load(Ordering::Relaxed) && !cpu.is_halted() {
         if cpu.is_waiting_for_interrupt() && !cpu.wake_from_wfi() {
             thread::sleep(Duration::from_micros(50));
             continue;
@@ -646,6 +920,7 @@ mod tests {
             RiscvSocOptions {
                 guest_mem: Some(guest_mem),
                 guest_size,
+                ..RiscvSocOptions::default()
             },
         )
         .unwrap()
@@ -1197,6 +1472,118 @@ mod tests {
         let mut copied = vec![0u8; copy_len as usize];
         assert!(device.mmio_read(WINDOW_OFFSET + 0x6_0000, &mut copied));
         assert_eq!(copied, data[..copy_len as usize]);
+    }
+
+    fn tiny_inner_os_bundle() -> InnerOsBundle {
+        InnerOsBundle {
+            firmware: vec![0u8; 4],
+            kernel: vec![0u8; 4],
+            dtb: vec![0u8; 4],
+            initrd: vec![0u8; 4],
+        }
+    }
+
+    #[test]
+    fn inner_os_uses_64m_and_limits_dma_to_the_shared_window() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new_with_options(
+            (1, 0, 7),
+            recorder,
+            RiscvSocOptions {
+                inner_os: Some(Arc::new(tiny_inner_os_bundle())),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            device.dram.size(),
+            INNER_OS_DRAM_SIZE as u64,
+            "inner OS mode must use 64 MiB of DRAM"
+        );
+        assert_eq!(
+            read_u32(&mut device, DMA_INNER_SIZE_OFFSET),
+            INNER_OS_DMA_INNER_SIZE
+        );
+        assert_eq!(
+            read_u64(&mut device, DMA_CAPS_OFFSET) >> 32,
+            u64::from(INNER_OS_DMA_INNER_SIZE)
+        );
+        assert_eq!(read_u64(&mut device, DMA_INNER_BASE_OFFSET), DMA_INNER_BASE);
+    }
+
+    #[test]
+    fn inner_os_rejects_images_that_overlap_or_do_not_fit() {
+        let recorder: Arc<dyn MsiSender> = Arc::new(Recorder::default());
+        let mut overlapping = tiny_inner_os_bundle();
+        overlapping.firmware = vec![0u8; (INNER_OS_KERNEL_ADDR - INNER_OS_FW_ADDR + 4) as usize];
+        let error = RiscvSocDevice::new_with_options(
+            (1, 0, 8),
+            Arc::clone(&recorder),
+            RiscvSocOptions {
+                inner_os: Some(Arc::new(overlapping)),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .err()
+        .expect("overlapping images must be rejected");
+        assert!(format!("{error}").contains("overlap"));
+
+        let mut empty = tiny_inner_os_bundle();
+        empty.kernel.clear();
+        let error = RiscvSocDevice::new_with_options(
+            (1, 0, 9),
+            recorder,
+            RiscvSocOptions {
+                inner_os: Some(Arc::new(empty)),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .err()
+        .expect("empty images must be rejected");
+        assert!(format!("{error}").contains("empty"));
+    }
+
+    #[test]
+    #[ignore = "requires RHETSIM_INNER_OS_DIR with a built inner OS bundle"]
+    fn inner_os_boots_to_init() {
+        let dir = std::env::var("RHETSIM_INNER_OS_DIR")
+            .expect("set RHETSIM_INNER_OS_DIR to an inner OS bundle directory");
+        let bundle = Arc::new(InnerOsBundle::load(std::path::Path::new(&dir)).unwrap());
+        let log = std::env::temp_dir().join(format!(
+            "rhetsim-inner-os-{}-{}.log",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let _device = RiscvSocDevice::new_with_options(
+            (1, 0, 10),
+            Arc::new(Recorder::default()),
+            RiscvSocOptions {
+                inner_os: Some(bundle),
+                inner_uart_log: Some(log.clone()),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let output = std::fs::read(&log).unwrap_or_default();
+            if output
+                .windows(b"RHETSIM_INIT_OK".len())
+                .any(|window| window == b"RHETSIM_INIT_OK")
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let text = String::from_utf8_lossy(&output);
+                let tail: String = text.chars().rev().take(4000).collect::<String>();
+                let tail: String = tail.chars().rev().collect();
+                panic!("inner OS did not reach /init; last UART output:\n{tail}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     #[test]

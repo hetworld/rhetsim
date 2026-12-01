@@ -174,6 +174,10 @@ fn print_usage() {
     eprintln!(
         "  --riscv-soc          Attach the heterogeneous PCIe endpoint with a 4-hart RISC-V SoC"
     );
+    eprintln!(
+        "  --inner-os <dir>     Boot OpenSBI/Linux inside the SoC (fw_jump.bin, Image, inner.dtb, initramfs.cpio)"
+    );
+    eprintln!("  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)");
     eprintln!("  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),");
     eprintln!(
         "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]"
@@ -196,6 +200,8 @@ fn print_usage() {
     eprintln!("  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
     eprintln!("  config.riscv_soc     Attach the heterogeneous PCIe RISC-V SoC endpoint");
+    eprintln!("  config.riscv_soc_inner_os      Boot an OpenSBI/Linux bundle inside the SoC");
+    eprintln!("  config.riscv_soc_inner_uart_log  Inner SoC UART log path (default: stdout)");
     eprintln!(
         "  config.net_backend   virtio-net backend (null, loopback, user, socket-*, tap[:NAME])"
     );

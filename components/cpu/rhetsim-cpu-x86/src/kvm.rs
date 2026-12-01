@@ -25,7 +25,7 @@ use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
-use rhetsim_accel_riscv_soc::{RiscvSocDevice, RiscvSocOptions};
+use rhetsim_accel_riscv_soc::{InnerOsBundle, RiscvSocDevice, RiscvSocOptions};
 use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
@@ -40,7 +40,7 @@ use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
 use rhetsim_virtio_rng::VirtioRng;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::io::Write as IoWrite;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -990,6 +990,27 @@ impl KvmCpu {
     /// The device gets the guest-memory view so its DMA engine can copy
     /// between whitelisted guest pages and inner DRAM.
     pub fn add_riscv_soc(&mut self) -> OmniResult<()> {
+        self.attach_riscv_soc(None, None)
+    }
+
+    /// Attach the endpoint in OpenSBI/Linux mode.
+    ///
+    /// The bundle is loaded into the inner 64 MiB DRAM before the four inner
+    /// harts start; the inner UART is mirrored to `inner_uart_log` (stdout
+    /// when the path is `None`).
+    pub fn add_riscv_soc_with_inner_os(
+        &mut self,
+        inner_os: Arc<InnerOsBundle>,
+        inner_uart_log: Option<PathBuf>,
+    ) -> OmniResult<()> {
+        self.attach_riscv_soc(Some(inner_os), inner_uart_log)
+    }
+
+    fn attach_riscv_soc(
+        &mut self,
+        inner_os: Option<Arc<InnerOsBundle>>,
+        inner_uart_log: Option<PathBuf>,
+    ) -> OmniResult<()> {
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let guest_size = self.mem.size() as u64;
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
@@ -1005,6 +1026,8 @@ impl KvmCpu {
             RiscvSocOptions {
                 guest_mem: Some(mem),
                 guest_size,
+                inner_os,
+                inner_uart_log,
             },
         )?))?;
         Ok(())

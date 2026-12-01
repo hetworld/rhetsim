@@ -14,17 +14,32 @@ pub(crate) const BAR_SIZE: u32 = 0x10_0000; // 1 MiB
 pub(crate) const WINDOW_OFFSET: u64 = 0x1000;
 pub(crate) const SHARED_WINDOW_SIZE: u64 = BAR_SIZE as u64 - WINDOW_OFFSET;
 
-pub(crate) const INNER_DRAM_BASE: u64 = 0x8000_0000;
+pub const INNER_DRAM_BASE: u64 = 0x8000_0000;
 pub(crate) const INNER_DRAM_SIZE: usize = 16 * 1024 * 1024;
+/// The OpenSBI/Linux mode needs room for the firmware, kernel, DTB and initrd.
+pub const INNER_OS_DRAM_SIZE: usize = 64 * 1024 * 1024;
+/// OpenSBI `fw_jump` load address (built with `FW_JUMP_ADDR=0x80200000`).
+pub const INNER_OS_FW_ADDR: u64 = INNER_DRAM_BASE;
+/// The Linux `Image` is jumped to at the fixed OpenSBI payload address.
+pub const INNER_OS_KERNEL_ADDR: u64 = INNER_DRAM_BASE + 0x20_0000;
+/// OpenSBI's generic `FW_JUMP_FDT_OFFSET` relocation target.
+pub const INNER_OS_DTB_ADDR: u64 = INNER_DRAM_BASE + 0x220_0000;
+pub const INNER_OS_INITRD_ADDR: u64 = INNER_DRAM_BASE + 0x300_0000;
 pub(crate) const SHARED_WINDOW_BASE: u64 = INNER_DRAM_BASE + 0x10_0000;
 pub(crate) const SHARED_DRAM_OFFSET: u64 = SHARED_WINDOW_BASE - INNER_DRAM_BASE;
 pub(crate) const DOORBELL_BASE: u64 = 0x9100_0000;
 pub(crate) const DOORBELL_SIZE: u64 = 0x1000;
 
-/// Inner PLIC used only for queue/legacy doorbell wakeups.
+/// Inner CLINT used by OpenSBI for IPIs and timers.
+pub(crate) const CLINT_BASE: u64 = 0x9000_0000;
+/// Inner UART used by OpenSBI and the Linux console.
+pub(crate) const UART_BASE: u64 = 0x9300_0000;
+pub(crate) const UART_PLIC_IRQ: u32 = 10;
+
+/// Inner PLIC used for queue/legacy doorbell wakeups and the OS UART.
 pub(crate) const PLIC_BASE: u64 = 0x9200_0000;
 pub(crate) const PLIC_SIZE: u64 = 0x40_0000;
-pub(crate) const PLIC_SOURCES: usize = 8;
+pub(crate) const PLIC_SOURCES: usize = 64;
 pub(crate) const PLIC_CONTEXTS: usize = 8;
 pub(crate) const PLIC_QUEUE_SOURCE: u32 = 1;
 pub(crate) const PLIC_LEGACY_SOURCE: u32 = 5;
@@ -92,14 +107,23 @@ pub(crate) const DMA_MAX_IN_FLIGHT: u32 = 1;
 /// four per-hart stacks live in the low 1 MiB.
 pub(crate) const DMA_INNER_BASE: u64 = SHARED_WINDOW_BASE;
 pub(crate) const DMA_INNER_SIZE: u32 = (INNER_DRAM_SIZE as u64 - SHARED_DRAM_OFFSET) as u32; // 15 MiB
+/// In OpenSBI/Linux mode only the shared window is DMA-safe: the rest of the
+/// 64 MiB DRAM holds the OS images.
+pub(crate) const INNER_OS_DMA_INNER_SIZE: u32 = SHARED_WINDOW_SIZE as u32;
 pub(crate) const DMA_CHUNK_BYTES: usize = 64 * 1024;
 
-pub(crate) const DMA_CAPS: u64 = (DMA_HAS_READ | DMA_HAS_WRITE) as u64
-    | (((DMA_FLAG_ABSOLUTE_INNER | DMA_FLAG_WHITELIST | DMA_FLAG_COMPLETION_MSIX | DMA_FLAG_ASYNC)
-        as u64)
-        << 8)
-    | ((DMA_MAX_IN_FLIGHT as u64) << 16)
-    | ((DMA_INNER_SIZE as u64) << 32);
+pub(crate) const fn dma_caps(inner_size: u32) -> u64 {
+    (DMA_HAS_READ | DMA_HAS_WRITE) as u64
+        | (((DMA_FLAG_ABSOLUTE_INNER
+            | DMA_FLAG_WHITELIST
+            | DMA_FLAG_COMPLETION_MSIX
+            | DMA_FLAG_ASYNC) as u64)
+            << 8)
+        | ((DMA_MAX_IN_FLIGHT as u64) << 16)
+        | ((inner_size as u64) << 32)
+}
+
+pub(crate) const DMA_CAPS: u64 = dma_caps(DMA_INNER_SIZE);
 
 pub(crate) const DMA_CTRL_START: u32 = 0x1;
 pub(crate) const DMA_CTRL_IRQ_EN: u32 = 0x2;
