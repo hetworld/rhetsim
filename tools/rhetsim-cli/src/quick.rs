@@ -252,13 +252,13 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             "--riscv-soc-vdpa" => {
                 config.riscv_soc_vdpa = true;
             }
-            "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
-            | "--virtio-rng" | "--riscv-soc" => {}
+            "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--pci-virtio-net"
+            | "--virtio-console" | "--virtio-rng" | "--riscv-soc" => {}
             "--steps" | "--initrd-addr" | "--kernel-addr" | "--dtb-addr" | "--uart-log"
             | "--log-level" | "--log-file" | "--trace" | "--trace-file" | "--time"
             | "--quantum" | "--mttcg-mode" | "--mttcg-clock" | "--mttcg-slice" | "--load-addr"
             | "--entry" | "--stack" | "--max-exits" | "--mode" | "--boot-timeout"
-            | "--net-backend" | "--max-reboots" => {
+            | "--net-backend" | "--pci-net-backend" | "--max-reboots" => {
                 if inline.is_none() {
                     index += 1;
                 }

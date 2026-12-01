@@ -21,6 +21,7 @@ rhetsim-virtio-console = { path = "../../components/char/rhetsim-virtio-console"
 rhetsim-virtio       = { path = "../../components/virtio/rhetsim-virtio" }
 rhetsim-virtio-blk   = { path = "../../components/storage/rhetsim-virtio-blk" }
 rhetsim-virtio-net   = { path = "../../components/net/rhetsim-virtio-net" }
+rhetsim-bus-pci      = { path = "../../components/bus/rhetsim-bus-pci" }
 rhetsim-cpu-mock = { path = "../../components/cpu/rhetsim-cpu-mock" }
 rhetsim-intc-gicv3 = { path = "../../components/intc/rhetsim-intc-gicv3" }
 rhetsim-intc-plic  = { path = "../../components/intc/rhetsim-intc-plic" }

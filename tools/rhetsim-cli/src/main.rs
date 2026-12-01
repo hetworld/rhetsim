@@ -8,12 +8,13 @@ mod x86;
 #[cfg(target_arch = "x86_64")]
 mod x86_manifest;
 
+use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::irq::{IrqLine, IrqSink};
-use rhetsim_core::mem::{GuestMem, MemAttrs, MemTarget};
+use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
+use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps};
 use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
 use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
@@ -22,7 +23,7 @@ use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
 use rhetsim_runtime::scheduler::Scheduler;
-use rhetsim_virtio::{NullKicker, VirtioMmio, VIRTIO_MMIO_SIZE};
+use rhetsim_virtio::{NullKicker, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
 use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::collections::HashMap;
@@ -138,6 +139,10 @@ fn print_usage() {
     eprintln!("  --virtio-net       Attach a virtio-mmio NIC (default backend: user)");
     eprintln!(
         "  --net-backend <spec>  virtio-net backend: null, loopback, user (slirp), socket-*, tap[:NAME]"
+    );
+    eprintln!("  --pci-virtio-net    Attach a virtio-pci NIC behind a PCIe root port");
+    eprintln!(
+        "  --pci-net-backend <spec>  Backend for the PCIe NIC (default: --net-backend or user)"
     );
     eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
     eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
@@ -475,6 +480,152 @@ const VIRTIO_MMIO_FIRST_BASE: u64 = 0x1000_1000;
 const VIRTIO_MMIO_FIRST_IRQ: u32 = 1;
 /// Fixed MAC for the RISC-V virtio-net NIC (QEMU's 52:54:00 prefix).
 const VIRTIO_NET_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+/// MAC for the optional virtio-pci NIC.
+const VIRTIO_PCI_NET_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+
+/// QEMU-virt PCIe host bridge layout: ECAM at 0x3000_0000 (16 buses) and a
+/// 1 GiB 32-bit memory window at 0x4000_0000.
+const PCI_ECAM_BASE: u64 = 0x3000_0000;
+const PCI_ECAM_SIZE: u64 = 0x0100_0000;
+const PCI_MMIO_BASE: u64 = 0x4000_0000;
+const PCI_MMIO_SIZE: u64 = 0x4000_0000;
+/// First PLIC source used for the root port's INTA#..INTD# lines.
+const PCI_INTX_IRQ_BASE: u32 = 32;
+/// Root port used by the single attached PCIe function (00:04.0).
+const PCI_ROOT_PORT_DEVFN: u32 = 4 << 11;
+
+/// Device-tree description of the QEMU-virt PCIe host bridge.
+#[derive(Clone, Copy)]
+struct PciDtSpec {
+    ecam_base: u64,
+    ecam_size: u64,
+    mmio_base: u64,
+    mmio_size: u64,
+    irqs: [u32; 4],
+}
+
+impl PciDtSpec {
+    fn qemu_virt() -> Self {
+        Self {
+            ecam_base: PCI_ECAM_BASE,
+            ecam_size: PCI_ECAM_SIZE,
+            mmio_base: PCI_MMIO_BASE,
+            mmio_size: PCI_MMIO_SIZE,
+            irqs: [
+                PCI_INTX_IRQ_BASE,
+                PCI_INTX_IRQ_BASE + 1,
+                PCI_INTX_IRQ_BASE + 2,
+                PCI_INTX_IRQ_BASE + 3,
+            ],
+        }
+    }
+}
+
+fn mem_access_bytes(size: MemAccessSize) -> OmniResult<usize> {
+    match size {
+        MemAccessSize::U8 => Ok(1),
+        MemAccessSize::U16 => Ok(2),
+        MemAccessSize::U32 => Ok(4),
+        MemAccessSize::U64 => Ok(8),
+        MemAccessSize::U128 => Err(OmniError::InvalidAccessSize(16)),
+    }
+}
+
+/// ECAM (MMCONFIG) window backed by the PCI host bridge.
+struct PciEcamTarget {
+    pci: Arc<Mutex<PciHost>>,
+    base: u64,
+    size: u64,
+}
+
+impl MemTarget for PciEcamTarget {
+    fn target_id(&self) -> u32 {
+        0
+    }
+
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
+        let len = mem_access_bytes(size)?;
+        let mut data = [0u8; 8];
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.ecam_read(addr, &mut data[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(u64::from_le_bytes(data))
+    }
+
+    fn write(&self, offset: u64, size: MemAccessSize, value: u64) -> OmniResult<()> {
+        let len = mem_access_bytes(size)?;
+        let bytes = value.to_le_bytes();
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.ecam_write(addr, &bytes[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(())
+    }
+}
+
+/// PCI memory window that routes BAR accesses to the attached functions.
+struct PciMmioTarget {
+    pci: Arc<Mutex<PciHost>>,
+    base: u64,
+    size: u64,
+}
+
+impl MemTarget for PciMmioTarget {
+    fn target_id(&self) -> u32 {
+        0
+    }
+
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
+        let len = mem_access_bytes(size)?;
+        let mut data = [0u8; 8];
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.mmio_read(addr, &mut data[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(u64::from_le_bytes(data))
+    }
+
+    fn write(&self, offset: u64, size: MemAccessSize, value: u64) -> OmniResult<()> {
+        let len = mem_access_bytes(size)?;
+        let bytes = value.to_le_bytes();
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.mmio_write(addr, &bytes[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(())
+    }
+}
+
+/// No MSI controller is described on the RISC-V platform, so the guest uses
+/// the root port's INTx line; MSI-X sends (if ever attempted) are dropped.
+struct NullMsiSender;
+
+impl MsiSender for NullMsiSender {
+    fn send_msi(&self, _desc: &MsiDesc) -> OmniResult<()> {
+        Ok(())
+    }
+}
 
 struct VirtioBlkSpec {
     disk: String,
@@ -582,6 +733,7 @@ fn patch_boot_dtb(
     initrd: Option<(u64, u64)>,
     memory_size: Option<u64>,
     virtio_nodes: &[(u64, u64, u32)],
+    pci: Option<&PciDtSpec>,
 ) -> Result<Vec<u8>, String> {
     let mut fdt = Fdt::parse(data).map_err(|error| error.to_string())?;
     fdt.patch_chosen(&ChosenPatch {
@@ -628,6 +780,43 @@ fn patch_boot_dtb(
             if parent.child(&node.name).is_none() {
                 parent.add_child(node);
             }
+        }
+    }
+    if let Some(pci) = pci {
+        let plic = plic_phandle(&fdt.root).ok_or_else(|| "DTB has no PLIC phandle".to_string())?;
+        let mut node = Node::new(format!("pci@{:x}", pci.ecam_base));
+        node.set_property(Property::strings("compatible", &["pci-host-ecam-generic"]));
+        node.set_property(Property::string("device_type", "pci"));
+        node.set_property(Property::cells("#address-cells", &[3]));
+        node.set_property(Property::cells("#size-cells", &[2]));
+        node.set_property(Property::cells("#interrupt-cells", &[1]));
+        node.set_property(Property::cells(
+            "reg",
+            &address_size_cells(pci.ecam_base, pci.ecam_size),
+        ));
+        let last_bus = (pci.ecam_size / 0x10_0000).saturating_sub(1) as u32;
+        node.set_property(Property::cells("bus-range", &[0, last_bus]));
+        // One 32-bit memory window mapped 1:1 into CPU physical space.
+        node.set_property(Property::cells(
+            "ranges",
+            &[
+                0x0200_0000,
+                (pci.mmio_base >> 32) as u32,
+                pci.mmio_base as u32,
+                (pci.mmio_base >> 32) as u32,
+                pci.mmio_base as u32,
+                (pci.mmio_size >> 32) as u32,
+                pci.mmio_size as u32,
+            ],
+        ));
+        node.set_property(Property::cells("interrupt-map-mask", &[0xffff, 0, 0, 7]));
+        let mut map = Vec::with_capacity(pci.irqs.len() * 6);
+        for (index, irq) in pci.irqs.iter().enumerate() {
+            map.extend_from_slice(&[PCI_ROOT_PORT_DEVFN, 0, 0, (index + 1) as u32, plic, *irq]);
+        }
+        node.set_property(Property::cells("interrupt-map", &map));
+        if fdt.root.child(&node.name).is_none() {
+            fdt.root.add_child(node);
         }
     }
     fdt.to_bytes().map_err(|error| error.to_string())
@@ -762,6 +951,29 @@ pub(crate) fn boot_riscv_linux(
         }
         None
     };
+    let pci_net_kind = if args.iter().any(|a| a == "--pci-virtio-net") {
+        let spec = parse_str_opt(args, "--pci-net-backend")
+            .or_else(|| net_backend.clone())
+            .unwrap_or_else(|| "user".to_string());
+        match NetBackendKind::parse(&spec) {
+            Some(kind) => Some(kind),
+            None => {
+                error!(
+                    target: "boot",
+                    "unknown --pci-net-backend '{spec}' (expected null, loopback, user/slirp, \
+                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        if parse_str_opt(args, "--pci-net-backend").is_some() {
+            error!(target: "boot", "--pci-net-backend requires --pci-virtio-net");
+            std::process::exit(2);
+        }
+        None
+    };
+    let pci_spec = pci_net_kind.as_ref().map(|_| PciDtSpec::qemu_virt());
     // Place the NIC after the block devices in the virtio-mmio window.
     let mut net_base = VIRTIO_MMIO_FIRST_BASE;
     let mut net_irq = VIRTIO_MMIO_FIRST_IRQ;
@@ -888,6 +1100,7 @@ pub(crate) fn boot_riscv_linux(
         initrd_range,
         memory_size,
         &virtio_nodes,
+        pci_spec.as_ref(),
     ) {
         Ok(patched) => dtb_data = patched,
         Err(err) => {
@@ -907,6 +1120,13 @@ pub(crate) fn boot_riscv_linux(
     info!(target: "boot", "  TEST    @ 0x{:08X}  (poweroff/reboot)", SIFIVE_TEST_BASE);
     if net_kind.is_some() {
         info!(target: "boot", "  NET     @ 0x{:08X}  (IRQ {})", net_base, net_irq);
+    }
+    if pci_spec.is_some() {
+        info!(
+            target: "boot",
+            "  PCIe    @ 0x{:08X}  (ECAM), MMIO @ 0x{:08X}  (IRQ {})",
+            PCI_ECAM_BASE, PCI_MMIO_BASE, PCI_INTX_IRQ_BASE
+        );
     }
 
     let max_reboots = parse_opt(args, "--max-reboots", 0);
@@ -1137,6 +1357,77 @@ pub(crate) fn boot_riscv_linux(
             net_mmios.push(mmio);
             info!(target: "boot", "  virtio-net @ 0x{:08X} (IRQ {})", net_base, net_irq);
         }
+
+        let mut pci_host: Option<Arc<Mutex<PciHost>>> = None;
+        if let Some(kind) = pci_net_kind.clone() {
+            let pci = Arc::new(Mutex::new(PciHost::with_ecam_base(PCI_ECAM_BASE)));
+            let backend = match VirtioNet::with_kind(VIRTIO_PCI_NET_MAC, kind, Arc::new(NullKicker))
+            {
+                Ok(backend) => backend,
+                Err(err) => {
+                    error!(target: "boot", "cannot create virtio-pci-net backend: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+            let bdf = match pci.lock() {
+                Ok(mut host) => match host.next_bdf() {
+                    Some(bdf) => bdf,
+                    None => {
+                        error!(target: "boot", "no free PCIe root port");
+                        std::process::exit(1);
+                    }
+                },
+                Err(_) => {
+                    error!(target: "boot", "PCI host bridge lock poisoned");
+                    std::process::exit(1);
+                }
+            };
+            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, PCI_INTX_IRQ_BASE);
+            let mut device =
+                VirtioPci::new(bdf, Box::new(backend), guest_mem, Arc::new(NullMsiSender));
+            device.set_intx_line(irq);
+            match pci.lock() {
+                Ok(mut host) => {
+                    if let Err(err) = host.add_device(Box::new(device)) {
+                        error!(target: "boot", "cannot attach virtio-pci-net: {err}");
+                        std::process::exit(1);
+                    }
+                }
+                Err(_) => {
+                    error!(target: "boot", "PCI host bridge lock poisoned");
+                    std::process::exit(1);
+                }
+            }
+            bus.map(
+                Arc::new(PciEcamTarget {
+                    pci: pci.clone(),
+                    base: PCI_ECAM_BASE,
+                    size: PCI_ECAM_SIZE,
+                }) as Arc<dyn MemTarget>,
+                PCI_ECAM_BASE,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            bus.map(
+                Arc::new(PciMmioTarget {
+                    pci: pci.clone(),
+                    base: PCI_MMIO_BASE,
+                    size: PCI_MMIO_SIZE,
+                }) as Arc<dyn MemTarget>,
+                PCI_MMIO_BASE,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(
+                target: "boot",
+                "  virtio-pci-net @ {:02x}:{:02x}.{} (INTx IRQ {})",
+                bdf.0, bdf.1, bdf.2, PCI_INTX_IRQ_BASE
+            );
+            pci_host = Some(pci);
+        }
         let bus = Arc::new(bus);
 
         // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
@@ -1280,8 +1571,13 @@ pub(crate) fn boot_riscv_linux(
                 for net in &net_mmios {
                     net.poll_rx();
                 }
+                if let Some(pci) = &pci_host {
+                    if let Ok(mut host) = pci.lock() {
+                        host.poll_rx();
+                    }
+                }
             };
-            let poll_io: Option<&dyn Fn()> = if net_mmios.is_empty() {
+            let poll_io: Option<&dyn Fn()> = if net_mmios.is_empty() && pci_host.is_none() {
                 None
             } else {
                 Some(&poll_net)
@@ -1379,6 +1675,11 @@ pub(crate) fn boot_riscv_linux(
 
                 for net in &net_mmios {
                     net.poll_rx();
+                }
+                if let Some(pci) = &pci_host {
+                    if let Ok(mut host) = pci.lock() {
+                        host.poll_rx();
+                    }
                 }
 
                 if !interactive {

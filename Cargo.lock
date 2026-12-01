@@ -623,6 +623,7 @@ dependencies = [
  "libc",
  "rhetsim-accel-dpu",
  "rhetsim-accel-gpgpu",
+ "rhetsim-bus-pci",
  "rhetsim-cache",
  "rhetsim-compat",
  "rhetsim-core",
