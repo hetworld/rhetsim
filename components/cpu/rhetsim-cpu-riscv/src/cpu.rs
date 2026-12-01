@@ -102,6 +102,9 @@ pub struct RiscvCpu {
     /// `insn_count + idle_time`, so idle time advances clocks without
     /// retiring instructions (and without incrementing `minstret`).
     idle_time: u64,
+    /// Shared virtual clock (the CLINT mtime) overriding the per-hart
+    /// instruction counter, so every hart observes the same `time` value.
+    time_source: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     backend: MemBackend,
     mttcg: Option<MttcgContext>,
     csr: CsrFile,
@@ -146,6 +149,7 @@ impl RiscvCpu {
             wfi: false,
             wfi_pulse: false,
             idle_time: 0,
+            time_source: None,
             backend: MemBackend::Flat {
                 memory: vec![0u8; mem_size],
                 uart_output: Vec::new(),
@@ -193,6 +197,7 @@ impl RiscvCpu {
             wfi: false,
             wfi_pulse: false,
             idle_time: 0,
+            time_source: None,
             backend: MemBackend::Bus { bus },
             mttcg: None,
             csr: CsrFile::new_with_type(0, cpu_type),
@@ -352,10 +357,18 @@ impl RiscvCpu {
 
     /// Virtual time observed by the `time` CSR and the Sstc comparator.
     pub fn time(&self) -> u64 {
-        match &self.mttcg {
-            Some(ctx) => ctx.clock.load(Ordering::Acquire),
-            None => self.insn_count.saturating_add(self.idle_time),
+        if let Some(ctx) = &self.mttcg {
+            return ctx.clock.load(Ordering::Acquire);
         }
+        if let Some(source) = &self.time_source {
+            return source();
+        }
+        self.insn_count.saturating_add(self.idle_time)
+    }
+
+    /// Use a shared clock (the CLINT mtime) for `time` and Sstc deadlines.
+    pub fn set_time_source(&mut self, source: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        self.time_source = Some(source);
     }
 
     /// Whether the hart executed WFI and is waiting for an interrupt.

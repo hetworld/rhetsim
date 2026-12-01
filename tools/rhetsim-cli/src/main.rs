@@ -660,6 +660,8 @@ pub(crate) fn boot_riscv_linux(
             hart_mem_base,
             cpu_type,
         );
+        let time_clint = clint.clone();
+        cpu.set_time_source(Arc::new(move || time_clint.mtime()));
         cpu.set_hartid(hart as u64);
         cpu.set_irq_line(
             RiscvIrqLine::MTimer,
