@@ -47,6 +47,8 @@ pub struct QuickConfig {
     pub inner_uart_log: Option<String>,
     /// Attach the endpoint's virtio-blk function.
     pub riscv_soc_virtio_blk: bool,
+    /// Use the inner OpenSBI/Linux service for virtio-blk.
+    pub riscv_soc_virtio_inner: bool,
 }
 
 impl Default for QuickConfig {
@@ -69,6 +71,7 @@ impl Default for QuickConfig {
             inner_os: None,
             inner_uart_log: None,
             riscv_soc_virtio_blk: false,
+            riscv_soc_virtio_inner: false,
         }
     }
 }
@@ -150,6 +153,7 @@ pub fn is_quick_flag(arg: &str) -> bool {
             | "--inner-os"
             | "--inner-uart-log"
             | "--riscv-soc-virtio-blk"
+            | "--riscv-soc-virtio-inner"
     )
 }
 
@@ -214,6 +218,9 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             }
             "--riscv-soc-virtio-blk" => {
                 config.riscv_soc_virtio_blk = true;
+            }
+            "--riscv-soc-virtio-inner" => {
+                config.riscv_soc_virtio_inner = true;
             }
             "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
             | "--virtio-rng" | "--riscv-soc" => {}
@@ -787,6 +794,23 @@ mod tests {
         ];
         let config = parse(&args).expect("parse");
         assert!(config.riscv_soc_virtio_blk);
+    }
+
+    #[test]
+    fn parses_riscv_soc_virtio_inner() {
+        let args = vec![
+            "rhetsim-cli".to_string(),
+            "-machine".to_string(),
+            "x86-kvm".to_string(),
+            "-kernel".to_string(),
+            "bzImage".to_string(),
+            "--riscv-soc".to_string(),
+            "--inner-os".to_string(),
+            "bundle".to_string(),
+            "--riscv-soc-virtio-inner".to_string(),
+        ];
+        let config = parse(&args).expect("parse");
+        assert!(config.riscv_soc_virtio_inner);
     }
 
     #[test]

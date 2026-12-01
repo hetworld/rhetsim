@@ -161,13 +161,27 @@ fn create_bzimage(
         ));
     }
     let riscv_soc = config_bool(&desc.config, &["riscv_soc"]).unwrap_or(false);
-    let riscv_soc_virtio_blk =
-        config_bool(&desc.config, &["riscv_soc_virtio_blk"]).unwrap_or(false);
+    let riscv_soc_virtio_inner =
+        config_bool(&desc.config, &["riscv_soc_virtio_inner"]).unwrap_or(false);
+    let riscv_soc_virtio_blk = config_bool(&desc.config, &["riscv_soc_virtio_blk"])
+        .unwrap_or(false)
+        || riscv_soc_virtio_inner;
     let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]);
     let inner_uart_log = config_str(&desc.config, &["riscv_soc_inner_uart_log"]);
-    if !riscv_soc && (inner_os.is_some() || inner_uart_log.is_some() || riscv_soc_virtio_blk) {
+    if !riscv_soc
+        && (inner_os.is_some()
+            || inner_uart_log.is_some()
+            || riscv_soc_virtio_blk
+            || riscv_soc_virtio_inner)
+    {
         return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk require riscv_soc = true",
+            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner require riscv_soc = true",
+            desc.id
+        ));
+    }
+    if riscv_soc_virtio_inner && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_virtio_inner requires riscv_soc_inner_os",
             desc.id
         ));
     }
@@ -181,7 +195,10 @@ fn create_bzimage(
             )
         })?);
         let uart_log = inner_uart_log.map(|path| resolve(manifest_dir, path));
-        if riscv_soc_virtio_blk {
+        if riscv_soc_virtio_inner {
+            cpu.add_riscv_soc_with_inner_os_and_virtio_inner(bundle, uart_log)
+                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+        } else if riscv_soc_virtio_blk {
             cpu.add_riscv_soc_with_inner_os_and_virtio_blk(bundle, uart_log)
                 .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
         } else {

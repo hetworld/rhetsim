@@ -39,16 +39,20 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 mod dma;
+mod hostmem;
 mod msix;
 mod regs;
+mod virtio_service;
 
 use dma::{DmaContext, DmaRegs};
+use hostmem::HostMemWindow;
 use regs::*;
 
 pub use regs::{
     DEVICE_ID, HART_COUNT, INNER_OS_DRAM_SIZE, INNER_OS_DTB_ADDR, INNER_OS_FW_ADDR,
     INNER_OS_INITRD_ADDR, INNER_OS_KERNEL_ADDR, VENDOR_ID, VIRTIO_SRAM_BASE, VIRTIO_SRAM_SIZE,
 };
+pub use virtio_service::{VirtioChainDesc, VirtioService};
 
 /// Files in an inner OS bundle directory.
 const INNER_OS_FW_FILE: &str = "fw_jump.bin";
@@ -118,6 +122,8 @@ pub struct RiscvSocOptions {
     pub inner_os: Option<Arc<InnerOsBundle>>,
     /// Where to write the inner UART. `None` mirrors it to stdout.
     pub inner_uart_log: Option<PathBuf>,
+    /// Map outer guest RAM into the inner SoC and run the M5-D service.
+    pub inner_virtio: bool,
 }
 
 /// Per-hart runtime shared with the four inner hart threads.
@@ -156,6 +162,7 @@ pub struct RiscvSocDevice {
     state: Arc<Mutex<State>>,
     dram: Arc<Dram>,
     virtio_sram: Arc<Dram>,
+    virtio_service: Option<Arc<VirtioService>>,
     plic: Arc<Plic>,
     stop: Arc<AtomicBool>,
     dma: Arc<DmaContext>,
@@ -201,8 +208,16 @@ impl RiscvSocDevice {
             guest_size,
             inner_os,
             inner_uart_log,
+            inner_virtio,
         } = options;
         let os_mode = inner_os.is_some();
+        let aperture_guest = if inner_virtio {
+            Some(guest_mem.clone().ok_or_else(|| {
+                OmniError::InvalidConfig("inner virtio service requires outer guest memory".into())
+            })?)
+        } else {
+            None
+        };
         let dram_size = if os_mode {
             INNER_OS_DRAM_SIZE
         } else {
@@ -240,6 +255,14 @@ impl RiscvSocDevice {
             VIRTIO_SRAM_SIZE,
             VIRTIO_SRAM_BASE,
         ));
+        let virtio_service = if inner_virtio {
+            Some(Arc::new(VirtioService::new(
+                Arc::clone(&dram),
+                SHARED_DRAM_OFFSET,
+            )))
+        } else {
+            None
+        };
 
         let plic = Arc::new(Plic::new(
             "riscv-soc-plic",
@@ -284,6 +307,14 @@ impl RiscvSocDevice {
             MemAttrs::rw(),
             None,
         )?;
+        if let Some(guest) = aperture_guest {
+            bus.map(
+                Arc::new(HostMemWindow::new(guest, guest_size)) as Arc<dyn MemTarget>,
+                HOST_WINDOW_BASE,
+                MemAttrs::rw(),
+                None,
+            )?;
+        }
         bus.map(
             Arc::new(DoorbellTarget {
                 state: Arc::clone(&state),
@@ -367,6 +398,7 @@ impl RiscvSocDevice {
             state,
             dram,
             virtio_sram,
+            virtio_service,
             plic: context.plic.clone(),
             stop: context.stop.clone(),
             dma,
@@ -377,6 +409,11 @@ impl RiscvSocDevice {
     /// Endpoint-local SRAM used by an attached virtio-blk function.
     pub fn virtio_sram(&self) -> Arc<Dram> {
         Arc::clone(&self.virtio_sram)
+    }
+
+    /// Host-side command channel for the inner Linux virtio service.
+    pub fn virtio_service(&self) -> Option<Arc<VirtioService>> {
+        self.virtio_service.as_ref().map(Arc::clone)
     }
 
     /// Mark function 0 as part of a multifunction PCIe device.
@@ -1623,6 +1660,49 @@ mod tests {
                 let tail: String = text.chars().rev().take(4000).collect::<String>();
                 let tail: String = tail.chars().rev().collect();
                 panic!("inner OS did not reach /init; last UART output:\n{tail}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires RHETSIM_INNER_OS_DIR with an M5-D bundle"]
+    fn m5d_service_ready() {
+        let dir = std::env::var("RHETSIM_INNER_OS_DIR")
+            .expect("set RHETSIM_INNER_OS_DIR to an M5-D bundle directory");
+        let bundle = Arc::new(InnerOsBundle::load(std::path::Path::new(&dir)).unwrap());
+        let log = std::env::temp_dir().join(format!(
+            "rhetsim-m5d-{}-{}.log",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_file(&log);
+        let _device = RiscvSocDevice::new_with_options(
+            (1, 0, 12),
+            Arc::new(Recorder::default()),
+            RiscvSocOptions {
+                inner_os: Some(bundle),
+                inner_uart_log: Some(log.clone()),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let markers: [&[u8]; 2] = [b"RHETSIM_INIT_OK", b"M5D_SERVICE_READY"];
+        loop {
+            let output = std::fs::read(&log).unwrap_or_default();
+            let ready = markers
+                .iter()
+                .all(|marker| output.windows(marker.len()).any(|window| window == *marker));
+            if ready {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let text = String::from_utf8_lossy(&output);
+                let tail: String = text.chars().rev().take(4000).collect::<String>();
+                let tail: String = tail.chars().rev().collect();
+                panic!("M5-D service did not start; last UART output:\n{tail}");
             }
             std::thread::sleep(Duration::from_millis(100));
         }

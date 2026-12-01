@@ -40,6 +40,16 @@ pub(crate) const UART_PLIC_IRQ: u32 = 10;
 pub const VIRTIO_SRAM_BASE: u64 = 0x9400_0000;
 pub const VIRTIO_SRAM_SIZE: usize = 16 * 1024 * 1024;
 
+/// Outer guest RAM mapped into the inner SoC for the vDPA-style service.
+pub const HOST_WINDOW_BASE: u64 = 0x9800_0000;
+/// Shared-window offsets used by the M5-D host/inner command protocol.
+pub const M5D_CMD_OFFSET: u64 = 0xc0000;
+pub const M5D_CMP_OFFSET: u64 = 0xc1000;
+pub const M5D_READY_OFFSET: u64 = 0xc2000;
+pub const M5D_MAX_DESCS: usize = 16;
+pub const M5D_READY_MAGIC: u64 = 0x4d35_4452; // "M5DR"
+pub const M5D_VERSION: u32 = 1;
+
 /// Inner PLIC used for queue/legacy doorbell wakeups and the OS UART.
 pub(crate) const PLIC_BASE: u64 = 0x9200_0000;
 pub(crate) const PLIC_SIZE: u64 = 0x40_0000;

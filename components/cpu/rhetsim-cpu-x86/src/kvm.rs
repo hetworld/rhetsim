@@ -25,7 +25,9 @@ use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
-use rhetsim_accel_riscv_soc::{InnerOsBundle, RiscvSocDevice, RiscvSocOptions};
+use rhetsim_accel_riscv_soc::{
+    InnerOsBundle, RiscvSocDevice, RiscvSocOptions, VirtioChainDesc, VirtioService,
+};
 use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
@@ -34,7 +36,7 @@ use rhetsim_core::irq::{MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_mem_dram::Dram;
-use rhetsim_virtio::{VirtioBackend, VirtioPci};
+use rhetsim_virtio::{VirtioBackend, VirtioDesc, VirtioPci};
 use rhetsim_virtio_blk::{BlockDevice, VirtioBlk, SECTOR_SIZE};
 use rhetsim_virtio_console::{ConsoleInput, VirtioConsole};
 use rhetsim_virtio_net::{NetBackendKind, RxKicker, VirtioNet};
@@ -991,7 +993,7 @@ impl KvmCpu {
     /// The device gets the guest-memory view so its DMA engine can copy
     /// between whitelisted guest pages and inner DRAM.
     pub fn add_riscv_soc(&mut self) -> OmniResult<()> {
-        self.attach_riscv_soc(None, None, false)
+        self.attach_riscv_soc(None, None, false, false)
     }
 
     /// Attach the endpoint in OpenSBI/Linux mode.
@@ -1004,12 +1006,12 @@ impl KvmCpu {
         inner_os: Arc<InnerOsBundle>,
         inner_uart_log: Option<PathBuf>,
     ) -> OmniResult<()> {
-        self.attach_riscv_soc(Some(inner_os), inner_uart_log, false)
+        self.attach_riscv_soc(Some(inner_os), inner_uart_log, false, false)
     }
 
     /// Attach the endpoint with a virtio-blk function backed by endpoint SRAM.
     pub fn add_riscv_soc_with_virtio_blk(&mut self) -> OmniResult<()> {
-        self.attach_riscv_soc(None, None, true)
+        self.attach_riscv_soc(None, None, true, false)
     }
 
     /// Attach the OpenSBI/Linux endpoint plus its virtio-blk function.
@@ -1018,7 +1020,16 @@ impl KvmCpu {
         inner_os: Arc<InnerOsBundle>,
         inner_uart_log: Option<PathBuf>,
     ) -> OmniResult<()> {
-        self.attach_riscv_soc(Some(inner_os), inner_uart_log, true)
+        self.attach_riscv_soc(Some(inner_os), inner_uart_log, true, false)
+    }
+
+    /// Attach the OpenSBI/Linux endpoint with the M5-D inner virtio service.
+    pub fn add_riscv_soc_with_inner_os_and_virtio_inner(
+        &mut self,
+        inner_os: Arc<InnerOsBundle>,
+        inner_uart_log: Option<PathBuf>,
+    ) -> OmniResult<()> {
+        self.attach_riscv_soc(Some(inner_os), inner_uart_log, true, true)
     }
 
     fn attach_riscv_soc(
@@ -1026,7 +1037,13 @@ impl KvmCpu {
         inner_os: Option<Arc<InnerOsBundle>>,
         inner_uart_log: Option<PathBuf>,
         virtio_blk: bool,
+        virtio_inner: bool,
     ) -> OmniResult<()> {
+        if virtio_inner && (!virtio_blk || inner_os.is_none()) {
+            return Err(OmniError::InvalidConfig(
+                "inner virtio service requires virtio-blk and an inner OS bundle".into(),
+            ));
+        }
         let mem: Arc<dyn GuestMem> = self.mem.clone();
         let guest_size = self.mem.size() as u64;
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
@@ -1044,20 +1061,30 @@ impl KvmCpu {
                 guest_size,
                 inner_os,
                 inner_uart_log,
+                inner_virtio: virtio_inner,
             },
         )?;
         let sram = soc.virtio_sram();
+        let service = if virtio_inner {
+            soc.virtio_service()
+        } else {
+            None
+        };
         if virtio_blk {
             soc.set_multifunction();
         }
         bus.add_device(Box::new(soc))?;
         if virtio_blk {
-            let mut function = VirtioPci::new(
-                (bdf.0, 0, 1),
-                Box::new(VirtioBlk::with_device(Box::new(SramDisk::new(sram)))),
-                mem,
-                msi,
-            );
+            let fallback = VirtioBlk::with_device(Box::new(SramDisk::new(Arc::clone(&sram))));
+            let backend: Box<dyn VirtioBackend> = if virtio_inner {
+                let service = service.ok_or_else(|| {
+                    OmniError::InvalidConfig("inner virtio service was not created".into())
+                })?;
+                Box::new(InnerVirtioBlk::new(service, fallback))
+            } else {
+                Box::new(fallback)
+            };
+            let mut function = VirtioPci::new((bdf.0, 0, 1), backend, mem, msi);
             function.set_multifunction();
             function.set_interrupt_line(ROOT_PORT_GSI_BASE.wrapping_add(bdf.0 - 1));
             bus.add_device(Box::new(function))?;
@@ -1934,6 +1961,63 @@ impl ExecutionBackend for KvmCpu {
 
     fn backend_name(&self) -> &'static str {
         "kvm"
+    }
+}
+
+struct InnerVirtioBlk {
+    service: Arc<VirtioService>,
+    fallback: VirtioBlk,
+}
+
+impl InnerVirtioBlk {
+    fn new(service: Arc<VirtioService>, fallback: VirtioBlk) -> Self {
+        Self { service, fallback }
+    }
+}
+
+impl VirtioBackend for InnerVirtioBlk {
+    fn device_type(&self) -> u16 {
+        self.fallback.device_type()
+    }
+
+    fn class_code(&self) -> u32 {
+        self.fallback.class_code()
+    }
+
+    fn features(&self) -> u64 {
+        self.fallback.features()
+    }
+
+    fn num_queues(&self) -> u16 {
+        self.fallback.num_queues()
+    }
+
+    fn config_read(&self, offset: u64) -> u8 {
+        self.fallback.config_read(offset)
+    }
+
+    fn handle(
+        &mut self,
+        queue: u16,
+        chain: &[VirtioDesc],
+        mem: &dyn GuestMem,
+    ) -> OmniResult<Option<u32>> {
+        if !self.service.ready() {
+            return self.fallback.handle(queue, chain, mem);
+        }
+        let descs: Vec<VirtioChainDesc> = chain
+            .iter()
+            .map(|desc| VirtioChainDesc {
+                addr: desc.addr,
+                len: desc.len,
+                flags: u32::from(desc.flags),
+            })
+            .collect();
+        self.service.submit(queue, &descs).map(Some)
+    }
+
+    fn reset(&mut self) {
+        self.fallback.reset();
     }
 }
 

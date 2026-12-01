@@ -81,6 +81,11 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     if config.riscv_soc_virtio_blk {
         return Err("--riscv-soc-virtio-blk requires --riscv-soc and a bzImage".to_string());
     }
+    if config.riscv_soc_virtio_inner {
+        return Err(
+            "--riscv-soc-virtio-inner requires --riscv-soc, --inner-os and a bzImage".to_string(),
+        );
+    }
     if harts != 1 {
         return Err(format!(
             "x86-kvm flat payloads support one vCPU (got -smp {harts}); -smp applies to bzImage boot"
@@ -216,9 +221,13 @@ fn run_bzimage(
         .clone()
         .unwrap_or_else(|| DEFAULT_BZIMAGE_CMDLINE.to_string());
     let max_reboots = crate::parse_opt(args, "--max-reboots", 0);
-    let virtio_blk = config.riscv_soc_virtio_blk;
+    let virtio_inner = config.riscv_soc_virtio_inner;
+    let virtio_blk = config.riscv_soc_virtio_blk || virtio_inner;
     if virtio_blk && !args.iter().any(|arg| arg == "--riscv-soc") {
         return Err("--riscv-soc-virtio-blk requires --riscv-soc".to_string());
+    }
+    if virtio_inner && config.inner_os.is_none() {
+        return Err("--riscv-soc-virtio-inner requires --inner-os".to_string());
     }
     let inner_os = match config.inner_os.as_deref() {
         Some(dir) => {
@@ -269,6 +278,7 @@ fn run_bzimage(
             inner_os.as_ref(),
             inner_uart_log.as_deref(),
             virtio_blk,
+            virtio_inner,
         )?;
         let reset = if cpu_count > 1 || crate::parse_str_opt(args, "--boot-timeout").is_some() {
             stream_output_smp(&mut cpu, args, sink.as_mut())?
@@ -304,6 +314,7 @@ fn build_bzimage_cpu(
     inner_os: Option<&Arc<InnerOsBundle>>,
     inner_uart_log: Option<&std::path::Path>,
     virtio_blk: bool,
+    virtio_inner: bool,
 ) -> Result<KvmCpu, String> {
     let bzimage = BzImage::parse(payload).map_err(|error| error.to_string())?;
     let mut cpu = if cpu_count > 1 {
@@ -360,20 +371,26 @@ fn build_bzimage_cpu(
         return Err("--net-backend requires --virtio-net".to_string());
     }
     if args.iter().any(|arg| arg == "--riscv-soc") {
-        match (inner_os, virtio_blk) {
-            (Some(bundle), true) => cpu
+        match (inner_os, virtio_blk, virtio_inner) {
+            (Some(bundle), true, true) => cpu
+                .add_riscv_soc_with_inner_os_and_virtio_inner(
+                    Arc::clone(bundle),
+                    inner_uart_log.map(PathBuf::from),
+                )
+                .map_err(|error| error.to_string())?,
+            (Some(bundle), true, false) => cpu
                 .add_riscv_soc_with_inner_os_and_virtio_blk(
                     Arc::clone(bundle),
                     inner_uart_log.map(PathBuf::from),
                 )
                 .map_err(|error| error.to_string())?,
-            (Some(bundle), false) => cpu
+            (Some(bundle), false, _) => cpu
                 .add_riscv_soc_with_inner_os(Arc::clone(bundle), inner_uart_log.map(PathBuf::from))
                 .map_err(|error| error.to_string())?,
-            (None, true) => cpu
+            (None, true, _) => cpu
                 .add_riscv_soc_with_virtio_blk()
                 .map_err(|error| error.to_string())?,
-            (None, false) => cpu.add_riscv_soc().map_err(|error| error.to_string())?,
+            (None, false, _) => cpu.add_riscv_soc().map_err(|error| error.to_string())?,
         }
     }
 
