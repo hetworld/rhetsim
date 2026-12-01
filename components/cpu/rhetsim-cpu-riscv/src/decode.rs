@@ -488,6 +488,16 @@ pub fn decode_compressed(half: u16) -> Instruction {
                         funct7: 0,
                     }
                 }
+                0b001 => {
+                    // C.FLD: fld rd', offset(rs1') (RV64 with F/D)
+                    let off = ((half >> 10) & 0x7) << 3 | ((half >> 5) & 0x3) << 6;
+                    Instruction::FpLoad {
+                        width: 8,
+                        rd: rd_p,
+                        rs1: rs1_p,
+                        offset: off as i64,
+                    }
+                }
                 0b010 => {
                     // C.LW: lw rd', offset(rs1')
                     let off = ((half >> 6) & 0x1) << 2
@@ -507,6 +517,17 @@ pub fn decode_compressed(half: u16) -> Instruction {
                         funct3: 3,
                         rd: rd_p,
                         rs1: rs1_p,
+                        offset: off as i64,
+                    }
+                }
+                0b101 => {
+                    // C.FSD: fsd rs2', offset(rs1') (RV64 with F/D)
+                    let rs2_p = rd_p; // same bit field
+                    let off = ((half >> 10) & 0x7) << 3 | ((half >> 5) & 0x3) << 6;
+                    Instruction::FpStore {
+                        width: 8,
+                        rs1: rs1_p,
+                        rs2: rs2_p,
                         offset: off as i64,
                     }
                 }
@@ -988,6 +1009,36 @@ mod tests {
                 rs1: 15,
                 imm: -1,
                 funct7: 0
+            }
+        );
+    }
+
+    #[test]
+    fn decode_c_fld() {
+        // C.FLD f8, 24(x9): funct3=001, uimm[5:3]=011, rs1'=x9, uimm[7:6]=00
+        let half: u16 = (0b001 << 13) | (0b011 << 10) | (1 << 7) | (0 << 5) | (0 << 2) | 0b00;
+        assert_eq!(
+            decode_compressed(half),
+            Instruction::FpLoad {
+                width: 8,
+                rd: 8,
+                rs1: 9,
+                offset: 24
+            }
+        );
+    }
+
+    #[test]
+    fn decode_c_fsd() {
+        // C.FSD f8, 24(x9): funct3=101, uimm[5:3]=011, rs1'=x9, uimm[7:6]=00
+        let half: u16 = (0b101 << 13) | (0b011 << 10) | (1 << 7) | (0 << 5) | (0 << 2) | 0b00;
+        assert_eq!(
+            decode_compressed(half),
+            Instruction::FpStore {
+                width: 8,
+                rs1: 9,
+                rs2: 8,
+                offset: 24
             }
         );
     }
