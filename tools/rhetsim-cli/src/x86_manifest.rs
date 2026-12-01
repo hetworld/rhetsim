@@ -102,12 +102,14 @@ fn create_bzimage(
     };
     let acpi = config_bool(&desc.config, &["acpi"]).unwrap_or(true);
     let riscv_soc = config_bool(&desc.config, &["riscv_soc"]).unwrap_or(false);
+    let riscv_soc_vdpa = config_bool(&desc.config, &["riscv_soc_vdpa"]).unwrap_or(false);
     let riscv_soc_virtio_inner =
-        config_bool(&desc.config, &["riscv_soc_virtio_inner"]).unwrap_or(false);
+        config_bool(&desc.config, &["riscv_soc_virtio_inner"]).unwrap_or(false) || riscv_soc_vdpa;
     let riscv_soc_virtio_blk = config_bool(&desc.config, &["riscv_soc_virtio_blk"])
         .unwrap_or(false)
         || riscv_soc_virtio_inner;
-    let riscv_soc_iommu = config_bool(&desc.config, &["riscv_soc_iommu"]).unwrap_or(false);
+    let riscv_soc_iommu =
+        config_bool(&desc.config, &["riscv_soc_iommu"]).unwrap_or(false) || riscv_soc_vdpa;
     let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]);
     let inner_uart_log = config_str(&desc.config, &["riscv_soc_inner_uart_log"]);
     if !riscv_soc
@@ -115,16 +117,23 @@ fn create_bzimage(
             || inner_uart_log.is_some()
             || riscv_soc_virtio_blk
             || riscv_soc_virtio_inner
-            || riscv_soc_iommu)
+            || riscv_soc_iommu
+            || riscv_soc_vdpa)
     {
         return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu require riscv_soc = true",
+            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa require riscv_soc = true",
             desc.id
         ));
     }
     if riscv_soc_virtio_inner && inner_os.is_none() {
         return Err(format!(
             "x86 CPU '{}': riscv_soc_virtio_inner requires riscv_soc_inner_os",
+            desc.id
+        ));
+    }
+    if riscv_soc_vdpa && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_vdpa requires riscv_soc_inner_os",
             desc.id
         ));
     }

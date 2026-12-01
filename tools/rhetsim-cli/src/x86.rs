@@ -89,6 +89,9 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     if config.riscv_soc_iommu {
         return Err("--riscv-soc-iommu requires --riscv-soc, virtio-blk and a bzImage".to_string());
     }
+    if config.riscv_soc_vdpa {
+        return Err("--riscv-soc-vdpa requires --riscv-soc, --inner-os and a bzImage".to_string());
+    }
     if harts != 1 {
         return Err(format!(
             "x86-kvm flat payloads support one vCPU (got -smp {harts}); -smp applies to bzImage boot"
@@ -224,9 +227,16 @@ fn run_bzimage(
         .clone()
         .unwrap_or_else(|| DEFAULT_BZIMAGE_CMDLINE.to_string());
     let max_reboots = crate::parse_opt(args, "--max-reboots", 0);
-    let virtio_inner = config.riscv_soc_virtio_inner;
+    let virtio_vdpa = config.riscv_soc_vdpa;
+    if virtio_vdpa && !args.iter().any(|arg| arg == "--riscv-soc") {
+        return Err("--riscv-soc-vdpa requires --riscv-soc".to_string());
+    }
+    if virtio_vdpa && config.inner_os.is_none() {
+        return Err("--riscv-soc-vdpa requires --inner-os".to_string());
+    }
+    let virtio_inner = config.riscv_soc_virtio_inner || virtio_vdpa;
     let virtio_blk = config.riscv_soc_virtio_blk || virtio_inner;
-    let virtio_iommu = config.riscv_soc_iommu;
+    let virtio_iommu = config.riscv_soc_iommu || virtio_vdpa;
     if virtio_blk && !args.iter().any(|arg| arg == "--riscv-soc") {
         return Err("--riscv-soc-virtio-blk requires --riscv-soc".to_string());
     }

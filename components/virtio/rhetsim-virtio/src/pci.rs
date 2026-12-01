@@ -268,6 +268,17 @@ impl VirtioPci {
                 }
             }
             0x16..=0x17 => set_u16(&mut self.common.queue_select, offset, 0x16, byte),
+            0x18..=0x19 => {
+                let index = self.common.queue_select as usize;
+                if let Some(queue) = self.queues.get_mut(index) {
+                    // The driver picks the ring size before enabling the
+                    // queue; vDPA transports may choose a larger size than
+                    // the default.
+                    if !queue.ready {
+                        set_u16(&mut queue.size, offset, 0x18, byte);
+                    }
+                }
+            }
             0x1a..=0x1b => {
                 let index = self.common.queue_select as usize;
                 if let Some(queue) = self.queues.get_mut(index) {
@@ -324,7 +335,7 @@ impl VirtioPci {
             Err(_) => return,
         };
         let mut processed = false;
-        for _ in 0..QUEUE_SIZE {
+        for _ in 0..size {
             if last == avail_idx {
                 break;
             }
@@ -719,6 +730,20 @@ mod tests {
         dev.common_write_byte(0x00, 1);
         assert_eq!(dev.common_read_byte(0x04), 1);
         assert_eq!(dev.common_read_byte(0x05), 0);
+    }
+
+    #[test]
+    fn queue_size_is_writable_before_enable() {
+        let mut dev = make_device();
+        dev.common_write_byte(0x16, 0); // queue_select = 0
+        dev.common_write_byte(0x18, 0x00);
+        dev.common_write_byte(0x19, 0x01); // 256 entries
+        assert_eq!(dev.common_read_byte(0x18), 0x00);
+        assert_eq!(dev.common_read_byte(0x19), 0x01);
+
+        dev.common_write_byte(0x1c, 1); // queue_enable
+        dev.common_write_byte(0x19, 0); // ignored once the queue is active
+        assert_eq!(dev.common_read_byte(0x19), 0x01);
     }
 
     #[test]

@@ -180,6 +180,8 @@ fn print_usage() {
     eprintln!("  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)");
     eprintln!("  --riscv-soc-virtio-blk  Attach endpoint virtio-blk function backed by SoC SRAM");
     eprintln!("  --riscv-soc-iommu    Attach virtio-iommu + ACPI VIOT and translate endpoint DMA");
+    eprintln!("  --riscv-soc-vdpa     Give the endpoint to the host vDPA subsystem");
+    eprintln!("                       (implies --riscv-soc-virtio-inner and --riscv-soc-iommu)");
     eprintln!("  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),");
     eprintln!(
         "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]"
@@ -207,6 +209,9 @@ fn print_usage() {
     eprintln!("  config.riscv_soc_virtio_blk    Attach the endpoint virtio-blk function");
     eprintln!("  config.riscv_soc_virtio_inner  Backend virtio-blk with the inner Linux service");
     eprintln!("  config.riscv_soc_iommu  Attach virtio-iommu + ACPI VIOT for endpoint DMA");
+    eprintln!(
+        "  config.riscv_soc_vdpa  Give the endpoint to vp-vdpa/virtio_vdpa (implies inner+iommu)"
+    );
     eprintln!(
         "  config.net_backend   virtio-net backend (null, loopback, user, socket-*, tap[:NAME])"
     );

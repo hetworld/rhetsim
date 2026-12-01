@@ -51,6 +51,9 @@ pub struct QuickConfig {
     pub riscv_soc_virtio_inner: bool,
     /// Attach a virtio-iommu and route endpoint DMA through IOVA translation.
     pub riscv_soc_iommu: bool,
+    /// Put the endpoint on the host Linux vDPA subsystem (implies the inner
+    /// service and virtio-iommu).
+    pub riscv_soc_vdpa: bool,
 }
 
 impl Default for QuickConfig {
@@ -75,6 +78,7 @@ impl Default for QuickConfig {
             riscv_soc_virtio_blk: false,
             riscv_soc_virtio_inner: false,
             riscv_soc_iommu: false,
+            riscv_soc_vdpa: false,
         }
     }
 }
@@ -158,6 +162,7 @@ pub fn is_quick_flag(arg: &str) -> bool {
             | "--riscv-soc-virtio-blk"
             | "--riscv-soc-virtio-inner"
             | "--riscv-soc-iommu"
+            | "--riscv-soc-vdpa"
     )
 }
 
@@ -228,6 +233,9 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             }
             "--riscv-soc-iommu" => {
                 config.riscv_soc_iommu = true;
+            }
+            "--riscv-soc-vdpa" => {
+                config.riscv_soc_vdpa = true;
             }
             "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--virtio-console"
             | "--virtio-rng" | "--riscv-soc" => {}
@@ -801,6 +809,23 @@ mod tests {
         ];
         let config = parse(&args).expect("parse");
         assert!(config.riscv_soc_virtio_blk);
+    }
+
+    #[test]
+    fn parses_riscv_soc_vdpa() {
+        let args = vec![
+            "rhetsim-cli".to_string(),
+            "-machine".to_string(),
+            "x86-kvm".to_string(),
+            "-kernel".to_string(),
+            "bzImage".to_string(),
+            "--riscv-soc".to_string(),
+            "--inner-os".to_string(),
+            "bundle".to_string(),
+            "--riscv-soc-vdpa".to_string(),
+        ];
+        let config = parse(&args).expect("parse");
+        assert!(config.riscv_soc_vdpa);
     }
 
     #[test]
