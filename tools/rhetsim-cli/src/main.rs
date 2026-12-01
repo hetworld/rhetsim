@@ -23,7 +23,7 @@ use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
 use rhetsim_runtime::scheduler::Scheduler;
-use rhetsim_virtio::{NullKicker, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
+use rhetsim_virtio::{NullKicker, VirtioBackend, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
 use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::collections::HashMap;
@@ -144,6 +144,7 @@ fn print_usage() {
     eprintln!(
         "  --pci-net-backend <spec>  Backend for the PCIe NIC (default: --net-backend or user)"
     );
+    eprintln!("  --pci-virtio-blk <disk>  Attach a virtio-pci disk, repeatable (raw/qcow2)");
     eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
     eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
     eprintln!(
@@ -489,10 +490,18 @@ const PCI_ECAM_BASE: u64 = 0x3000_0000;
 const PCI_ECAM_SIZE: u64 = 0x0100_0000;
 const PCI_MMIO_BASE: u64 = 0x4000_0000;
 const PCI_MMIO_SIZE: u64 = 0x4000_0000;
-/// First PLIC source used for the root port's INTA#..INTD# lines.
+/// First PLIC source used for the root ports' INTA#..INTD# lines. Each used
+/// root port reserves four consecutive sources.
 const PCI_INTX_IRQ_BASE: u32 = 32;
-/// Root port used by the single attached PCIe function (00:04.0).
-const PCI_ROOT_PORT_DEVFN: u32 = 4 << 11;
+const PCI_INTX_LINES_PER_PORT: u32 = 4;
+/// Root ports are 00:04.0, 00:08.0, ... as created by `PciHost::next_bdf`.
+const PCI_ROOT_PORT_FIRST_DEV: u32 = 4;
+const PCI_ROOT_PORT_STRIDE: u32 = 4;
+/// PCIe functions attached to the host bridge.
+enum PciDeviceSpec {
+    Blk { disk: String },
+    Net { kind: NetBackendKind },
+}
 
 /// Device-tree description of the QEMU-virt PCIe host bridge.
 #[derive(Clone, Copy)]
@@ -501,22 +510,18 @@ struct PciDtSpec {
     ecam_size: u64,
     mmio_base: u64,
     mmio_size: u64,
-    irqs: [u32; 4],
+    /// Number of used root ports; one function per port.
+    devices: u32,
 }
 
 impl PciDtSpec {
-    fn qemu_virt() -> Self {
+    fn qemu_virt(devices: u32) -> Self {
         Self {
             ecam_base: PCI_ECAM_BASE,
             ecam_size: PCI_ECAM_SIZE,
             mmio_base: PCI_MMIO_BASE,
             mmio_size: PCI_MMIO_SIZE,
-            irqs: [
-                PCI_INTX_IRQ_BASE,
-                PCI_INTX_IRQ_BASE + 1,
-                PCI_INTX_IRQ_BASE + 2,
-                PCI_INTX_IRQ_BASE + 3,
-            ],
+            devices,
         }
     }
 }
@@ -810,9 +815,13 @@ fn patch_boot_dtb(
             ],
         ));
         node.set_property(Property::cells("interrupt-map-mask", &[0xffff, 0, 0, 7]));
-        let mut map = Vec::with_capacity(pci.irqs.len() * 6);
-        for (index, irq) in pci.irqs.iter().enumerate() {
-            map.extend_from_slice(&[PCI_ROOT_PORT_DEVFN, 0, 0, (index + 1) as u32, plic, *irq]);
+        let mut map = Vec::with_capacity(pci.devices as usize * 4 * 6);
+        for port in 0..pci.devices {
+            let devfn = (PCI_ROOT_PORT_FIRST_DEV + port * PCI_ROOT_PORT_STRIDE) << 11;
+            let irq_base = PCI_INTX_IRQ_BASE + port * PCI_INTX_LINES_PER_PORT;
+            for pin in 1..=4u32 {
+                map.extend_from_slice(&[devfn, 0, 0, pin, plic, irq_base + pin - 1]);
+            }
         }
         node.set_property(Property::cells("interrupt-map", &map));
         if fdt.root.child(&node.name).is_none() {
@@ -973,7 +982,21 @@ pub(crate) fn boot_riscv_linux(
         }
         None
     };
-    let pci_spec = pci_net_kind.as_ref().map(|_| PciDtSpec::qemu_virt());
+    // Block disks first, then the NIC; each function gets its own root port.
+    let mut pci_devices: Vec<PciDeviceSpec> = Vec::new();
+    for disk in parse_str_all(args, "--pci-virtio-blk") {
+        pci_devices.push(PciDeviceSpec::Blk {
+            disk: resolve_disk(&disk, manifest_dir),
+        });
+    }
+    if let Some(kind) = pci_net_kind.clone() {
+        pci_devices.push(PciDeviceSpec::Net { kind });
+    }
+    let pci_spec = if pci_devices.is_empty() {
+        None
+    } else {
+        Some(PciDtSpec::qemu_virt(pci_devices.len() as u32))
+    };
     // Place the NIC after the block devices in the virtio-mmio window.
     let mut net_base = VIRTIO_MMIO_FIRST_BASE;
     let mut net_irq = VIRTIO_MMIO_FIRST_IRQ;
@@ -1359,45 +1382,77 @@ pub(crate) fn boot_riscv_linux(
         }
 
         let mut pci_host: Option<Arc<Mutex<PciHost>>> = None;
-        if let Some(kind) = pci_net_kind.clone() {
+        if !pci_devices.is_empty() {
             let pci = Arc::new(Mutex::new(PciHost::with_ecam_base(PCI_ECAM_BASE)));
-            let backend = match VirtioNet::with_kind(VIRTIO_PCI_NET_MAC, kind, Arc::new(NullKicker))
-            {
-                Ok(backend) => backend,
-                Err(err) => {
-                    error!(target: "boot", "cannot create virtio-pci-net backend: {err}");
-                    std::process::exit(1);
-                }
-            };
-            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
-            let bdf = match pci.lock() {
-                Ok(mut host) => match host.next_bdf() {
-                    Some(bdf) => bdf,
-                    None => {
-                        error!(target: "boot", "no free PCIe root port");
+            for (index, spec) in pci_devices.iter().enumerate() {
+                let bdf = match pci.lock() {
+                    Ok(mut host) => match host.next_bdf() {
+                        Some(bdf) => bdf,
+                        None => {
+                            error!(target: "boot", "no free PCIe root port");
+                            std::process::exit(1);
+                        }
+                    },
+                    Err(_) => {
+                        error!(target: "boot", "PCI host bridge lock poisoned");
                         std::process::exit(1);
                     }
-                },
-                Err(_) => {
-                    error!(target: "boot", "PCI host bridge lock poisoned");
-                    std::process::exit(1);
-                }
-            };
-            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, PCI_INTX_IRQ_BASE);
-            let mut device =
-                VirtioPci::new(bdf, Box::new(backend), guest_mem, Arc::new(NullMsiSender));
-            device.set_intx_line(irq);
-            match pci.lock() {
-                Ok(mut host) => {
-                    if let Err(err) = host.add_device(Box::new(device)) {
-                        error!(target: "boot", "cannot attach virtio-pci-net: {err}");
+                };
+                let guest_mem: Arc<dyn GuestMem> =
+                    Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+                let irq_base = PCI_INTX_IRQ_BASE + index as u32 * PCI_INTX_LINES_PER_PORT;
+                let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq_base);
+                let (label, backend): (&str, Box<dyn VirtioBackend>) = match spec {
+                    PciDeviceSpec::Blk { disk } => {
+                        let blk = match VirtioBlk::from_path(Path::new(disk)) {
+                            Ok(blk) => blk,
+                            Err(err) => {
+                                error!(
+                                    target: "boot",
+                                    "cannot open PCIe virtio-blk disk '{disk}': {err}"
+                                );
+                                std::process::exit(1);
+                            }
+                        };
+                        ("virtio-blk", Box::new(blk))
+                    }
+                    PciDeviceSpec::Net { kind } => {
+                        let net = match VirtioNet::with_kind(
+                            VIRTIO_PCI_NET_MAC,
+                            kind.clone(),
+                            Arc::new(NullKicker),
+                        ) {
+                            Ok(net) => net,
+                            Err(err) => {
+                                error!(
+                                    target: "boot",
+                                    "cannot create PCIe virtio-net backend: {err}"
+                                );
+                                std::process::exit(1);
+                            }
+                        };
+                        ("virtio-net", Box::new(net))
+                    }
+                };
+                let mut device = VirtioPci::new(bdf, backend, guest_mem, Arc::new(NullMsiSender));
+                device.set_intx_line(irq);
+                match pci.lock() {
+                    Ok(mut host) => {
+                        if let Err(err) = host.add_device(Box::new(device)) {
+                            error!(target: "boot", "cannot attach PCIe {label}: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(_) => {
+                        error!(target: "boot", "PCI host bridge lock poisoned");
                         std::process::exit(1);
                     }
                 }
-                Err(_) => {
-                    error!(target: "boot", "PCI host bridge lock poisoned");
-                    std::process::exit(1);
-                }
+                info!(
+                    target: "boot",
+                    "  pci {label} @ {:02x}:{:02x}.{} (INTx IRQ {})",
+                    bdf.0, bdf.1, bdf.2, irq_base
+                );
             }
             bus.map(
                 Arc::new(PciEcamTarget {
@@ -1421,11 +1476,6 @@ pub(crate) fn boot_riscv_linux(
                 None,
             )
             .unwrap();
-            info!(
-                target: "boot",
-                "  virtio-pci-net @ {:02x}:{:02x}.{} (INTx IRQ {})",
-                bdf.0, bdf.1, bdf.2, PCI_INTX_IRQ_BASE
-            );
             pci_host = Some(pci);
         }
         let bus = Arc::new(bus);

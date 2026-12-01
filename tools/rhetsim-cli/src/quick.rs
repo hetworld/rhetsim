@@ -258,7 +258,7 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             | "--log-level" | "--log-file" | "--trace" | "--trace-file" | "--time"
             | "--quantum" | "--mttcg-mode" | "--mttcg-clock" | "--mttcg-slice" | "--load-addr"
             | "--entry" | "--stack" | "--max-exits" | "--mode" | "--boot-timeout"
-            | "--net-backend" | "--pci-net-backend" | "--max-reboots" => {
+            | "--net-backend" | "--pci-net-backend" | "--pci-virtio-blk" | "--max-reboots" => {
                 if inline.is_none() {
                     index += 1;
                 }
