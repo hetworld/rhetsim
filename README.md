@@ -37,6 +37,9 @@ The `dev` line is exercised end to end by
   Linux dataplane. virtio-iommu + ACPI VIOT provide IOVA translation, and host
   Linux can drive the function through the vDPA subsystem (`vp_vdpa` +
   `virtio_vdpa`). The inner UART accepts host keyboard input.
+- **GPGPU** — A functional SIMT prototype executes RV64I kernels over MMIO/VRAM
+  and passes its unit/runtime tests. PCIe end-to-end integration and a GPU
+  software stack are not implemented.
 
 ## Getting Started
 

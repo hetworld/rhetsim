@@ -11,15 +11,17 @@
 | 标记 | 含义 |
 |------|------|
 | 已完成 | 已在 `dev` 分支实现并通过对应验收测试 |
+| 部分完成 | 已有功能原型或子集，但阶段目标尚未完全达成 |
 | 进行中 | 在 `dev` 分支开发中 |
 | 计划中 | 尚未开始 |
 
 > 分支说明：`dev` 是当前开发主线，`main` 仍停留在初始工程骨架；阶段性成果在稳定后统一合入 `main`。下文状态以 `dev` 为准。
 >
-> **状态（2026-12-01）。** Phase 0–6.6 与 6.8 已在 `dev` 完成。Phase 6.7
-> 仍在进行：x86 virtio-pci rootfs 路径已完成，RISC-V virtio-mmio 与
-> RTC/syscon 关机待完成。JIT/SMP 性能优化与下一阶段 SDK/验证平台工作并行；
-> Phase 7–9 仍为计划中。
+> **状态（2026-12-01）。** Phase 0–1、3、5、6、6.5、6.6 与 6.8 已在 `dev`
+> 完成。Phase 2 与 4 为部分完成：GPGPU 只是功能级 SIMT 原型，尚无 PCIe
+> 端到端通路或 GPU 软件栈。Phase 6.7 仍在进行：x86 virtio-pci rootfs 路径
+> 已完成，RISC-V virtio-mmio 与 RTC/syscon 关机待完成。JIT/SMP 性能优化与
+> 下一阶段 SDK/验证平台工作并行；Phase 7–9 仍为计划中。
 
 ## 已完成阶段
 
@@ -48,17 +50,23 @@
 
 **验收：** `hello_riscv` 在参考平台上输出预期字符串。
 
-### Phase 2：异构 CPU+GPGPU 平台（已完成）
+### Phase 2：异构 CPU+GPGPU 平台（部分完成）
 
 **目标：** CPU 和 GPGPU 共享 MemBus；GPGPU 可接收命令并访问 VRAM。
 
 **交付件：**
-- `rhetsim-accel-gpgpu`：CmdProcessor、VramController、复合 Unit
-- MemBus `visible_to` 过滤，实现每发起者地址空间隔离
-- `hetero_cpu_gpgpu` 集成测试
+- `rhetsim-accel-gpgpu`：CmdProcessor、VramController、复合 Unit ✓
+- MemBus `visible_to` 过滤，实现每发起者地址空间隔离 ✓
+- `hetero_cpu_gpgpu` 运行时测试 ✓
 - 参考平台清单（`platforms/reference/`）
 
-**能力边界：** GPGPU 为功能级模型，不含周期精确时序与完整指令级模拟。
+**状态：** 部分完成。功能级 GPGPU 单元、VRAM 与命令接口已经存在，但仍只是
+原型。PCIe GPGPU 场景仍是忽略状态的 TODO 桩
+（`tests/integration/scenario02_pcie_gpgpu.rs`），也没有 GPU 驱动/运行时或
+软件栈。
+
+**能力边界：** 功能级原型（RV64I SIMT 子集、向量加/乘与 MMIO 命令分发）；
+不含周期时序、完整 GPU ISA、内存层级、PCIe 端到端通路或 GPU 软件栈。
 
 ### Phase 3：中断子系统 & RISC-V 补全（已完成）
 
@@ -77,20 +85,28 @@
 
 **验收：** 定时器 / PLIC / UART 中断端到端测试通过；Linux 启动中 `/proc/interrupts` 计数增长。
 
-**能力边界：** F/D 浮点扩展尚未实现；DTS 与内核配置已对齐 C 扩展（见 Phase 6.5）。
+**能力边界：** 本阶段尚未实现 F/D 浮点扩展（Phase 6.6 已补上）；DTS 与内核配置已对齐 C 扩展（见 Phase 6.5）。
 
-### Phase 4：GPGPU 计算通路（已完成）
+### Phase 4：GPGPU 计算通路（部分完成）
 
 **目标：** GPGPU 能实际执行 CPU 分发的计算 kernel。
 
 **交付件：**
-- SimtHartBackend（路线 A）：RISC-V hart 阵列 SIMT 执行 ✓
+- SIMT hart 阵列（路线 A，`sm.rs`）：RISC-V hart 阵列 SIMT 执行 ✓
 - Warp 调度：round-robin ✓
-- `rhetsim-mem-gddr`：GDDR 内存后端 ✓
-- `rhetsim-io-pcie`：PCIe 总线基础实现（BAR 映射、配置空间、TLP 路由）✓
-- 端到端测试：CPU 分发 kernel → GPGPU 执行 → 结果写回共享内存 ✓
+- `rhetsim-mem-gddr`：GDDR 内存后端 ✓（功能级，时序参数未使用）
+- `rhetsim-bus-pci`：PCIe root complex/ECAM 与 BAR/配置空间基础 ✓
+- 端到端测试：CPU 分发 kernel → GPGPU 执行 → 结果写回共享内存 ✓（MemBus 运行时测试）
+- [ ] PCIe GPGPU 端到端场景（当前为 TODO 桩）
+- [ ] GPU 驱动/运行时/软件栈（CUDA/OpenCL 或等价物）
+- [ ] 真实 GPU ISA、内存层级与分支发散/时序模型
 
-**能力边界：** PCIe 为基础 TLP/BAR 通路，不含完整协议栈与设备枚举。
+**状态：** 部分完成。kernel 分发与 SIMT 执行在 `gpgpu_kernel_dispatch`
+运行时测试中通过 MemBus 验证，但 PCIe 场景尚未实现，也没有可用的 GPU
+软件栈。
+
+**能力边界：** 当前 GPGPU 是 RV64I 子集的功能级原型；PCIe 是基础
+TLP/BAR/ECAM 通路，不含完整协议栈或设备枚举。
 
 ### Phase 5：ARM & 多 ISA 异构（已完成）
 
@@ -103,9 +119,9 @@
 - AArch64 CPU ↔ GICv3 对接（ICC 系统寄存器、IRQ 异常向量化、ERET）✓
 - 端到端测试：ARM CPU + GICv3 中断驱动程序 ✓
 - `rhetsim-io-dma`：DMA 控制器，支持跨设备批量内存搬运 ✓
-- 端到端测试：ARM + RISC-V + GPGPU 同平台运行 ✓
+- 端到端测试：ARM + RISC-V + GPGPU 同平台运行 ✓（MemBus 运行时测试；GPGPU 为原型）
 
-**能力边界：** AArch64 为核心整数子集；GICv3 覆盖最小中断通路；不含 EL2/EL3 虚拟化扩展。
+**能力边界：** AArch64 为核心整数子集；GICv3 覆盖最小中断通路；不含 EL2/EL3 虚拟化扩展。GPGPU 仍为 Phase 4 的功能级原型。
 
 ### Phase 6：生态 & 可用性（已完成）
 

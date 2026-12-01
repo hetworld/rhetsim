@@ -11,15 +11,18 @@ This document tracks the project-level implementation roadmap. Each Phase is a s
 | Symbol | Meaning |
 |--------|---------|
 | Done | Implemented on `dev` and passes its acceptance tests |
+| Partial | A functional prototype or subset exists; the full phase goal is not met |
 | Active | In progress on `dev` |
 | Planned | Not yet started |
 
 > Branch note: `dev` is the current development line; `main` still holds the initial workspace skeleton. Stable milestones are merged back into `main` periodically. Status below reflects `dev`.
 >
-> **Status (2026-12-01).** Phases 0–6.6 and 6.8 are complete on `dev`. Phase 6.7
-> is active: the x86 virtio-pci rootfs path is done, while RISC-V virtio-mmio and
-> RTC/syscon poweroff remain. JIT/SMP performance work continues alongside the
-> next SDK/verification-platform workstream; Phases 7–9 remain planned.
+> **Status (2026-12-01).** Phases 0–1, 3, 5, 6, 6.5, 6.6 and 6.8 are complete on
+> `dev`. Phases 2 and 4 are partial: the GPGPU is a functional SIMT prototype
+> with no PCIe end-to-end path or GPU software stack. Phase 6.7 is active: the
+> x86 virtio-pci rootfs path is done, while RISC-V virtio-mmio and RTC/syscon
+> poweroff remain. JIT/SMP performance work continues alongside the next
+> SDK/verification-platform workstream; Phases 7–9 remain planned.
 
 ## Completed Phases
 
@@ -48,17 +51,24 @@ This document tracks the project-level implementation roadmap. Each Phase is a s
 
 **Acceptance:** `hello_riscv` prints the expected output on the reference platform.
 
-### Phase 2: Heterogeneous CPU+GPGPU Platform (Done)
+### Phase 2: Heterogeneous CPU+GPGPU Platform (Partial)
 
 **Goal:** CPU and GPGPU share a MemBus; GPGPU can receive commands and access VRAM.
 
 **Deliverables:**
-- `rhetsim-accel-gpgpu`: CmdProcessor, VramController, composite Unit
-- MemBus `visible_to` filtering for per-initiator address space isolation
-- `hetero_cpu_gpgpu` integration test
+- `rhetsim-accel-gpgpu`: CmdProcessor, VramController, composite Unit ✓
+- MemBus `visible_to` filtering for per-initiator address space isolation ✓
+- `hetero_cpu_gpgpu` runtime test ✓
 - Reference platform manifests (`platforms/reference/`)
 
-**Capability boundary:** GPGPU is a functional model without cycle-accurate timing or a complete ISA.
+**Status:** Partial. The functional GPGPU unit, VRAM and command interface exist,
+but this is a prototype. The PCIe GPGPU scenario is still an ignored TODO stub
+(`tests/integration/scenario02_pcie_gpgpu.rs`), and there is no GPU
+driver/runtime or software stack.
+
+**Capability boundary:** Functional prototype (RV64I SIMT subset, vector add/mul
+and MMIO command dispatch); no cycle timing, full GPU ISA, memory hierarchy,
+PCIe end-to-end path or GPU software stack.
 
 ### Phase 3: Interrupt Subsystem & RISC-V Completion (Done)
 
@@ -77,20 +87,29 @@ This document tracks the project-level implementation roadmap. Each Phase is a s
 
 **Acceptance:** Timer / PLIC / UART interrupt end-to-end tests pass; `/proc/interrupts` counters increase during Linux boot.
 
-**Capability boundary:** F/D floating-point extensions are not implemented; the DTS and kernel config now agree on the C extension (see Phase 6.5).
+**Capability boundary:** At this phase F/D floating-point extensions were not implemented (Phase 6.6 added them); the DTS and kernel config agree on the C extension (see Phase 6.5).
 
-### Phase 4: GPGPU Compute Path (Done)
+### Phase 4: GPGPU Compute Path (Partial)
 
 **Goal:** GPGPU can actually execute compute kernels dispatched by CPU.
 
 **Deliverables:**
-- SimtHartBackend (Route A): RISC-V hart array for SM SIMT execution ✓
+- SIMT hart array (Route A, `sm.rs`): RISC-V hart array for SM SIMT execution ✓
 - Warp scheduling: round-robin across warps ✓
-- `rhetsim-mem-gddr`: GDDR memory backing for VRAM ✓
-- `rhetsim-io-pcie`: PCIe bus basic implementation (BAR mapping, config space, TLP routing) ✓
-- End-to-end test: CPU dispatches kernel → GPGPU executes → results in shared memory ✓
+- `rhetsim-mem-gddr`: GDDR memory backing for VRAM ✓ (functional, timing parameters unused)
+- `rhetsim-bus-pci`: PCIe root complex/ECAM and BAR/config-space basics ✓
+- End-to-end test: CPU dispatches kernel → GPGPU executes → results in shared memory ✓ (MemBus runtime test)
+- [ ] PCIe GPGPU end-to-end scenario (currently a TODO stub)
+- [ ] GPU driver/runtime/software stack (CUDA/OpenCL or equivalent)
+- [ ] Real GPU ISA, memory hierarchy and divergence/timing model
 
-**Capability boundary:** PCIe covers basic TLP/BAR paths, not a full protocol stack or device enumeration.
+**Status:** Partial. Kernel dispatch and SIMT execution work in the
+`gpgpu_kernel_dispatch` runtime test over MemBus, but the PCIe scenario is not
+implemented and there is no usable GPU software stack.
+
+**Capability boundary:** The current GPGPU is a functional prototype with an
+RV64I subset; PCIe is a basic TLP/BAR/ECAM path, not a full protocol stack or
+device enumeration.
 
 ### Phase 5: ARM & Multi-ISA Heterogeneous (Done)
 
@@ -103,9 +122,9 @@ This document tracks the project-level implementation roadmap. Each Phase is a s
 - AArch64 CPU ↔ GICv3 wiring (ICC system registers, IRQ exception vectoring, ERET) ✓
 - End-to-end test: ARM CPU + GICv3 interrupt-driven program ✓
 - `rhetsim-io-dma`: DMA controller for cross-device bulk memory transfer ✓
-- End-to-end test: ARM + RISC-V + GPGPU on a single platform ✓
+- End-to-end test: ARM + RISC-V + GPGPU on a single platform ✓ (MemBus runtime test; GPGPU prototype)
 
-**Capability boundary:** AArch64 is a core integer subset; GICv3 covers the minimal interrupt path; no EL2/EL3 virtualization extensions.
+**Capability boundary:** AArch64 is a core integer subset; GICv3 covers the minimal interrupt path; no EL2/EL3 virtualization extensions. The GPGPU remains the Phase 4 functional prototype.
 
 ### Phase 6: Ecosystem & Usability (Done)
 

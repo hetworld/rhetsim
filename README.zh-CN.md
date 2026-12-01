@@ -35,6 +35,8 @@ RhetSim 是一个用 Rust 编写的开源异构硬件仿真框架。通过声明
   自带 OpenSBI/Linux，并通过内层 Linux 数据面提供 virtio-blk。virtio-iommu +
   ACPI VIOT 提供 IOVA 翻译，宿主 Linux 可通过 vDPA（`vp_vdpa` +
   `virtio_vdpa`）驱动该 function。内层 UART 接受宿主键盘输入。
+- **GPGPU** — 功能级 SIMT 原型可通过 MMIO/VRAM 执行 RV64I kernel，并通过
+  单元/运行时测试。PCIe 端到端集成和 GPU 软件栈尚未实现。
 
 ## 快速上手
 
