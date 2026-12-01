@@ -5,8 +5,8 @@
 # RHetSim
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](./Cargo.toml)
-[![Build Status](https://img.shields.io/badge/build-pending-lightgrey.svg)](#)
+[![Rust](https://img.shields.io/badge/rust-1.78%2B-orange.svg)](./Cargo.toml)
+[![CI](https://github.com/hetworld/rhetsim/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/hetworld/rhetsim/actions/workflows/ci.yml)
 
 RHetSim is an open-source heterogeneous hardware simulation framework written in Rust. It enables mixed-ISA platform simulation through a declarative Manifest system, pluggable execution backends, and a QEMU-compatible interface layer.
 
@@ -14,10 +14,29 @@ RHetSim is an open-source heterogeneous hardware simulation framework written in
 
 - **Heterogeneous multi-ISA** — Simulate ARM, RISC-V, and x86 cores side by side in a single platform
 - **Declarative platform description** — Define complete hardware topologies in JSON/TOML Manifest files; no code changes required to swap components
-- **Pluggable execution backends** — Switch between Functional, Timing, RTL co-simulation, and KVM acceleration per component
+- **Pluggable execution backends** — Functional interpreter, Cranelift JIT, opt-in MTTCG and KVM acceleration today; Timing and RTL co-simulation interfaces are on the roadmap
 - **Eight bus types** — Memory, IRQ, PCIe, Sync, Data, Reset, Power, and Interconnect buses as first-class citizens
-- **QEMU-compatible interface** — Drop-in replacement via CLI and QMP protocol; works with libvirt and virt-manager out of the box
+- **QEMU-style interface** — QEMU-compatible command line plus a minimal QMP lifecycle server; not yet a drop-in libvirt/virt-manager replacement
 - **Open and extensible** — Component crates self-register; adding a new hardware model requires no changes to the framework core
+
+## Current status
+
+The `dev` line is exercised end to end by
+[rhetsim-dev-platform](https://github.com/hetworld/rhetsim-dev-platform):
+
+- **RISC-V** — OpenSBI + Linux boots with 1, 2, 4 or 8 harts on the interpreter
+  or JIT; 4/8-hart configurations use opt-in MTTCG with a divided virtual
+  clock. CPU profiles cover `rhetsim-rv64imac`, `rhetsim-rv64-advanced`,
+  SiFive U74 and T-Head C908, and layered SoC/Board/Machine manifests are
+  supported.
+- **x86-64** — The KVM backend boots a Linux bzImage or flat payload with ACPI,
+  a PCIe root complex and modern virtio-pci (blk, net, console, rng), MSI-X/INTx,
+  raw/qcow2 disks and socket/TAP networking.
+- **Heterogeneous SoC** — A PCIe endpoint (`1b36:5256`) embeds a 4-hart RISC-V
+  SoC that can boot its own OpenSBI/Linux and serve virtio-blk through an inner
+  Linux dataplane. virtio-iommu + ACPI VIOT provide IOVA translation, and host
+  Linux can drive the function through the vDPA subsystem (`vp_vdpa` +
+  `virtio_vdpa`). The inner UART accepts host keyboard input.
 
 ## Getting Started
 
@@ -111,6 +130,19 @@ rhetsim-cli -machine virt -cpu rv64imac -m 64M -smp 2 \
   manifest/topology mode. Manifest mode is unchanged:
   `rhetsim-cli <manifest.toml> [options]`.
 
+x86-64 guests use the KVM backend instead:
+
+```bash
+rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd initramfs.cpio \
+  -m 512M -smp 2 --boot-timeout 30 \
+  -append "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr" \
+  -nographic
+```
+
+`-machine x86-kvm` requires an x86_64 host with `/dev/kvm`; it boots Linux
+bzImages or flat real/protected/long-mode payloads and models ACPI, a PCIe root
+complex and virtio-pci devices. See [docs/quick-mode.md](./docs/quick-mode.md).
+
 **CPU profiles**
 
 RISC-V CPU units select a profile with `cpu_type` in the platform manifest:
@@ -148,6 +180,38 @@ duplicate ids, dangling bus references, overlapping memory maps, the SoC CPU
 profile and the DTB `riscv,isa` string. Reference compositions (`riscv-virt`,
 `advanced`, `k230`, `visionfive2`) live in
 `platforms/reference/server/topology/`.
+
+**Heterogeneous RISC-V PCIe endpoint**
+
+The x86 KVM machine can attach a PCIe endpoint (`1b36:5256`) containing a
+4-hart RISC-V SoC. With a prepared inner OS bundle it boots OpenSBI/Linux
+inside the endpoint and exposes a virtio-blk function to the outer x86 Linux:
+
+```bash
+rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd rootfs.cpio \
+  -m 512M -smp 2 --riscv-soc --inner-os /path/to/m5d-bundle \
+  --riscv-soc-virtio-inner --riscv-soc-iommu \
+  --inner-uart-log inner-uart.log --inner-uart-input inner-uart.in \
+  -nographic
+```
+
+| Flag | Meaning |
+|---|---|
+| `--riscv-soc` | Attach the heterogeneous PCIe endpoint with a 4-hart RISC-V SoC |
+| `--inner-os <dir>` | Boot the inner OpenSBI/Linux bundle (`fw_jump.bin`, `Image`, `inner.dtb`, `initramfs.cpio`) |
+| `--inner-uart-log <path>` | Write the inner SoC UART to a file (default: stdout) |
+| `--inner-uart-input <fifo>` | Feed host keyboard bytes to the inner UART (needs `--inner-os`) |
+| `--riscv-soc-virtio-blk` | Attach the endpoint virtio-blk function backed by SoC SRAM |
+| `--riscv-soc-virtio-inner` | Run endpoint block I/O through the inner Linux service |
+| `--riscv-soc-iommu` | Attach virtio-iommu + ACPI VIOT and translate endpoint DMA |
+| `--riscv-soc-vdpa` | Hand the endpoint to host Linux vDPA (implies inner + iommu) |
+
+The inner console is interactive when `--inner-uart-input` points at a FIFO the
+host writes; `--inner-uart-log` mirrors its output. Manifest mode uses the
+matching `riscv_soc`, `riscv_soc_inner_os`, `riscv_soc_inner_uart_log`,
+`riscv_soc_inner_uart_input`, `riscv_soc_virtio_blk`, `riscv_soc_virtio_inner`,
+`riscv_soc_iommu` and `riscv_soc_vdpa` keys. See
+[docs/quick-mode.md](./docs/quick-mode.md) for constraints and the vDPA setup.
 
 CLI options:
 
@@ -197,6 +261,8 @@ Full documentation is maintained in [`docs/`](./docs/INDEX.md). Each document is
 | 02 | Interface Specification | [02-interface-spec.md](./docs/02-interface-spec.md) | [zh-CN](./docs/02-interface-spec.zh-CN.md) |
 | 03 | Component Development Guide | [03-component-dev-guide.md](./docs/03-component-dev-guide.md) | [zh-CN](./docs/03-component-dev-guide.zh-CN.md) |
 | 04 | Use Case Handbook | [04-use-case-handbook.md](./docs/04-use-case-handbook.md) | [zh-CN](./docs/04-use-case-handbook.zh-CN.md) |
+| 05 | Roadmap | [05-roadmap.md](./docs/05-roadmap.md) | [zh-CN](./docs/05-roadmap.zh-CN.md) |
+| 06 | Quick Mode and DTB Generation | [quick-mode.md](./docs/quick-mode.md) | [zh-CN](./docs/quick-mode.zh-CN.md) |
 
 ## Project Structure
 
@@ -206,14 +272,19 @@ rhetsim/
 │   ├── rhetsim-core/        # L1+L2: traits and abstractions, zero business deps
 │   ├── rhetsim-manifest/    # L3: declarative platform description and realizer
 │   ├── rhetsim-runtime/     # Scheduler, UnitThread, SimClock, BootSequencer
-│   ├── rhetsim-tcg/         # TCG execution engine (ARM / RISC-V / x86 frontends)
+│   ├── rhetsim-platform/    # Platform presets, DTB builder and validation
+│   ├── rhetsim-fdt/         # FDT tree, DTS printer and /chosen patcher
+│   ├── rhetsim-tcg/         # TCG execution engine (skeleton)
 │   └── rhetsim-compat/      # L4: QEMU CLI parser and QMP server
 ├── components/              # Hardware component library
-│   ├── cpu/                 # ARM Cortex-A, RISC-V, x86, Mock
+│   ├── cpu/                 # ARM, RISC-V, x86 KVM, Mock
 │   ├── intc/                # GICv3, PLIC, CLINT
 │   ├── memory/              # DRAM, SRAM, GDDR
-│   ├── io/                  # UART, PCIe, DMA, Mailbox, VirtIO
-│   └── accel/               # GPGPU, DPU
+│   ├── bus/                 # PCIe host bridge / ECAM
+│   ├── io/                  # UART, DMA, Mailbox
+│   ├── virtio/              # virtio transport and virtio-blk
+│   ├── char/ net/ storage/  # virtio-console, virtio-rng, virtio-net, disk images
+│   └── accel/               # GPGPU, DPU, heterogeneous RISC-V SoC
 ├── platforms/                # Pre-built platform profiles (TOML/JSON)
 ├── tools/                   # rhetsim-cli, rhetsim-dbg (GDB stub)
 ├── tests/                   # Integration and system tests (16 scenarios)

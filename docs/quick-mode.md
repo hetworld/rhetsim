@@ -184,6 +184,57 @@ rebuilds the VM and boots the image again (up to N times); otherwise the
 reset ends the run. x86 KVM tests skip when `/dev/kvm` is
 unavailable.
 
+## Heterogeneous RISC-V SoC endpoint
+
+Quick mode can attach the accelerator-class PCIe endpoint (`1b36:5256`) to the
+x86 KVM machine. The endpoint contains a 4-hart RISC-V SoC; `--riscv-soc` alone
+exposes its bare-metal job interface, while `--inner-os <dir>` boots OpenSBI and
+Linux inside it from a bundle containing `fw_jump.bin`, `Image`, `inner.dtb` and
+`initramfs.cpio`.
+
+```bash
+rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd rootfs.cpio \
+  -m 512M -smp 2 --riscv-soc --inner-os /path/to/m5d-bundle \
+  --riscv-soc-virtio-inner --riscv-soc-iommu \
+  --inner-uart-log inner-uart.log --inner-uart-input inner-uart.in \
+  -nographic
+```
+
+| Flag | Meaning |
+|---|---|
+| `--riscv-soc` | Attach the PCIe endpoint with a 4-hart RISC-V SoC |
+| `--inner-os <dir>` | Boot the inner OpenSBI/Linux bundle (needs a bzImage payload) |
+| `--inner-uart-log <path>` | Write the inner SoC UART to a file (default: stdout) |
+| `--inner-uart-input <fifo>` | Feed host keyboard bytes to the inner UART (needs `--inner-os`) |
+| `--riscv-soc-virtio-blk` | Attach the endpoint virtio-blk function, backed by SoC SRAM |
+| `--riscv-soc-virtio-inner` | Run endpoint block I/O through the inner Linux service (needs `--inner-os`) |
+| `--riscv-soc-iommu` | Attach virtio-iommu + ACPI VIOT and translate endpoint DMA (needs a block backend) |
+| `--riscv-soc-vdpa` | Hand the endpoint to host Linux vDPA (implies inner + iommu; needs `--inner-os`) |
+
+The inner console becomes interactive when `--inner-uart-input` points at a FIFO
+that the host writes: the simulator opens it non-blocking and pushes each byte
+into the inner 16550 receive queue. `--inner-uart-log` mirrors the inner UART so
+a host-side relay can display it while forwarding keyboard input.
+
+The host vDPA flow is set up from the outer Linux guest: unbind the endpoint
+function from `virtio-pci`, load `vdpa.ko`/`vp_vdpa.ko`/`virtio_vdpa.ko`, bind
+`vp-vdpa`, run `vdpa dev add name blk0 mgmtdev pci/<bdf>`, and let
+`virtio_vdpa` + `virtio_blk` create `/dev/vdb`. The outer rootfs must provide
+those modules and the `vdpa` tool.
+
+Manifest mode uses the corresponding `[units.config]` keys:
+
+```toml
+riscv_soc = true
+riscv_soc_inner_os = "m5d"              # bundle directory
+riscv_soc_inner_uart_log = "inner.log"
+riscv_soc_inner_uart_input = "inner.in"
+riscv_soc_virtio_blk = true
+riscv_soc_virtio_inner = true           # requires riscv_soc_inner_os
+riscv_soc_iommu = true                  # requires a block backend
+riscv_soc_vdpa = true                   # implies inner + iommu
+```
+
 ## Limitations
 
 - Presets use the reference virt board device map; `k230` and `visionfive2` are
@@ -196,8 +247,12 @@ unavailable.
   manifest harts (quick mode already requires an external DTB's CPU count to
   equal `-smp`); this prevents silently bringing up fewer Linux harts than the
   simulator runs.
-- Quick mode covers DRAM, CLINT, PLIC and UART. PCIe, virtio, reset/power buses
-  and heterogeneous topologies use manifest mode.
+- Quick mode covers DRAM, CLINT, PLIC and UART on the RISC-V presets; RISC-V
+  PCIe and heterogeneous topologies use manifest mode. The x86 KVM machine
+  exposes virtio-pci and the heterogeneous endpoint through the flags above.
+- The heterogeneous endpoint is x86 KVM only and needs a prepared inner OS
+  bundle; the vDPA flow additionally needs matching host modules and the `vdpa`
+  tool in the outer rootfs.
 - x86 KVM requires host `/dev/kvm`; it models COM1, the legacy PIC/IOAPIC/PIT,
   ACPI and a CF8/CFC + MCFG/ECAM PCI host bridge with 64-bit BARs and MSI-X
   virtio devices (INTx fallback through `_PRT`), but not hotplug or HPET. A

@@ -32,7 +32,7 @@ Step-by-step guide to implementing a hardware component: project layout, trait i
 Sixteen end-to-end simulation scenarios covering heterogeneous SoC, PCIe accelerators, embedded systems, AI servers, nested virtualization, and more. Each scenario includes a Manifest example and notes on key configuration points.
 
 **05 — Roadmap**
-Phase-by-phase implementation roadmap: completed phases (0–6), active Phase 6.5, and planned phases (6.6–9). Includes dependency graph, per-phase capability boundaries, and mapping to the original M0–M6 milestones.
+Phase-by-phase implementation roadmap: completed phases (0–6.6 and 6.8), active Phase 6.7, and planned phases (7–9). Includes dependency graph, per-phase capability boundaries, and mapping to the original M0–M6 milestones.
 
 **06 — Quick Mode and DTB Generation**
 QEMU-style CLI presets (`-machine`, `-cpu`, `-m`, `-smp`), generated versus external device trees, `/chosen` patching, and the migration path from quick mode to manifest mode.

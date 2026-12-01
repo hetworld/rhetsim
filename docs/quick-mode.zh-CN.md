@@ -166,6 +166,54 @@ v2/v3 镜像（含压缩 cluster）必须未加密且不依赖 backing file。�
 `--max-reboots N` 时 ACPI reset 会重建 VM 并重新引导（最多 N 次），否则结束
 本次运行。`/dev/kvm` 不可用时 x86 KVM 测试会自动跳过。
 
+## 异构 RISC-V SoC endpoint
+
+快速模式可以把加速器类 PCIe endpoint（`1b36:5256`）挂到 x86 KVM 机器上。
+endpoint 内含 4-hart RISC-V SoC；只给 `--riscv-soc` 时暴露裸机作业接口，
+`--inner-os <dir>` 则会从包含 `fw_jump.bin`、`Image`、`inner.dtb` 和
+`initramfs.cpio` 的 bundle 中启动内层 OpenSBI/Linux。
+
+```bash
+rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd rootfs.cpio \
+  -m 512M -smp 2 --riscv-soc --inner-os /path/to/m5d-bundle \
+  --riscv-soc-virtio-inner --riscv-soc-iommu \
+  --inner-uart-log inner-uart.log --inner-uart-input inner-uart.in \
+  -nographic
+```
+
+| 选项 | 说明 |
+|---|---|
+| `--riscv-soc` | 挂载带 4-hart RISC-V SoC 的 PCIe endpoint |
+| `--inner-os <dir>` | 启动内层 OpenSBI/Linux bundle（需要 bzImage 负载） |
+| `--inner-uart-log <path>` | 内层 SoC UART 写入文件（默认 stdout） |
+| `--inner-uart-input <fifo>` | 把宿主键盘字节送入内层 UART（需要 `--inner-os`） |
+| `--riscv-soc-virtio-blk` | 挂载由 SoC SRAM 支撑的 endpoint virtio-blk function |
+| `--riscv-soc-virtio-inner` | 由内层 Linux 服务执行 endpoint 块 I/O（需要 `--inner-os`） |
+| `--riscv-soc-iommu` | 挂载 virtio-iommu + ACPI VIOT 并翻译 endpoint DMA（需要块后端） |
+| `--riscv-soc-vdpa` | 把 endpoint 交给宿主 Linux vDPA（隐含 inner + iommu，需要 `--inner-os`） |
+
+当 `--inner-uart-input` 指向宿主写入的 FIFO 时，内层控制台可直接交互：模拟器
+以非阻塞方式打开 FIFO，把每个字节送入内层 16550 接收队列。`--inner-uart-log`
+同步内层 UART 输出，宿主侧 relay 可以一边显示日志一边转发键盘输入。
+
+宿主 vDPA 流程在外层 Linux 客户机内完成：从 `virtio-pci` unbind endpoint
+function，加载 `vdpa.ko`/`vp_vdpa.ko`/`virtio_vdpa.ko`，绑定 `vp-vdpa`，执行
+`vdpa dev add name blk0 mgmtdev pci/<bdf>`，最后由 `virtio_vdpa` +
+`virtio_blk` 创建 `/dev/vdb`。外层 rootfs 需提供这些模块和 `vdpa` 工具。
+
+manifest 模式使用对应的 `[units.config]` 键：
+
+```toml
+riscv_soc = true
+riscv_soc_inner_os = "m5d"              # bundle 目录
+riscv_soc_inner_uart_log = "inner.log"
+riscv_soc_inner_uart_input = "inner.in"
+riscv_soc_virtio_blk = true
+riscv_soc_virtio_inner = true           # 需要 riscv_soc_inner_os
+riscv_soc_iommu = true                  # 需要块后端
+riscv_soc_vdpa = true                   # 隐含 inner + iommu
+```
+
 ## 限制
 
 - 预设复用参考 virt board 的设备图；`k230`、`visionfive2` 目前是 SoC 组合，
@@ -173,8 +221,11 @@ v2/v3 镜像（含压缩 cluster）必须未加密且不依赖 backing file。�
 - `-smp` 不得超过客户内核的 `CONFIG_NR_CPUS`。rhetsim-dev-platform 的内核
   使用平台最大值（64），`scripts/build-smp-kernel.sh` 构建的共享基准内核也
   使用同样的上限，因此 1–64 hart 都无需重建内核。
-- 快速模式覆盖 DRAM、CLINT、PLIC、UART；PCIe、virtio、复位/电源总线和异构
-  拓扑请使用 manifest 模式。
+- RISC-V 预设的快速模式覆盖 DRAM、CLINT、PLIC、UART；RISC-V PCIe 和异构拓扑
+  请使用 manifest 模式。x86 KVM 机器通过上述选项暴露 virtio-pci 和异构
+  endpoint。
+- 异构 endpoint 仅支持 x86 KVM，且需要预先准备内层 OS bundle；vDPA 流程还
+  需要外层 rootfs 中提供匹配的宿主模块和 `vdpa` 工具。
 - x86 KVM 需要宿主机 `/dev/kvm`；当前建模 COM1、传统 PIC/IOAPIC/PIT、ACPI
   以及 CF8/CFC + MCFG/ECAM PCI host bridge、64 位 BAR 和 MSI-X virtio
   设备（INTx 经 `_PRT` 回退），不支持热插拔或 HPET。raw 或 qcow2 ext4 镜像可作为 rootfs，qcow2 写入进入
