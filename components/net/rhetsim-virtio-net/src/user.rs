@@ -656,9 +656,13 @@ mod tests {
     fn parse_ipv4(packet: &[u8]) -> (Ipv4Addr, Ipv4Addr, u8, &[u8]) {
         assert_eq!(packet[0] >> 4, 4);
         let header_len = usize::from(packet[0] & 0x0f) * 4;
+        // The IP total length excludes Ethernet padding, which some slirp
+        // builds append to short frames.
+        let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
         let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
         let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-        (src, dst, packet[9], &packet[header_len..])
+        let end = total_len.clamp(header_len, packet.len());
+        (src, dst, packet[9], &packet[header_len..end])
     }
 
     struct TcpView<'a> {
@@ -806,7 +810,18 @@ mod tests {
         assert_eq!(src, GATEWAY_IP);
         assert_eq!(dst, GUEST_IP);
         assert_eq!(payload[0], 0);
-        assert_eq!(&payload[4..], &echo[4..]);
+        // Some slirp builds include the trailing Ethernet padding in the
+        // echoed ICMP payload; the identifier, sequence and data must match.
+        assert!(payload.len() >= echo.len());
+        assert_eq!(&payload[4..echo.len()], &echo[4..]);
+    }
+
+    #[test]
+    fn ipv4_parser_ignores_ethernet_padding() {
+        let mut packet = build_ipv4(GUEST_IP, GATEWAY_IP, PROTO_ICMP, b"ping");
+        packet.extend_from_slice(&[0u8; 14]);
+        let (_, _, _, payload) = parse_ipv4(&packet);
+        assert_eq!(payload, b"ping");
     }
 
     #[test]
