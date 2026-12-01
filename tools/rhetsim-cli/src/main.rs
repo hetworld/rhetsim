@@ -1331,10 +1331,13 @@ pub(crate) fn boot_riscv_linux(
             "simulation finished");
 
         let output_str = String::from_utf8_lossy(&all_output);
-        if output_str.contains("Run /init as init process") {
-            info!(target: "boot", "Boot SUCCESS: Linux reached /init");
+        // The kernel prints "Run <init> as init process" once it execs the
+        // configured init; a distribution boot with init=/bin/bash is as much
+        // a success as the platform initramfs' /init.
+        if output_str.contains("as init process") {
+            info!(target: "boot", "Boot SUCCESS: Linux started its init process");
         } else {
-            warn!(target: "boot", "Boot INCOMPLETE: did not reach /init ({} bytes output in {} steps)",
+            warn!(target: "boot", "Boot INCOMPLETE: Linux never started an init process ({} bytes output in {} steps)",
                 all_output.len(), total_steps);
             std::process::exit(1);
         }
