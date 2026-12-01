@@ -206,7 +206,18 @@ impl VirtioMmio {
                     queue.ready = value != 0;
                 }
             }
-            0x050 => self.notify(state, value as u16),
+            0x050 => {
+                let queue = value as u16;
+                self.notify(state, queue);
+                // A device may have produced a packet for another queue as a
+                // side effect (virtio-net loopback does this on TX); poll the
+                // others too.
+                for other in 0..state.queues.len() as u16 {
+                    if other != queue {
+                        self.notify(state, other);
+                    }
+                }
+            }
             0x064 => {
                 state.interrupt_status &= !value;
                 if state.interrupt_status == 0 {
@@ -278,6 +289,23 @@ impl VirtioMmio {
         }
         if Self::debug_enabled() {
             eprintln!("virtio-mmio: notify queue {index} processed={processed}");
+        }
+    }
+
+    /// Poll the device's host-side RX queue (virtio-net).
+    ///
+    /// Host frames are delivered when the run loop polls; the MMIO transport
+    /// has no vCPU kicker, so a no-op [`crate::RxKicker`] is sufficient.
+    pub fn poll_rx(&self) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return,
+        };
+        let Some(index) = state.backend.rx_queue() else {
+            return;
+        };
+        if state.backend.handles_queue(index) {
+            self.notify(&mut state, index);
         }
     }
 
