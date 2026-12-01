@@ -1,7 +1,8 @@
 //! VirtIO device framework.
 //!
-//! `pci` contains the virtio-pci (modern, MSI-X) transport and the split
-//! virtqueue engine; device backends live in `rhetsim-virtio-net`,
+//! `pci` contains the virtio-pci (modern, MSI-X) transport, `mmio` the modern
+//! virtio-mmio (version 2) transport, and `virtqueue` the split virtqueue
+//! engine they share. Device backends live in `rhetsim-virtio-net`,
 //! `rhetsim-virtio-blk`, `rhetsim-virtio-console` and `rhetsim-virtio-rng`.
 //! `console` keeps the legacy MMIO console stub used by the heterogeneous
 //! reference platforms.
@@ -21,7 +22,10 @@ impl RxKicker for NullKicker {
 }
 
 mod console;
+pub mod mmio;
 pub mod pci;
+pub mod virtqueue;
 
 pub use console::VirtioConsole;
+pub use mmio::{VirtioMmio, VIRTIO_MMIO_SIZE};
 pub use pci::{VirtioBackend, VirtioDesc, VirtioPci, VIRTIO_F_VERSION_1, VIRTIO_NET_F_MAC};

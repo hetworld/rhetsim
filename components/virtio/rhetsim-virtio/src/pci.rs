@@ -6,10 +6,9 @@
 //! completions through [`MsiSender`].
 
 use rhetsim_bus_pci::{PciConfig, PciFunction};
-use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{MsiDesc, MsiSender};
 use rhetsim_core::mem::GuestMem;
-use std::sync::atomic::{fence, Ordering};
 use std::sync::Arc;
 
 const VIRTIO_VENDOR_ID: u16 = 0x1af4;
@@ -27,7 +26,6 @@ const MSIX_TABLE_ENTRIES: usize = 4;
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 pub const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 
-const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 const QUEUE_SIZE: u16 = 128;
 
@@ -317,7 +315,7 @@ impl VirtioPci {
         if !self.backend.handles_queue(index) {
             return;
         }
-        let (size, desc, avail, used, mut last) = match self.queues.get(index as usize) {
+        let (size, desc, avail, used, last) = match self.queues.get(index as usize) {
             Some(queue) if queue.ready && queue.size != 0 => (
                 queue.size,
                 queue.desc,
@@ -327,50 +325,18 @@ impl VirtioPci {
             ),
             _ => return,
         };
-        if desc == 0 || avail == 0 || used == 0 {
-            return;
-        }
-        let avail_idx = match read_u16(self.mem.as_ref(), avail + 2) {
-            Ok(value) => value,
-            Err(_) => return,
-        };
-        let mut processed = false;
-        for _ in 0..size {
-            if last == avail_idx {
-                break;
-            }
-            let slot = avail + 4 + u64::from(last % size) * 2;
-            let head = match read_u16(self.mem.as_ref(), slot) {
-                Ok(value) => value,
-                Err(_) => break,
-            };
-            let chain = match Self::read_chain(self.mem.as_ref(), desc, head) {
-                Ok(chain) => chain,
-                Err(_) => break,
-            };
-            let used_len = match self.backend.handle(index, &chain, self.mem.as_ref()) {
-                Ok(Some(len)) => len,
-                Ok(None) => break,
-                Err(_) => break,
-            };
-            let used_idx = match read_u16(self.mem.as_ref(), used + 2) {
-                Ok(value) => value,
-                Err(_) => break,
-            };
-            let entry_slot = used + 4 + u64::from(used_idx % size) * 8;
-            let mut entry = [0u8; 8];
-            entry[0..4].copy_from_slice(&u32::from(head).to_le_bytes());
-            entry[4..8].copy_from_slice(&used_len.to_le_bytes());
-            let _ = self.mem.write_guest(entry_slot, &entry);
-            let _ = self
-                .mem
-                .write_guest(used + 2, &used_idx.wrapping_add(1).to_le_bytes());
-            fence(Ordering::SeqCst);
-            last = last.wrapping_add(1);
-            if let Some(queue) = self.queues.get_mut(index as usize) {
-                queue.last_avail = last;
-            }
-            processed = true;
+        let (last, processed) = crate::virtqueue::process_available(
+            self.backend.as_mut(),
+            self.mem.as_ref(),
+            index,
+            size,
+            desc,
+            avail,
+            used,
+            last,
+        );
+        if let Some(queue) = self.queues.get_mut(index as usize) {
+            queue.last_avail = last;
         }
         if processed {
             self.isr |= 1;
@@ -381,29 +347,6 @@ impl VirtioPci {
                 .unwrap_or(VIRTIO_MSI_NO_VECTOR);
             self.signal_vector(vector);
         }
-    }
-
-    fn read_chain(mem: &dyn GuestMem, desc: u64, head: u16) -> OmniResult<Vec<VirtioDesc>> {
-        let mut chain = Vec::new();
-        let mut index = head;
-        for _ in 0..64 {
-            let table_entry = desc + u64::from(index) * 16;
-            let bytes = mem.read_guest(table_entry, 16)?;
-            let descriptor = VirtioDesc {
-                addr: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
-                len: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
-                flags: u16::from_le_bytes(bytes[12..14].try_into().unwrap()),
-            };
-            let next = u16::from_le_bytes(bytes[14..16].try_into().unwrap());
-            chain.push(descriptor);
-            if descriptor.flags & VIRTQ_DESC_F_NEXT == 0 {
-                return Ok(chain);
-            }
-            index = next;
-        }
-        Err(OmniError::InvalidConfig(
-            "virtio descriptor chain too long".into(),
-        ))
     }
 
     fn signal_vector(&mut self, vector: u16) {
@@ -626,15 +569,11 @@ fn set_u64(field: &mut u64, offset: u64, base: u64, byte: u8) {
     *field = (*field & mask) | ((byte as u64) << shift);
 }
 
-fn read_u16(mem: &dyn GuestMem, addr: u64) -> OmniResult<u16> {
-    let bytes = mem.read_guest(addr, 2)?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rhetsim_bus_pci::PciHost;
+    use rhetsim_core::error::OmniError;
     use std::sync::Mutex;
 
     struct TestMem {
