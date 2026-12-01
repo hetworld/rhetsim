@@ -1,0 +1,10 @@
+hetero-test
+uapi_assert
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
