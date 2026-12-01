@@ -63,14 +63,16 @@ struct hetero_dev {
 	u32 inner_size;
 	u64 inner_base;
 
-	struct mutex lock;		/* rings, DMA and buffer list */
+	struct mutex lock;		/* rings, DMA, job queues and buffers */
 	wait_queue_head_t ring_wait;
 	wait_queue_head_t dma_wait;
+	wait_queue_head_t job_wait;
 	struct list_head buffers;
 	u32 next_buffer_id;
 	unsigned long wl_used;
 	unsigned long open_flag;
 	bool gone;
+	bool job_stuck;
 };
 
 static struct hetero_dev *hetero;
@@ -127,6 +129,194 @@ static int hetero_wait_dma_idle(struct hetero_dev *dev)
 	return hetero_dma_busy(dev) ? -EBUSY : 0;
 }
 
+static bool hetero_job_supported(struct hetero_dev *dev)
+{
+	return dev->features & HETERO_FEATURE_INNER_JOB;
+}
+
+static void __iomem *hetero_queue_ptr(struct hetero_dev *dev, u32 queue)
+{
+	return dev->bar + HETERO_WINDOW_OFFSET + HETERO_WIN_JOB_QUEUES +
+	       queue * HETERO_JOB_QUEUE_STRIDE;
+}
+
+static bool hetero_job_done(struct hetero_dev *dev, u32 queue, u32 cmp,
+			    u32 count)
+{
+	u32 now = readl(hetero_queue_ptr(dev, queue) +
+			HETERO_JOB_QUEUE_CMP_TAIL);
+
+	return (u32)(now - cmp) >= count;
+}
+
+static int hetero_wait_device_done(struct hetero_dev *dev)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(HETERO_DMA_TIMEOUT_MS);
+
+	while (time_before(jiffies, deadline)) {
+		if (ioread32(dev->bar + HETERO_REG_STATUS) &
+		    HETERO_DEVICE_STATUS_DONE)
+			return 0;
+		msleep(1);
+	}
+	return -ETIMEDOUT;
+}
+
+static int hetero_get_job_info_locked(struct hetero_dev *dev,
+				      struct hetero_job_info *info)
+{
+	if (!hetero_job_supported(dev))
+		return -EOPNOTSUPP;
+	if (ioread32(dev->bar + HETERO_REG_JOB_ID) != HETERO_JOB_ID)
+		return -ENODEV;
+
+	memset(info, 0, sizeof(*info));
+	info->uapi_version = HETERO_UAPI_VERSION;
+	info->job_version = ioread32(dev->bar + HETERO_REG_JOB_VERSION);
+	info->queues = ioread32(dev->bar + HETERO_REG_JOB_QUEUE_COUNT);
+	info->ring_entries = HETERO_JOB_QUEUE_ENTRIES;
+	info->queue_base = readq(dev->bar + HETERO_REG_JOB_QUEUE_BASE);
+	info->queue_size = ioread32(dev->bar + HETERO_REG_JOB_QUEUE_SIZE);
+	info->caps = readq(dev->bar + HETERO_REG_JOB_CAPS);
+	info->completion_vector = HETERO_MSIX_COMPLETION_VECTOR;
+	return 0;
+}
+
+static int hetero_inner_submit_locked(struct hetero_dev *dev,
+				      struct hetero_inner_job *jobs, u32 count)
+{
+	u32 q_count[HETERO_JOB_QUEUES] = { 0 };
+	u32 q_tail[HETERO_JOB_QUEUES];
+	u32 q_cmp[HETERO_JOB_QUEUES];
+	u32 q_next[HETERO_JOB_QUEUES];
+	u32 q_done[HETERO_JOB_QUEUES] = { 0 };
+	u32 queue, i;
+	int ret;
+
+	if (!hetero_job_supported(dev))
+		return -EOPNOTSUPP;
+	if (!dev->inner_base)
+		return -EOPNOTSUPP;
+	if (dev->job_stuck)
+		return -ETIMEDOUT;
+	if (!count || count > HETERO_JOB_MAX_BATCH)
+		return -EINVAL;
+
+	ret = hetero_wait_device_done(dev);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < count; i++) {
+		if (jobs[i].queue >= HETERO_JOB_QUEUES)
+			return -EINVAL;
+		if (jobs[i].src_off > dev->inner_size ||
+		    jobs[i].dst_off > dev->inner_size ||
+		    jobs[i].len > dev->inner_size)
+			return -EINVAL;
+		if (jobs[i].src_off + jobs[i].len < jobs[i].src_off ||
+		    jobs[i].dst_off + jobs[i].len < jobs[i].dst_off)
+			return -EINVAL;
+		q_count[jobs[i].queue]++;
+	}
+
+	for (queue = 0; queue < HETERO_JOB_QUEUES; queue++) {
+		void __iomem *q = hetero_queue_ptr(dev, queue);
+		u32 tail = readl(q + HETERO_JOB_QUEUE_TAIL);
+		u32 head = readl(q + HETERO_JOB_QUEUE_HEAD);
+		u32 used = tail - head;
+
+		if (used > HETERO_JOB_QUEUE_ENTRIES ||
+		    q_count[queue] > HETERO_JOB_QUEUE_ENTRIES - used)
+			return -EBUSY;
+		q_tail[queue] = tail;
+		q_cmp[queue] = readl(q + HETERO_JOB_QUEUE_CMP_TAIL);
+		q_next[queue] = tail;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct hetero_inner_job *job = &jobs[i];
+		u32 q = job->queue;
+		u32 slot = q_next[q] & (HETERO_JOB_QUEUE_ENTRIES - 1);
+		u64 src = dev->inner_base + job->src_off;
+		u64 dst = dev->inner_base + job->dst_off;
+		void __iomem *desc = hetero_queue_ptr(dev, q) +
+				     HETERO_JOB_QUEUE_DESC +
+				     slot * HETERO_JOB_DESC_BYTES;
+
+		if (src < dev->inner_base || dst < dev->inner_base)
+			return -EOVERFLOW;
+		writeq(src, desc + 0);
+		writeq(dst, desc + 8);
+		writeq(job->len, desc + 16);
+		writeq(job->cookie, desc + 24);
+		writeq((u64)job->op | ((u64)job->flags << 32), desc + 32);
+		writeq(0, desc + 40);
+		writeq(0, desc + 48);
+		writeq(0, desc + 56);
+		q_next[q]++;
+	}
+
+	wmb();
+	for (queue = 0; queue < HETERO_JOB_QUEUES; queue++) {
+		if (!q_count[queue])
+			continue;
+		writel(q_tail[queue] + q_count[queue],
+		       hetero_queue_ptr(dev, queue) + HETERO_JOB_QUEUE_TAIL);
+	}
+	wmb();
+	for (queue = 0; queue < HETERO_JOB_QUEUES; queue++) {
+		if (q_count[queue])
+			writel(1, dev->bar + HETERO_REG_JOB_DOORBELL + queue * 4);
+	}
+
+	for (queue = 0; queue < HETERO_JOB_QUEUES; queue++) {
+		unsigned long deadline;
+
+		if (!q_count[queue])
+			continue;
+		deadline = jiffies + msecs_to_jiffies(HETERO_DMA_TIMEOUT_MS);
+		while (time_before(jiffies, deadline)) {
+			if (hetero_job_done(dev, queue, q_cmp[queue],
+					    q_count[queue]))
+				break;
+			wait_event_timeout(dev->job_wait,
+					   hetero_job_done(dev, queue,
+							   q_cmp[queue],
+							   q_count[queue]),
+					   msecs_to_jiffies(50));
+		}
+		if (!hetero_job_done(dev, queue, q_cmp[queue], q_count[queue])) {
+			dev->job_stuck = true;
+			return -ETIMEDOUT;
+		}
+	}
+
+	rmb();
+	for (i = 0; i < count; i++) {
+		struct hetero_inner_job *job = &jobs[i];
+		u32 q = job->queue;
+		u32 slot = (q_cmp[q] + q_done[q]) &
+			   (HETERO_JOB_QUEUE_ENTRIES - 1);
+		void __iomem *cmp = hetero_queue_ptr(dev, q) +
+				    HETERO_JOB_QUEUE_CMP +
+				    slot * HETERO_JOB_CMP_BYTES;
+		u64 cookie = readq(cmp + 0);
+		u64 packed;
+
+		if (cookie != job->cookie) {
+			dev->job_stuck = true;
+			return -EIO;
+		}
+		job->result = readq(cmp + 8);
+		job->status = readq(cmp + 16);
+		packed = readq(cmp + 24);
+		job->worker = (u32)packed;
+		job->seq = (u32)(packed >> 32);
+		q_done[q]++;
+	}
+	return 0;
+}
+
 static irqreturn_t hetero_irq_ring(int irq, void *data)
 {
 	struct hetero_dev *dev = data;
@@ -143,6 +333,7 @@ static irqreturn_t hetero_irq_dma(int irq, void *data)
 
 	(void)irq;
 	wake_up_all(&dev->dma_wait);
+	wake_up_all(&dev->job_wait);
 	return IRQ_HANDLED;
 }
 
@@ -542,8 +733,11 @@ static long hetero_ioctl(struct file *file, unsigned int cmd,
 {
 	struct hetero_dev *dev = file->private_data;
 	struct hetero_version version;
+	struct hetero_job_info info;
 	struct hetero_buffer buffer;
 	struct hetero_job job;
+	struct hetero_inner_job inner_job;
+	struct hetero_inner_batch *inner_batch;
 	struct hetero_batch *batch;
 	struct hetero_req req;
 	int ret = 0;
@@ -635,6 +829,54 @@ static long hetero_ioctl(struct file *file, unsigned int cmd,
 		kfree(batch);
 		return ret;
 
+	case HETERO_GET_JOB_INFO:
+		if (mutex_lock_interruptible(&dev->lock))
+			return -ERESTARTSYS;
+		ret = hetero_get_job_info_locked(dev, &info);
+		mutex_unlock(&dev->lock);
+		if (ret)
+			return ret;
+		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+			return -EFAULT;
+		return 0;
+
+	case HETERO_INNER_SUBMIT:
+		if (copy_from_user(&inner_job, (void __user *)arg,
+				   sizeof(inner_job)))
+			return -EFAULT;
+		if (mutex_lock_interruptible(&dev->lock))
+			return -ERESTARTSYS;
+		ret = hetero_inner_submit_locked(dev, &inner_job, 1);
+		mutex_unlock(&dev->lock);
+		if (ret)
+			return ret;
+		if (copy_to_user((void __user *)arg, &inner_job,
+				 sizeof(inner_job)))
+			return -EFAULT;
+		return 0;
+
+	case HETERO_INNER_SUBMIT_BATCH:
+		inner_batch = memdup_user((void __user *)arg, sizeof(*inner_batch));
+		if (IS_ERR(inner_batch))
+			return PTR_ERR(inner_batch);
+		if (inner_batch->count == 0 ||
+		    inner_batch->count > HETERO_JOB_MAX_BATCH) {
+			kfree(inner_batch);
+			return -EINVAL;
+		}
+		if (mutex_lock_interruptible(&dev->lock)) {
+			kfree(inner_batch);
+			return -ERESTARTSYS;
+		}
+		ret = hetero_inner_submit_locked(dev, inner_batch->jobs,
+						 inner_batch->count);
+		mutex_unlock(&dev->lock);
+		if (!ret && copy_to_user((void __user *)arg, inner_batch,
+					 sizeof(*inner_batch)))
+			ret = -EFAULT;
+		kfree(inner_batch);
+		return ret;
+
 	default:
 		return -ENOTTY;
 	}
@@ -701,6 +943,7 @@ static int hetero_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mutex_init(&dev->lock);
 	init_waitqueue_head(&dev->ring_wait);
 	init_waitqueue_head(&dev->dma_wait);
+	init_waitqueue_head(&dev->job_wait);
 	INIT_LIST_HEAD(&dev->buffers);
 	memset_io(dev->bar + HETERO_REG_WHITELIST, 0,
 		  HETERO_WHITELIST_BYTES);

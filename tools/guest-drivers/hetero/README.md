@@ -109,6 +109,43 @@ the coherent allocation after all VMAs are closed.
 `HETERO_DMA_REGISTER`/`UNREGISTER` are reserved for an optional physically
 contiguous user-page path and currently return `-EOPNOTSUPP`; use buffers.
 
+## Inner job dataplane (M5)
+
+The device exposes four inner queues, one per hart, at shared-window offset
+`0x80000` (stride `0x800`, 16 descriptors of 64 bytes and 16 completions of
+32 bytes each). The region ends at `0x82000`; DMA rejects any inner range
+overlapping it or the legacy metadata page at `0x1000`. Use higher offsets
+for job data (the example stages 1 MiB at inner offset `0x100000`).
+
+`HETERO_GET_JOB_INFO` (nr 11) returns the queue base/size, queue count, ring
+entry count, operation caps and the shared completion vector (vector 1).
+
+`HETERO_INNER_SUBMIT` (nr 9) takes `struct hetero_inner_job`; offsets are
+relative to `inner_base`:
+
+```c
+job->op = HETERO_JOB_OP_CHECKSUM64;  /* or HETERO_JOB_OP_COPY64 */
+job->queue = 0;                      /* 0..3, one hart each */
+job->src_off = 0x100000;
+job->dst_off = 0;                    /* COPY64 destination */
+job->len = 256 * 1024;               /* multiple of 8 */
+ioctl(fd, HETERO_INNER_SUBMIT, job);
+```
+
+The driver writes the descriptor, publishes the queue tail, rings the queue
+doorbell and waits for the completion tail (vector 1 wake plus a 5 s polling
+fallback). It fills `result`, `status`, `worker` (the actual hart id) and
+`seq`. `HETERO_INNER_SUBMIT_BATCH` (nr 10) takes up to 16 jobs; a batch that
+spreads one job per queue runs on all four harts and rings the shared
+completion vector once per drained queue.
+
+CHECKSUM64 sums the u64 words in `[src_off, src_off+len)`. COPY64 copies
+inner-to-inner (memmove semantics). Both require 8-byte-aligned offsets/len
+and ranges inside the DMA-safe area; invalid descriptors still complete with
+`HETERO_STATUS_EINVAL`/`ERANGE`/`EOPNOTSUPP`, so the queue keeps moving. The
+firmware polls the inner PLIC pending word and lowers each source after
+acking; it does not use claim/complete.
+
 ## Whitelist semantics
 
 The whitelist is an allow-list, not a translating IOMMU. Each of the 64 slots
@@ -129,20 +166,30 @@ firmware code and stack).
 ./hetero-test ioctl   # legacy ioctl + window mmap
 ./hetero-test dma     # alloc/mmap, H2D, D2H, compare
 ./hetero-test batch   # three ring requests in one batch
+./hetero-test inner   # 4-queue batch checksum + COPY64 + D2H compare
 ```
 
 Markers are stable and used by `scripts/tests/x86-smoke.sh`:
 `HETERO_GET_VERSION_OK`, `HETERO_BUFFER_ALLOC_OK`, `HETERO_DMA_H2D_OK`,
 `HETERO_DMA_D2H_OK`, `HETERO_DMA_MATCH`, `HETERO_DMA_STATUS=0`,
-`HETERO_DMA_MSIX_OK`, `HETERO_BATCH_OK`, plus the M3 markers.
+`HETERO_DMA_MSIX_OK`, `HETERO_BATCH_OK`, `HETERO_GET_JOB_INFO_OK`,
+`HETERO_INNER_H2D_OK`, `HETERO_INNER_BATCH_OK`, `HETERO_INNER_CHECKSUM_OK`,
+`HETERO_INNER_WORKERS=0xf`, `HETERO_INNER_SUBMIT_OK`,
+`HETERO_INNER_COPY_OK`, `HETERO_INNER_MATCH`, `HETERO_INNER_STATUS=0`,
+`HETERO_INNER_MSIX_OK`, plus the M3 markers.
 
 ## Limits
 
-- One in-flight DMA job and one ring batch at a time (driver mutex; device has
-  one job slot).
+- One in-flight DMA job and one ring/inner batch at a time (driver mutex;
+  the DMA engine has one slot). A batch can run up to four inner jobs in
+  parallel, one per hart queue.
+- DMA and inner-job completions share MSI-X vector 1; the handler wakes both
+  wait queues and each path rechecks its own SEQ/completion tail.
 - No address translation, ATS, SR-IOV or VFIO. The whitelist is a guard rail.
 - `/dev/hetero` is exclusive. Hot-unbinding the PCI function while it is open
   or mapped is not supported; reboot the VM to reset the endpoint.
 - The inner DMA area excludes the first 1 MiB of the SoC DRAM (firmware and
-  stack). The shared-window ring metadata lives at its start, so start DMA
-  offsets above the ring area (the example uses 0x10000).
+  stack), the legacy metadata page at inner offset 0, and the job queue
+  region at `0x80000..0x82000`. Start DMA above those ranges.
+- The shared-window mmap exposes the queue metadata to user space; only the
+  exclusive `/dev/hetero` owner is expected to touch it.

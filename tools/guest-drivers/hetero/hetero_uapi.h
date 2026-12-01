@@ -20,7 +20,7 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 
-#define HETERO_UAPI_VERSION	1
+#define HETERO_UAPI_VERSION	2
 
 #define HETERO_PCI_VENDOR_ID	0x1b36
 #define HETERO_PCI_DEVICE_ID	0x5256
@@ -41,6 +41,7 @@
 #define HETERO_MAGIC		0x52534f43u	/* "RSOC" */
 #define HETERO_VERSION_M3	1
 #define HETERO_VERSION_M4	2
+#define HETERO_VERSION_M5	3
 
 #define HETERO_FEATURE_WINDOW		(1u << 0)
 #define HETERO_FEATURE_RING		(1u << 1)
@@ -48,7 +49,13 @@
 #define HETERO_FEATURE_WHITELIST	(1u << 3)
 #define HETERO_FEATURE_DMA_MSIX		(1u << 4)
 #define HETERO_FEATURE_INNER_INFO	(1u << 5)
+#define HETERO_FEATURE_INNER_JOB	(1u << 6)
 #define HETERO_FEATURES_M4		0x0000003fu
+#define HETERO_FEATURES_M5		0x0000007fu
+
+/* Device status register bits. */
+#define HETERO_DEVICE_STATUS_RUNNING	(1u << 0)
+#define HETERO_DEVICE_STATUS_DONE	(1u << 1)
 
 /* Shared-window ring (M3). */
 #define HETERO_WIN_DONE		0x00	/* u64 "RSOD" when firmware is up */
@@ -106,6 +113,38 @@
 #define HETERO_DMA_STATUS_CODE_SHIFT	16
 #define HETERO_DMA_STATUS_CODE(s)	(((s) >> HETERO_DMA_STATUS_CODE_SHIFT) & 0xffu)
 
+/* Inner job queue block (M5). */
+#define HETERO_REG_JOB_ID		0x150
+#define HETERO_REG_JOB_VERSION		0x154
+#define HETERO_REG_JOB_CAPS		0x158
+#define HETERO_REG_JOB_QUEUE_BASE	0x160
+#define HETERO_REG_JOB_QUEUE_SIZE	0x168
+#define HETERO_REG_JOB_QUEUE_COUNT	0x16c
+#define HETERO_REG_JOB_DOORBELL		0x170
+
+#define HETERO_JOB_ID			0x4a4f4231u	/* "JOB1" */
+#define HETERO_JOB_VERSION		1
+#define HETERO_JOB_CAP_CHECKSUM64	(1u << 0)
+#define HETERO_JOB_CAP_COPY64		(1u << 1)
+#define HETERO_JOB_QUEUES		4
+#define HETERO_JOB_QUEUE_ENTRIES	16
+#define HETERO_JOB_DESC_BYTES		64
+#define HETERO_JOB_CMP_BYTES		32
+#define HETERO_JOB_QUEUE_STRIDE		0x800
+#define HETERO_JOB_QUEUE_SIZE		(HETERO_JOB_QUEUES * HETERO_JOB_QUEUE_STRIDE)
+#define HETERO_WIN_JOB_QUEUES		0x00080000u
+#define HETERO_JOB_QUEUE_TAIL		0x00
+#define HETERO_JOB_QUEUE_HEAD		0x04
+#define HETERO_JOB_QUEUE_CMP_TAIL	0x08
+#define HETERO_JOB_QUEUE_DESC		0x40
+#define HETERO_JOB_QUEUE_CMP		0x440
+#define HETERO_JOB_OP_CHECKSUM64	1
+#define HETERO_JOB_OP_COPY64		2
+#define HETERO_JOB_MAX_BATCH		16
+
+/* DMA must not overwrite this metadata/queue region. */
+#define HETERO_RESERVED_HEAD_BYTES	0x1000
+
 /* IOMMU-lite whitelist: 64 slots of 24 bytes. */
 #define HETERO_REG_WHITELIST		0x200
 #define HETERO_WHITELIST_SLOTS		64
@@ -115,12 +154,13 @@
 #define HETERO_WL_HOST_READ		(1u << 1)	/* H2D source */
 #define HETERO_WL_HOST_WRITE		(1u << 2)	/* D2H destination */
 
-/* MSI-X: vector 0 ring/doorbell, vector 1 DMA completion. */
+/* MSI-X: vector 0 ring/doorbell, vector 1 DMA/job completion. */
 #define HETERO_MSIX_TABLE_OFFSET	0x800
 #define HETERO_MSIX_PBA_OFFSET		0x900
 #define HETERO_MSIX_VECTORS		2
 #define HETERO_MSIX_RING_VECTOR		0
 #define HETERO_MSIX_DMA_VECTOR		1
+#define HETERO_MSIX_COMPLETION_VECTOR	HETERO_MSIX_DMA_VECTOR
 
 /* Device/UAPI status codes returned in jobs and the legacy request. */
 #define HETERO_STATUS_OK		0
@@ -223,6 +263,41 @@ struct hetero_batch {
 	struct hetero_req reqs[HETERO_WIN_RING_ENTRIES];
 };
 
+/* M5 inner job engine. Queue offsets are relative to inner_base. */
+struct hetero_job_info {
+	__u32 uapi_version;
+	__u32 job_version;
+	__u32 queues;
+	__u32 ring_entries;
+	__u64 queue_base;
+	__u64 queue_size;
+	__u64 caps;
+	__u32 completion_vector;
+	__u32 reserved;
+};
+
+struct hetero_inner_job {
+	__u64 src_off;
+	__u64 dst_off;
+	__u64 len;
+	__u64 cookie;
+	__u64 result;
+	__u32 op;
+	__u32 flags;
+	__u32 queue;
+	__u32 status;
+	__u32 worker;
+	__u32 seq;
+	__u64 reserved;
+};
+
+struct hetero_inner_batch {
+	__u32 count;
+	__u32 reserved;
+	__u64 cookie;
+	struct hetero_inner_job jobs[HETERO_JOB_MAX_BATCH];
+};
+
 #define HETERO_SUBMIT		_IOWR(HETERO_IOC_MAGIC, 1, struct hetero_req)
 #define HETERO_GET_VERSION	_IOWR(HETERO_IOC_MAGIC, 2, struct hetero_version)
 #define HETERO_BUFFER_ALLOC	_IOWR(HETERO_IOC_MAGIC, 3, struct hetero_buffer)
@@ -232,5 +307,9 @@ struct hetero_batch {
 #define HETERO_DMA_SUBMIT	_IOWR(HETERO_IOC_MAGIC, 7, struct hetero_job)
 #define HETERO_JOB_SUBMIT	HETERO_DMA_SUBMIT
 #define HETERO_SUBMIT_BATCH	_IOWR(HETERO_IOC_MAGIC, 8, struct hetero_batch)
+#define HETERO_INNER_SUBMIT	_IOWR(HETERO_IOC_MAGIC, 9, struct hetero_inner_job)
+#define HETERO_INNER_SUBMIT_BATCH \
+				_IOWR(HETERO_IOC_MAGIC, 10, struct hetero_inner_batch)
+#define HETERO_GET_JOB_INFO	_IOWR(HETERO_IOC_MAGIC, 11, struct hetero_job_info)
 
 #endif /* HETERO_UAPI_H */

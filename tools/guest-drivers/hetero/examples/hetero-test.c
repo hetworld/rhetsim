@@ -388,6 +388,199 @@ out_free:
 	return ret;
 }
 
+static int submit_dma_copy(int fd, int d2h, uint64_t buffer_id,
+			   uint64_t host_off, uint64_t inner_off, uint64_t len,
+			   uint64_t cookie)
+{
+	struct hetero_job job;
+
+	memset(&job, 0, sizeof(job));
+	job.op = d2h ? HETERO_JOB_OP_COPY_D2H : HETERO_JOB_OP_COPY_H2D;
+	if (d2h) {
+		job.dst_id = (uint32_t)buffer_id;
+		job.dst_off = host_off;
+		job.src_off = inner_off;
+	} else {
+		job.src_id = (uint32_t)buffer_id;
+		job.src_off = host_off;
+		job.dst_off = inner_off;
+	}
+	job.len = len;
+	job.cookie = cookie;
+	if (ioctl(fd, HETERO_DMA_SUBMIT, &job) != 0)
+		return -1;
+	if (job.status != HETERO_STATUS_OK || job.xferred != len)
+		return -1;
+	return 0;
+}
+
+static int inner_test(void)
+{
+	const size_t len = 1024 * 1024;
+	const uint64_t data_off = 0x100000;
+	const uint64_t copy_dst = 0x200000;
+	const uint64_t copy_len = 4096;
+	struct hetero_version version;
+	struct hetero_job_info info;
+	struct hetero_inner_batch batch;
+	struct hetero_inner_job copy_job;
+	struct hetero_buffer buffer, free_buffer;
+	uint64_t expected[4] = { 0 };
+	uint64_t buffer_id = 0;
+	uint64_t workers = 0;
+	uint8_t expected_copy[4096];
+	uint8_t *mapped;
+	int fd, i, ret = 1;
+
+	fd = open("/dev/hetero", O_RDWR);
+	if (fd < 0) {
+		printf("HETERO_INNER_MISSING\n");
+		return 1;
+	}
+	memset(&version, 0, sizeof(version));
+	if (ioctl(fd, HETERO_GET_VERSION, &version) != 0 ||
+	    !(version.features & HETERO_FEATURE_INNER_JOB) ||
+	    !version.inner_base ||
+	    version.inner_size < data_off + len ||
+	    version.inner_size < copy_dst + copy_len) {
+		printf("HETERO_INNER_UNSUPPORTED\n");
+		close(fd);
+		return 1;
+	}
+	memset(&info, 0, sizeof(info));
+	if (ioctl(fd, HETERO_GET_JOB_INFO, &info) != 0 ||
+	    info.queues != HETERO_JOB_QUEUES ||
+	    info.ring_entries != HETERO_JOB_QUEUE_ENTRIES) {
+		printf("HETERO_GET_JOB_INFO_BAD\n");
+		close(fd);
+		return 1;
+	}
+	printf("HETERO_GET_JOB_INFO_OK uapi=%u job=%u queues=%u\n",
+	       info.uapi_version, info.job_version, info.queues);
+
+	memset(&buffer, 0, sizeof(buffer));
+	buffer.size = len;
+	if (ioctl(fd, HETERO_BUFFER_ALLOC, &buffer) != 0) {
+		printf("HETERO_BUFFER_ALLOC_BAD\n");
+		close(fd);
+		return 1;
+	}
+	buffer_id = buffer.id;
+	printf("HETERO_BUFFER_ALLOC_OK id=%llu dma=0x%llx mmap=%#llx\n",
+	       (unsigned long long)buffer.id,
+	       (unsigned long long)buffer.dma_addr,
+	       (unsigned long long)buffer.mmap_offset);
+
+	mapped = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		      (off_t)buffer.mmap_offset);
+	if (mapped == MAP_FAILED) {
+		printf("HETERO_BUFFER_MMAP_BAD\n");
+		goto out_free;
+	}
+	for (i = 0; i < (int)(len / 8); i++)
+		((uint64_t *)mapped)[i] =
+			(uint64_t)i * 0x9e3779b97f4a7c15ull + 0x12345678ull;
+	for (i = 0; i < (int)(len / 8); i++) {
+		int quarter = i / (int)(len / 8 / 4);
+
+		expected[quarter] += ((uint64_t *)mapped)[i];
+	}
+	memcpy(expected_copy, mapped, copy_len);
+
+	if (submit_dma_copy(fd, 0, buffer_id, 0, data_off, len, 0x48443244)) {
+		printf("HETERO_INNER_H2D_BAD\n");
+		goto out_mapped;
+	}
+	printf("HETERO_INNER_H2D_OK\n");
+
+	memset(&batch, 0, sizeof(batch));
+	batch.count = HETERO_JOB_QUEUES;
+	batch.cookie = 0x494e4e52; /* "INNR" */
+	for (i = 0; i < HETERO_JOB_QUEUES; i++) {
+		batch.jobs[i].op = HETERO_JOB_OP_CHECKSUM64;
+		batch.jobs[i].queue = (uint32_t)i;
+		batch.jobs[i].src_off = data_off + (uint64_t)i * (len / 4);
+		batch.jobs[i].len = len / 4;
+		batch.jobs[i].cookie = 0x1000 + (uint64_t)i;
+	}
+	if (ioctl(fd, HETERO_INNER_SUBMIT_BATCH, &batch) != 0) {
+		printf("HETERO_INNER_BATCH_IOCTL_BAD\n");
+		goto out_mapped;
+	}
+	for (i = 0; i < HETERO_JOB_QUEUES; i++) {
+		uint64_t result = (uint64_t)-1;
+
+		if (batch.jobs[i].status == HETERO_STATUS_OK) {
+			result = batch.jobs[i].result;
+			workers |= 1ull << batch.jobs[i].worker;
+		}
+		if (batch.jobs[i].status != HETERO_STATUS_OK ||
+		    result != expected[i]) {
+			printf("HETERO_INNER_CHECKSUM_BAD q=%d status=%llu result=%llx expected=%llx\n",
+			       i, (unsigned long long)batch.jobs[i].status,
+			       (unsigned long long)result,
+			       (unsigned long long)expected[i]);
+			goto out_mapped;
+		}
+	}
+	if (workers != 0xf) {
+		printf("HETERO_INNER_WORKERS_BAD=0x%llx\n",
+		       (unsigned long long)workers);
+		goto out_mapped;
+	}
+	printf("HETERO_INNER_BATCH_OK\n");
+	printf("HETERO_INNER_CHECKSUM_OK\n");
+	printf("HETERO_INNER_WORKERS=0x%llx\n", (unsigned long long)workers);
+
+	memset(&copy_job, 0, sizeof(copy_job));
+	copy_job.op = HETERO_JOB_OP_COPY64;
+	copy_job.queue = 0;
+	copy_job.src_off = data_off;
+	copy_job.dst_off = copy_dst;
+	copy_job.len = copy_len;
+	copy_job.cookie = 0x434f5059; /* "COPY" */
+	if (ioctl(fd, HETERO_INNER_SUBMIT, &copy_job) != 0 ||
+	    copy_job.status != HETERO_STATUS_OK) {
+		printf("HETERO_INNER_COPY_BAD status=%llu\n",
+		       (unsigned long long)copy_job.status);
+		goto out_mapped;
+	}
+	printf("HETERO_INNER_SUBMIT_OK\n");
+	printf("HETERO_INNER_COPY_OK\n");
+
+	if (submit_dma_copy(fd, 1, buffer_id, 0, copy_dst, copy_len, 0x434f5059)) {
+		printf("HETERO_INNER_D2H_BAD\n");
+		goto out_mapped;
+	}
+	if (memcmp(expected_copy, mapped, copy_len) != 0) {
+		printf("HETERO_INNER_MISMATCH\n");
+		goto out_mapped;
+	}
+	printf("HETERO_INNER_MATCH\n");
+	printf("HETERO_INNER_STATUS=0\n");
+	if (version.msix_vectors >= HETERO_MSIX_VECTORS)
+		printf("HETERO_INNER_MSIX_OK vectors=%u\n",
+		       version.msix_vectors);
+	else
+		printf("HETERO_INNER_MSIX_POLL vectors=%u\n",
+		       version.msix_vectors);
+	ret = 0;
+
+out_mapped:
+	munmap(mapped, len);
+out_free:
+	if (buffer_id) {
+		memset(&free_buffer, 0, sizeof(free_buffer));
+		free_buffer.id = buffer_id;
+		if (ioctl(fd, HETERO_BUFFER_FREE, &free_buffer) == 0)
+			printf("HETERO_BUFFER_FREE_OK\n");
+		else
+			printf("HETERO_BUFFER_FREE_BAD\n");
+	}
+	close(fd);
+	return ret;
+}
+
 static int batch_test(void)
 {
 	struct hetero_batch batch;
@@ -441,6 +634,8 @@ int main(int argc, char **argv)
 		return ioctl_test();
 	if (argc > 1 && strcmp(argv[1], "dma") == 0)
 		return dma_test();
+	if (argc > 1 && strcmp(argv[1], "inner") == 0)
+		return inner_test();
 	if (argc > 1 && strcmp(argv[1], "batch") == 0)
 		return batch_test();
 	return ring_test();
