@@ -545,6 +545,51 @@ cmdline = "console=ttyS0"
 }
 
 #[test]
+fn manifest_mode_enumerates_riscv_soc() {
+    if !KvmCpu::available() {
+        eprintln!("skipping x86 KVM manifest RISC-V SoC test: /dev/kvm is unavailable");
+        return;
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("rhetsim-cli-x86-riscv-soc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let image = synthetic_bzimage(&pci_enum_payload(0x5256_1b36), 0x20_0000);
+    std::fs::write(dir.join("fake.bzImage"), image).expect("write bzImage");
+    std::fs::write(
+        dir.join("platform.toml"),
+        r#"name = "x86-kvm-riscv-soc"
+
+[[units]]
+id = "cpu0"
+kind = "rhetsim-cpu-x86"
+backend = "kvm"
+
+[units.config]
+memory_size = 33554432
+payload = "fake.bzImage"
+riscv_soc = true
+cmdline = "console=ttyS0"
+"#,
+    )
+    .expect("write manifest");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+        .arg(dir.join("platform.toml"))
+        .args(["--time", "200000000"])
+        .output()
+        .expect("run rhetsim-cli");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "rhetsim-cli failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout.as_slice(), b"P");
+}
+
+#[test]
 fn quick_mode_requires_kernel() {
     let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
         .arg("-machine")

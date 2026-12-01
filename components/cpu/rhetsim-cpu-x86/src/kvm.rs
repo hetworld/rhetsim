@@ -25,7 +25,7 @@ use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
-use rhetsim_accel_riscv_soc::RiscvSocDevice;
+use rhetsim_accel_riscv_soc::{RiscvSocDevice, RiscvSocOptions};
 use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
@@ -986,7 +986,12 @@ impl KvmCpu {
     }
 
     /// Attach the heterogeneous PCIe endpoint with its four-hart RISC-V SoC.
+    ///
+    /// The device gets the guest-memory view so its DMA engine can copy
+    /// between whitelisted guest pages and inner DRAM.
     pub fn add_riscv_soc(&mut self) -> OmniResult<()> {
+        let mem: Arc<dyn GuestMem> = self.mem.clone();
+        let guest_size = self.mem.size() as u64;
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
         });
@@ -994,7 +999,14 @@ impl KvmCpu {
         let bdf = bus.next_bdf().ok_or_else(|| {
             OmniError::InvalidConfig("no free PCIe root port for the RISC-V SoC".into())
         })?;
-        bus.add_device(Box::new(RiscvSocDevice::new(bdf, msi)?))?;
+        bus.add_device(Box::new(RiscvSocDevice::new_with_options(
+            bdf,
+            msi,
+            RiscvSocOptions {
+                guest_mem: Some(mem),
+                guest_size,
+            },
+        )?))?;
         Ok(())
     }
 

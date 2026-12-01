@@ -26,51 +26,29 @@ use rhetsim_bus_pci::{PciConfig, PciFunction};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::irq::{MsiDesc, MsiSender};
-use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
+use rhetsim_core::irq::MsiSender;
+use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_cpu_riscv::{RiscvCpu, RiscvCpuType};
 use rhetsim_mem_dram::Dram;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-/// PCI vendor/device ID of the heterogeneous SoC endpoint.
-pub const VENDOR_ID: u16 = 0x1b36;
-pub const DEVICE_ID: u16 = 0x5256;
+mod dma;
+mod msix;
+mod regs;
 
-const CLASS_CODE: u32 = 0x000b_4000; // co-processor
-const BAR_SIZE: u32 = 0x10_0000; // 1 MiB
-const WINDOW_OFFSET: u64 = 0x1000;
-const SHARED_WINDOW_SIZE: u64 = BAR_SIZE as u64 - WINDOW_OFFSET;
+use dma::{DmaContext, DmaRegs};
+use regs::*;
 
-const INNER_DRAM_BASE: u64 = 0x8000_0000;
-const INNER_DRAM_SIZE: usize = 16 * 1024 * 1024;
-/// Inner address of the shared window (also the firmware's base pointer).
-const SHARED_WINDOW_BASE: u64 = INNER_DRAM_BASE + 0x10_0000;
-const SHARED_DRAM_OFFSET: u64 = SHARED_WINDOW_BASE - INNER_DRAM_BASE;
-const DOORBELL_BASE: u64 = 0x9100_0000;
-const DOORBELL_SIZE: u64 = 0x1000;
+pub use regs::{DEVICE_ID, HART_COUNT, VENDOR_ID};
 
-const MAGIC: u32 = 0x5253_4f43; // "RSOC"
-const VERSION: u32 = 1;
-/// Written by the firmware at the start of the shared window.
-const DONE_MAGIC: u64 = 0x5253_4f44; // "RSOD"
-const HOST_DOORBELL_OFFSET: u64 = 0x08;
-const REQ_HEAD_OFFSET: u64 = 0x30;
-const REQ_TAIL_OFFSET: u64 = 0x34;
-const CMP_TAIL_OFFSET: u64 = 0x3c;
-const REQ_RING_OFFSET: u64 = 0x40;
-const CMP_RING_OFFSET: u64 = 0x240;
-const REQ_ENTRY_BYTES: u64 = 32;
-const CMP_ENTRY_BYTES: u64 = 16;
-const STATUS_OFFSET: u64 = 0x0c;
-const HART_COUNT_OFFSET: u64 = 0x10;
-const MSIX_TABLE_OFFSET: u64 = 0x800;
-const MSIX_PBA_OFFSET: u64 = 0x900;
-const MSIX_TABLE_BYTES: usize = 16;
-
-/// Number of inner RISC-V harts.
-pub const HART_COUNT: usize = 4;
+/// Options for the endpoint. DMA is enabled when guest memory is supplied.
+#[derive(Default)]
+pub struct RiscvSocOptions {
+    pub guest_mem: Option<Arc<dyn GuestMem>>,
+    pub guest_size: u64,
+}
 
 /// The bare-metal firmware built from `firmware/hetero.c`.
 ///
@@ -110,11 +88,14 @@ const FIRMWARE: [u8; 416] = [
     0x33, 0x07, 0xb7, 0x00, 0xe3, 0x9a, 0xd3, 0xfe, 0x93, 0x05, 0x00, 0x00, 0x6f, 0xf0, 0x9f, 0xf1,
 ];
 
-struct State {
-    config: PciConfig,
-    host_doorbell: u32,
-    msix_table: [u8; MSIX_TABLE_BYTES],
-    msi: Arc<dyn MsiSender>,
+pub(crate) struct State {
+    pub(crate) config: PciConfig,
+    pub(crate) host_doorbell: u32,
+    pub(crate) msix_table: [u8; MSIX_TABLE_BYTES],
+    pub(crate) msix_pending: u16,
+    pub(crate) msi: Arc<dyn MsiSender>,
+    pub(crate) dma: DmaRegs,
+    pub(crate) whitelist: [u8; WHITELIST_BYTES],
 }
 
 /// A PCIe endpoint that embeds the four-hart RISC-V SoC.
@@ -123,21 +104,34 @@ pub struct RiscvSocDevice {
     state: Arc<Mutex<State>>,
     dram: Arc<Dram>,
     stop: Arc<AtomicBool>,
+    dma: Arc<DmaContext>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl RiscvSocDevice {
     /// Create the device and start the four inner harts.
+    ///
+    /// DMA stays disabled (`ENODEV` on START) until `new_with_options` is
+    /// given guest memory.
     pub fn new(bdf: (u8, u8, u8), msi: Arc<dyn MsiSender>) -> OmniResult<Self> {
+        Self::new_with_options(bdf, msi, RiscvSocOptions::default())
+    }
+
+    /// Create the device, optionally wiring the host guest-memory DMA path.
+    pub fn new_with_options(
+        bdf: (u8, u8, u8),
+        msi: Arc<dyn MsiSender>,
+        options: RiscvSocOptions,
+    ) -> OmniResult<Self> {
         let mut config = PciConfig::new_64(VENDOR_ID, DEVICE_ID, 1, CLASS_CODE, BAR_SIZE);
         {
             let data = config.data_mut();
             data[0x06] |= 0x10; // capabilities list
             data[0x34] = 0x40; // first capability
-                               // MSI-X capability: one vector, table/PBA in BAR0.
+                               // MSI-X capability: two vectors, table/PBA in BAR0.
             data[0x40] = 0x11;
             data[0x41] = 0x50;
-            data[0x42] = 0;
+            data[0x42] = MSIX_TABLE_SIZE_FIELD as u8;
             data[0x43] = 0;
             data[0x44..0x48].copy_from_slice(&((MSIX_TABLE_OFFSET as u32) & !0x7).to_le_bytes());
             data[0x48..0x4c].copy_from_slice(&((MSIX_PBA_OFFSET as u32) & !0x7).to_le_bytes());
@@ -152,7 +146,10 @@ impl RiscvSocDevice {
             config,
             host_doorbell: 0,
             msix_table: [0u8; MSIX_TABLE_BYTES],
+            msix_pending: 0,
             msi,
+            dma: DmaRegs::default(),
+            whitelist: [0u8; WHITELIST_BYTES],
         }));
         let dram = Arc::new(Dram::with_base(
             "riscv-soc-dram",
@@ -179,7 +176,15 @@ impl RiscvSocDevice {
         let bus = Arc::new(bus);
 
         let stop = Arc::new(AtomicBool::new(false));
-        let mut workers = Vec::with_capacity(HART_COUNT);
+        let dma = DmaContext::new(
+            Arc::clone(&state),
+            Arc::clone(&dram),
+            options.guest_mem,
+            options.guest_size,
+            Arc::clone(&stop),
+        );
+        let mut workers = Vec::with_capacity(HART_COUNT + 1);
+        workers.push(dma.spawn());
         for hart in 0..HART_COUNT {
             let bus = Arc::clone(&bus);
             let stop = Arc::clone(&stop);
@@ -190,6 +195,7 @@ impl RiscvSocDevice {
             state,
             dram,
             stop,
+            dma,
             workers,
         })
     }
@@ -206,6 +212,7 @@ impl RiscvSocDevice {
             .unwrap_or(false);
         let status = 1u32 | if done { 2 } else { 0 };
         let hart_count = HART_COUNT as u32;
+        let pba = msix::pba(&state).to_le_bytes();
         for (index, byte) in data.iter_mut().enumerate() {
             let at = offset + index as u64;
             *byte = match at {
@@ -218,23 +225,48 @@ impl RiscvSocDevice {
                 HART_COUNT_OFFSET..=0x13 => {
                     hart_count.to_le_bytes()[(at - HART_COUNT_OFFSET) as usize]
                 }
-                0x800..=0x80f => state.msix_table[(at - 0x800) as usize],
-                0x900..=0x907 => 0,
+                FEATURES_OFFSET..=0x17 => FEATURES.to_le_bytes()[(at - FEATURES_OFFSET) as usize],
+                at if (DMA_ID_OFFSET..DMA_REG_END).contains(&at) => state.dma.read_byte(at),
+                at if (WHITELIST_OFFSET..WHITELIST_END).contains(&at) => {
+                    state.whitelist[(at - WHITELIST_OFFSET) as usize]
+                }
+                at if at >= MSIX_TABLE_OFFSET
+                    && at < MSIX_TABLE_OFFSET + MSIX_TABLE_BYTES as u64 =>
+                {
+                    state.msix_table[(at - MSIX_TABLE_OFFSET) as usize]
+                }
+                at if (MSIX_PBA_OFFSET..MSIX_PBA_OFFSET + 8).contains(&at) => {
+                    pba[(at - MSIX_PBA_OFFSET) as usize]
+                }
                 _ => 0,
             };
         }
     }
 
     fn control_write(&self, offset: u64, data: &[u8]) {
+        let mut start_dma = false;
+        let mut flush = false;
         if let Ok(mut state) = self.state.lock() {
             if offset == HOST_DOORBELL_OFFSET && data.len() >= 4 {
                 state.host_doorbell = u32::from_le_bytes(data[..4].try_into().unwrap());
+            } else if (DMA_ID_OFFSET..DMA_REG_END).contains(&offset) {
+                start_dma = state.dma.write_bytes(offset, data);
+            } else if offset >= WHITELIST_OFFSET && offset + data.len() as u64 <= WHITELIST_END {
+                let start = (offset - WHITELIST_OFFSET) as usize;
+                state.whitelist[start..start + data.len()].copy_from_slice(data);
             } else if offset >= MSIX_TABLE_OFFSET
                 && offset + data.len() as u64 <= MSIX_TABLE_OFFSET + MSIX_TABLE_BYTES as u64
             {
                 let start = (offset - MSIX_TABLE_OFFSET) as usize;
                 state.msix_table[start..start + data.len()].copy_from_slice(data);
+                flush = true;
             }
+        }
+        if start_dma {
+            self.dma.start();
+        }
+        if flush {
+            msix::flush_pending(&self.state);
         }
     }
 }
@@ -251,8 +283,25 @@ impl PciFunction for RiscvSocDevice {
     }
 
     fn config_write(&mut self, offset: usize, size: usize, value: u32) {
+        let mut flush = false;
         if let Ok(mut state) = self.state.lock() {
             state.config.write(offset, size, value);
+            let enabled = {
+                let data = state.config.data_mut();
+                // Table size is read-only; keep the enable and function-mask
+                // bits the guest wrote.
+                data[0x42] = MSIX_TABLE_SIZE_FIELD as u8;
+                data[0x43] &= 0xc0;
+                data[0x43] & 0x80 != 0
+            };
+            if !enabled {
+                state.msix_pending = 0;
+            } else if offset < 0x44 && offset + size > 0x42 {
+                flush = true;
+            }
+        }
+        if flush {
+            msix::flush_pending(&self.state);
         }
     }
 
@@ -294,6 +343,7 @@ impl PciFunction for RiscvSocDevice {
 impl Drop for RiscvSocDevice {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.dma.stop();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -333,7 +383,7 @@ impl MemTarget for DoorbellTarget {
 
     fn write(&self, offset: u64, _size: MemAccessSize, _val: u64) -> OmniResult<()> {
         if offset == 0 {
-            ring_host(&self.state);
+            msix::queue_msi(&self.state, 0);
         }
         Ok(())
     }
@@ -346,27 +396,6 @@ fn size_mask(size: MemAccessSize) -> u64 {
         MemAccessSize::U32 => 0xffff_ffff,
         MemAccessSize::U64 | MemAccessSize::U128 => u64::MAX,
     }
-}
-
-fn ring_host(state: &Arc<Mutex<State>>) {
-    let Ok(state) = state.lock() else {
-        return;
-    };
-    let control = state.config.read(0x42, 2) as u16;
-    if control & 0x8000 == 0 {
-        return;
-    }
-    let address = u64::from_le_bytes(state.msix_table[0..8].try_into().unwrap());
-    let data = u32::from_le_bytes(state.msix_table[8..12].try_into().unwrap());
-    let entry_control = u32::from_le_bytes(state.msix_table[12..16].try_into().unwrap());
-    if entry_control & 1 != 0 {
-        return;
-    }
-    let _ = state.msi.send_msi(&MsiDesc {
-        addr: address,
-        data,
-        vector: 0,
-    });
 }
 
 fn hart_loop(bus: Arc<MemBus>, hart: usize, stop: Arc<AtomicBool>) {
@@ -392,6 +421,7 @@ fn hart_loop(bus: Arc<MemBus>, hart: usize, stop: Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhetsim_core::irq::MsiDesc;
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
@@ -444,12 +474,14 @@ mod tests {
             assert_eq!(slot, 1, "hart {hart} did not publish its slot");
         }
 
-        // Enable MSI-X and point vector 0 at a recognizable address.
-        device.config_write(0x42, 2, 0x8000);
+        // Program vector 0 before enabling MSI-X: the firmware rings the
+        // doorbell once at DONE, which stays pending while MSI-X is disabled.
         let mut entry = [0u8; MSIX_TABLE_BYTES];
         entry[0..8].copy_from_slice(&0xFEE0_0000u64.to_le_bytes());
         entry[8..12].copy_from_slice(&0x42u32.to_le_bytes());
         assert!(device.mmio_write(MSIX_TABLE_OFFSET, &entry));
+        assert_eq!(read_u64(&mut device, MSIX_TABLE_OFFSET), 0xFEE0_0000);
+        device.config_write(0x42, 2, 0x8000);
 
         // Prepare the SUM input in the shared window.
         let data = [10u64, 20, 30, 40];
@@ -491,5 +523,443 @@ mod tests {
         let sent = recorder.sent.lock().unwrap();
         assert_eq!(sent[0].addr, 0xFEE0_0000);
         assert_eq!(sent[0].data, 0x42);
+    }
+
+    struct MockGuest {
+        mem: Mutex<Vec<u8>>,
+    }
+
+    impl MockGuest {
+        fn new(size: usize) -> Arc<Self> {
+            Arc::new(Self {
+                mem: Mutex::new(vec![0u8; size]),
+            })
+        }
+
+        fn len(&self) -> usize {
+            self.mem.lock().unwrap().len()
+        }
+
+        fn fill<F: Fn(usize) -> u8>(&self, offset: usize, pattern: F) {
+            let mut mem = self.mem.lock().unwrap();
+            for (index, byte) in mem[offset..].iter_mut().enumerate() {
+                *byte = pattern(index);
+            }
+        }
+
+        fn bytes(&self, offset: usize, len: usize) -> Vec<u8> {
+            self.mem.lock().unwrap()[offset..offset + len].to_vec()
+        }
+    }
+
+    impl GuestMem for MockGuest {
+        fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+            let start = usize::try_from(addr)
+                .map_err(|_| OmniError::Internal("guest address overflow".into()))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| OmniError::Internal("guest range overflow".into()))?;
+            let mem = self.mem.lock().unwrap();
+            if end > mem.len() {
+                return Err(OmniError::Internal("guest read out of bounds".into()));
+            }
+            Ok(mem[start..end].to_vec())
+        }
+
+        fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
+            let start = usize::try_from(addr)
+                .map_err(|_| OmniError::Internal("guest address overflow".into()))?;
+            let end = start
+                .checked_add(data.len())
+                .ok_or_else(|| OmniError::Internal("guest range overflow".into()))?;
+            let mut mem = self.mem.lock().unwrap();
+            if end > mem.len() {
+                return Err(OmniError::Internal("guest write out of bounds".into()));
+            }
+            mem[start..end].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    fn dma_device(
+        recorder: &Arc<Recorder>,
+        guest: &Arc<MockGuest>,
+        guest_size: u64,
+    ) -> RiscvSocDevice {
+        let guest_mem: Arc<dyn GuestMem> = guest.clone();
+        RiscvSocDevice::new_with_options(
+            (1, 0, 1),
+            recorder.clone(),
+            RiscvSocOptions {
+                guest_mem: Some(guest_mem),
+                guest_size,
+            },
+        )
+        .unwrap()
+    }
+
+    fn write_mmio(device: &mut RiscvSocDevice, offset: u64, data: &[u8]) {
+        assert!(
+            device.mmio_write(offset, data),
+            "MMIO write at {offset:#x} rejected"
+        );
+    }
+
+    fn program_whitelist(
+        device: &mut RiscvSocDevice,
+        slot: usize,
+        base: u64,
+        len: u64,
+        flags: u32,
+    ) {
+        let mut entry = [0u8; WHITELIST_ENTRY_BYTES as usize];
+        entry[0..8].copy_from_slice(&base.to_le_bytes());
+        entry[8..16].copy_from_slice(&len.to_le_bytes());
+        entry[16..20].copy_from_slice(&flags.to_le_bytes());
+        write_mmio(
+            device,
+            WHITELIST_OFFSET + slot as u64 * WHITELIST_ENTRY_BYTES,
+            &entry,
+        );
+    }
+
+    fn program_msix(
+        device: &mut RiscvSocDevice,
+        vector: usize,
+        addr: u64,
+        data: u32,
+        masked: bool,
+    ) {
+        let base = MSIX_TABLE_OFFSET + vector as u64 * 16;
+        let mut entry = [0u8; 16];
+        entry[0..8].copy_from_slice(&addr.to_le_bytes());
+        entry[8..12].copy_from_slice(&data.to_le_bytes());
+        if masked {
+            entry[12] = 1;
+        }
+        write_mmio(device, base, &entry);
+    }
+
+    fn enable_msix(device: &mut RiscvSocDevice) {
+        device.config_write(0x42, 2, 0x8000);
+    }
+
+    fn submit_dma(
+        device: &mut RiscvSocDevice,
+        host: u64,
+        inner: u64,
+        len: u32,
+        op: u32,
+        irq_en: bool,
+    ) {
+        write_mmio(device, DMA_HOST_ADDR_OFFSET, &host.to_le_bytes());
+        write_mmio(device, DMA_INNER_ADDR_OFFSET, &inner.to_le_bytes());
+        write_mmio(device, DMA_LEN_OFFSET, &len.to_le_bytes());
+        write_mmio(device, DMA_OP_OFFSET, &op.to_le_bytes());
+        let ctrl = DMA_CTRL_START | if irq_en { DMA_CTRL_IRQ_EN } else { 0 };
+        write_mmio(device, DMA_CTRL_OFFSET, &ctrl.to_le_bytes());
+        assert_eq!(read_u32(device, DMA_CTRL_OFFSET) & DMA_CTRL_START, 0);
+    }
+
+    fn wait_dma(device: &mut RiscvSocDevice) -> u32 {
+        wait_until(|| {
+            let status = read_u32(device, DMA_STATUS_OFFSET);
+            status & (DMA_STATUS_DONE | DMA_STATUS_ERROR) != 0 && status & DMA_STATUS_BUSY == 0
+        });
+        read_u32(device, DMA_STATUS_OFFSET)
+    }
+
+    fn vector_count(recorder: &Arc<Recorder>, vector: u32) -> usize {
+        recorder
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|desc| desc.vector == vector)
+            .count()
+    }
+
+    fn pba(device: &mut RiscvSocDevice) -> u64 {
+        read_u64(device, MSIX_PBA_OFFSET)
+    }
+
+    #[test]
+    fn dma_registers_and_msix_layout() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 2), recorder).unwrap();
+
+        assert_eq!(read_u32(&mut device, 0x00), MAGIC);
+        assert_eq!(read_u32(&mut device, 0x04), VERSION);
+        assert_eq!(read_u32(&mut device, FEATURES_OFFSET), FEATURES);
+        assert_eq!(read_u32(&mut device, DMA_ID_OFFSET), DMA_ID);
+        assert_eq!(read_u32(&mut device, DMA_VERSION_OFFSET), DMA_VERSION);
+        assert_eq!(
+            read_u64(&mut device, DMA_CAPS_OFFSET) & 0xff,
+            u64::from(DMA_HAS_READ | DMA_HAS_WRITE)
+        );
+        assert_eq!(
+            read_u64(&mut device, DMA_CAPS_OFFSET) >> 32,
+            u64::from(DMA_INNER_SIZE)
+        );
+        assert_eq!(read_u64(&mut device, DMA_INNER_BASE_OFFSET), DMA_INNER_BASE);
+        assert_eq!(read_u32(&mut device, DMA_INNER_SIZE_OFFSET), DMA_INNER_SIZE);
+        assert_eq!(
+            device.config_read(0x42, 2) as u16 & 0x7ff,
+            MSIX_TABLE_SIZE_FIELD
+        );
+
+        // The table-size field is read-only and START always reads as 0.
+        device.config_write(0x42, 2, 0xffff);
+        assert_eq!(device.config_read(0x42, 2) as u16 & 0x7ff, 1);
+        write_mmio(&mut device, DMA_CTRL_OFFSET, &1u32.to_le_bytes());
+        assert_eq!(read_u32(&mut device, DMA_CTRL_OFFSET) & 1, 0);
+    }
+
+    #[test]
+    fn dma_registers_accept_partial_writes() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 3), recorder).unwrap();
+
+        let host = 0x1122_3344_5566_7788u64;
+        for (index, byte) in host.to_le_bytes().iter().enumerate() {
+            write_mmio(&mut device, DMA_HOST_ADDR_OFFSET + index as u64, &[*byte]);
+        }
+        assert_eq!(read_u64(&mut device, DMA_HOST_ADDR_OFFSET), host);
+
+        let len = 0x0002_0000u32;
+        for (index, byte) in len.to_le_bytes().iter().enumerate() {
+            write_mmio(&mut device, DMA_LEN_OFFSET + index as u64, &[*byte]);
+        }
+        assert_eq!(read_u32(&mut device, DMA_LEN_OFFSET), len);
+
+        // Read-only/completion registers ignore writes.
+        write_mmio(&mut device, DMA_ID_OFFSET, &0xffff_ffffu32.to_le_bytes());
+        write_mmio(
+            &mut device,
+            DMA_STATUS_OFFSET,
+            &0xffff_ffffu32.to_le_bytes(),
+        );
+        assert_eq!(read_u32(&mut device, DMA_ID_OFFSET), DMA_ID);
+        assert_eq!(read_u32(&mut device, DMA_STATUS_OFFSET), 0);
+    }
+
+    #[test]
+    fn dma_copies_both_directions_and_completes_with_vector_one() {
+        let recorder = Arc::new(Recorder::default());
+        let guest = MockGuest::new(1024 * 1024);
+        guest.fill(0x1000, |index| (index.wrapping_mul(7) + 3) as u8);
+        let mut device = dma_device(&recorder, &guest, guest.len() as u64);
+
+        program_whitelist(
+            &mut device,
+            0,
+            0x1000,
+            0x50000,
+            WL_VALID | WL_HOST_READ | WL_HOST_WRITE,
+        );
+        program_msix(&mut device, 0, 0xFEE0_0000, 0x42, false);
+        program_msix(&mut device, 1, 0xFEE0_1000, 0x43, false);
+        enable_msix(&mut device);
+        wait_until(|| vector_count(&recorder, 0) >= 1);
+
+        let inner = DMA_INNER_BASE + 0x1_0000;
+        let len = 0x2_0000u32;
+        submit_dma(&mut device, 0x1000, inner, len, DMA_OP_COPY_H2D, true);
+        let status = wait_dma(&mut device);
+        assert_eq!(status & DMA_STATUS_DONE, DMA_STATUS_DONE);
+        assert_eq!(status_code(status), STATUS_OK);
+        assert_eq!(read_u32(&mut device, DMA_XFERRED_OFFSET), len);
+        assert_eq!(read_u32(&mut device, DMA_SEQ_OFFSET), 1);
+
+        let mut window = vec![0u8; len as usize];
+        assert!(device.mmio_read(WINDOW_OFFSET + 0x1_0000, &mut window));
+        assert_eq!(window, guest.bytes(0x1000, len as usize));
+        wait_until(|| vector_count(&recorder, 1) == 1);
+
+        guest.fill(0x30000, |_| 0);
+        let pattern: Vec<u8> = (0..len as usize)
+            .map(|index| (index.wrapping_mul(13) ^ 0x5a) as u8)
+            .collect();
+        write_mmio(&mut device, WINDOW_OFFSET + 0x1_0000, &pattern);
+        submit_dma(&mut device, 0x30000, inner, len, DMA_OP_COPY_D2H, true);
+        let status = wait_dma(&mut device);
+        assert_eq!(status & DMA_STATUS_DONE, DMA_STATUS_DONE);
+        assert_eq!(status_code(status), STATUS_OK);
+        assert_eq!(read_u32(&mut device, DMA_XFERRED_OFFSET), len);
+        assert_eq!(read_u32(&mut device, DMA_SEQ_OFFSET), 2);
+        assert_eq!(guest.bytes(0x30000, len as usize), pattern);
+        wait_until(|| vector_count(&recorder, 1) == 2);
+
+        // The legacy ring keeps working next to DMA: sum the four words the
+        // H2D copy left in the shared window.
+        let mut expected = 0u64;
+        for index in 0..4 {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&pattern[index * 8..index * 8 + 8]);
+            expected = expected.wrapping_add(u64::from_le_bytes(word));
+        }
+        let base = WINDOW_OFFSET + REQ_RING_OFFSET;
+        write_mmio(&mut device, base, &2u64.to_le_bytes());
+        write_mmio(&mut device, base + 8, &0x1_0000u64.to_le_bytes());
+        write_mmio(&mut device, base + 16, &4u64.to_le_bytes());
+        write_mmio(&mut device, base + 24, &0u64.to_le_bytes());
+        write_mmio(
+            &mut device,
+            WINDOW_OFFSET + REQ_TAIL_OFFSET,
+            &1u32.to_le_bytes(),
+        );
+        let rings_before = vector_count(&recorder, 0);
+        write_mmio(&mut device, HOST_DOORBELL_OFFSET, &0xabcd_u32.to_le_bytes());
+        wait_until(|| read_u32(&mut device, WINDOW_OFFSET + CMP_TAIL_OFFSET) >= 1);
+        assert_eq!(
+            read_u64(&mut device, WINDOW_OFFSET + CMP_RING_OFFSET),
+            expected
+        );
+        assert_eq!(
+            read_u64(&mut device, WINDOW_OFFSET + CMP_RING_OFFSET + 8),
+            0
+        );
+        wait_until(|| vector_count(&recorder, 0) > rings_before);
+    }
+
+    #[test]
+    fn dma_error_status_codes() {
+        let recorder = Arc::new(Recorder::default());
+        let guest = MockGuest::new(1024 * 1024);
+        guest.fill(0x1000, |index| index as u8);
+        let mut device = dma_device(&recorder, &guest, 0x5_0000);
+
+        program_whitelist(
+            &mut device,
+            0,
+            0x1000,
+            0x2000,
+            WL_VALID | WL_HOST_READ | WL_HOST_WRITE,
+        );
+        program_whitelist(&mut device, 1, 0x8000, 0x10000, WL_VALID | WL_HOST_READ);
+        program_whitelist(
+            &mut device,
+            2,
+            0x40000,
+            0x1000,
+            WL_VALID | WL_HOST_READ | WL_HOST_WRITE,
+        );
+        program_whitelist(
+            &mut device,
+            3,
+            0x41000,
+            0x1000,
+            WL_VALID | WL_HOST_READ | WL_HOST_WRITE,
+        );
+
+        let safe_inner = DMA_INNER_BASE + 0x1_0000;
+        let cases = [
+            // Zero length.
+            (0x1000, safe_inner, 0, DMA_OP_COPY_H2D, STATUS_EINVAL),
+            // Unknown op.
+            (0x1000, safe_inner, 16, 2, STATUS_EOPNOTSUPP),
+            // Unregistered host range.
+            (0x30000, safe_inner, 16, DMA_OP_COPY_H2D, STATUS_ENOREG),
+            // Registered for reads only; D2H needs HOST_WRITE.
+            (0x8000, safe_inner, 16, DMA_OP_COPY_D2H, STATUS_ENOREG),
+            // Host range crosses two whitelist slots.
+            (0x40800, safe_inner, 0x1000, DMA_OP_COPY_H2D, STATUS_ENOREG),
+            // Host range exceeds guest memory.
+            (0x1000, safe_inner, 0x50000, DMA_OP_COPY_H2D, STATUS_ERANGE),
+            // Inner range starts below the DMA-safe base.
+            (
+                0x1000,
+                DMA_INNER_BASE - 0x1000,
+                16,
+                DMA_OP_COPY_H2D,
+                STATUS_ERANGE,
+            ),
+            // Inner range crosses the DMA-safe end.
+            (
+                0x1000,
+                DMA_INNER_BASE + u64::from(DMA_INNER_SIZE) - 8,
+                16,
+                DMA_OP_COPY_H2D,
+                STATUS_ERANGE,
+            ),
+            // Host address overflow.
+            (u64::MAX, safe_inner, 16, DMA_OP_COPY_H2D, STATUS_ERANGE),
+        ];
+
+        for (index, (host, inner, len, op, code)) in cases.iter().enumerate() {
+            submit_dma(&mut device, *host, *inner, *len, *op, false);
+            let status = wait_dma(&mut device);
+            assert_eq!(status & DMA_STATUS_ERROR, DMA_STATUS_ERROR, "case {index}");
+            assert_eq!(status_code(status), *code, "case {index}");
+            assert_eq!(read_u32(&mut device, DMA_XFERRED_OFFSET), 0);
+            assert_eq!(read_u32(&mut device, DMA_SEQ_OFFSET), index as u32 + 1);
+        }
+        assert_eq!(vector_count(&recorder, 1), 0);
+        assert_eq!(pba(&mut device) & 0b10, 0);
+    }
+
+    #[test]
+    fn dma_without_guest_memory_returns_enodev() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 4), recorder).unwrap();
+
+        program_whitelist(
+            &mut device,
+            0,
+            0,
+            0x1000,
+            WL_VALID | WL_HOST_READ | WL_HOST_WRITE,
+        );
+        submit_dma(&mut device, 0, DMA_INNER_BASE, 16, DMA_OP_COPY_H2D, false);
+        let status = wait_dma(&mut device);
+        assert_eq!(status & DMA_STATUS_ERROR, DMA_STATUS_ERROR);
+        assert_eq!(status_code(status), STATUS_ENODEV);
+        assert_eq!(read_u32(&mut device, DMA_SEQ_OFFSET), 1);
+    }
+
+    #[test]
+    fn masked_vector_one_sets_pba_and_fires_once_on_unmask() {
+        let recorder = Arc::new(Recorder::default());
+        let guest = MockGuest::new(1024 * 1024);
+        guest.fill(0, |index| index as u8);
+        let mut device = dma_device(&recorder, &guest, guest.len() as u64);
+
+        program_whitelist(
+            &mut device,
+            0,
+            0,
+            0x1000,
+            WL_VALID | WL_HOST_READ | WL_HOST_WRITE,
+        );
+        program_msix(&mut device, 1, 0xFEE0_1000, 0x43, true);
+        enable_msix(&mut device);
+
+        submit_dma(
+            &mut device,
+            0,
+            DMA_INNER_BASE + 0x1000,
+            0x1000,
+            DMA_OP_COPY_H2D,
+            true,
+        );
+        let status = wait_dma(&mut device);
+        assert_eq!(status & DMA_STATUS_DONE, DMA_STATUS_DONE);
+        wait_until(|| pba(&mut device) & 0b10 != 0);
+        assert_eq!(vector_count(&recorder, 1), 0);
+
+        // Clear the entry mask in the MSI-X table: the pending bit fires once.
+        write_mmio(
+            &mut device,
+            MSIX_TABLE_OFFSET + 16 + 12,
+            &0u32.to_le_bytes(),
+        );
+        wait_until(|| vector_count(&recorder, 1) == 1);
+        assert_eq!(pba(&mut device) & 0b10, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(vector_count(&recorder, 1), 1);
+        let sent = recorder.sent.lock().unwrap();
+        let desc = sent.iter().find(|desc| desc.vector == 1).unwrap();
+        assert_eq!(desc.addr, 0xFEE0_1000);
+        assert_eq!(desc.data, 0x43);
     }
 }

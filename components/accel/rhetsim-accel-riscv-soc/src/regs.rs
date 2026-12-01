@@ -1,0 +1,123 @@
+//! BAR0 register and protocol constants shared by the device, MSI-X and DMA
+//! modules. This file mirrors `tools/guest-drivers/hetero/hetero_uapi.h`.
+//! Some offsets are consumed by tests or the C header and stay here as the
+//! single source of truth.
+
+#![allow(dead_code)]
+
+pub const VENDOR_ID: u16 = 0x1b36;
+pub const DEVICE_ID: u16 = 0x5256;
+pub const HART_COUNT: usize = 4;
+
+pub(crate) const CLASS_CODE: u32 = 0x000b_4000; // co-processor
+pub(crate) const BAR_SIZE: u32 = 0x10_0000; // 1 MiB
+pub(crate) const WINDOW_OFFSET: u64 = 0x1000;
+pub(crate) const SHARED_WINDOW_SIZE: u64 = BAR_SIZE as u64 - WINDOW_OFFSET;
+
+pub(crate) const INNER_DRAM_BASE: u64 = 0x8000_0000;
+pub(crate) const INNER_DRAM_SIZE: usize = 16 * 1024 * 1024;
+pub(crate) const SHARED_WINDOW_BASE: u64 = INNER_DRAM_BASE + 0x10_0000;
+pub(crate) const SHARED_DRAM_OFFSET: u64 = SHARED_WINDOW_BASE - INNER_DRAM_BASE;
+pub(crate) const DOORBELL_BASE: u64 = 0x9100_0000;
+pub(crate) const DOORBELL_SIZE: u64 = 0x1000;
+
+pub(crate) const MAGIC: u32 = 0x5253_4f43; // "RSOC"
+pub(crate) const VERSION: u32 = 2;
+pub(crate) const DONE_MAGIC: u64 = 0x5253_4f44; // "RSOD"
+pub(crate) const HOST_DOORBELL_OFFSET: u64 = 0x08;
+pub(crate) const REQ_HEAD_OFFSET: u64 = 0x30;
+pub(crate) const REQ_TAIL_OFFSET: u64 = 0x34;
+pub(crate) const CMP_TAIL_OFFSET: u64 = 0x3c;
+pub(crate) const REQ_RING_OFFSET: u64 = 0x40;
+pub(crate) const CMP_RING_OFFSET: u64 = 0x240;
+pub(crate) const REQ_ENTRY_BYTES: u64 = 32;
+pub(crate) const CMP_ENTRY_BYTES: u64 = 16;
+pub(crate) const STATUS_OFFSET: u64 = 0x0c;
+pub(crate) const HART_COUNT_OFFSET: u64 = 0x10;
+pub(crate) const FEATURES_OFFSET: u64 = 0x14;
+pub(crate) const FEATURES: u32 = 0x3f;
+
+pub(crate) const MSIX_TABLE_OFFSET: u64 = 0x800;
+pub(crate) const MSIX_PBA_OFFSET: u64 = 0x900;
+pub(crate) const MSIX_VECTORS: usize = 2;
+pub(crate) const MSIX_TABLE_BYTES: usize = MSIX_VECTORS * 16;
+/// MSI-X Message Control: table size minus one, in the low 11 bits.
+pub(crate) const MSIX_TABLE_SIZE_FIELD: u16 = (MSIX_VECTORS as u16) - 1;
+
+// ── DMA register block ─────────────────────────────────────────────────
+
+pub(crate) const DMA_ID_OFFSET: u64 = 0x100;
+pub(crate) const DMA_VERSION_OFFSET: u64 = 0x104;
+pub(crate) const DMA_CAPS_OFFSET: u64 = 0x108;
+pub(crate) const DMA_HOST_ADDR_OFFSET: u64 = 0x110;
+pub(crate) const DMA_INNER_ADDR_OFFSET: u64 = 0x118;
+pub(crate) const DMA_LEN_OFFSET: u64 = 0x120;
+pub(crate) const DMA_OP_OFFSET: u64 = 0x124;
+pub(crate) const DMA_CTRL_OFFSET: u64 = 0x128;
+pub(crate) const DMA_STATUS_OFFSET: u64 = 0x12c;
+pub(crate) const DMA_SEQ_OFFSET: u64 = 0x130;
+pub(crate) const DMA_XFERRED_OFFSET: u64 = 0x134;
+pub(crate) const DMA_ERR_ADDR_OFFSET: u64 = 0x138;
+pub(crate) const DMA_INNER_BASE_OFFSET: u64 = 0x140;
+pub(crate) const DMA_INNER_SIZE_OFFSET: u64 = 0x148;
+pub(crate) const DMA_REG_END: u64 = 0x150;
+
+pub(crate) const DMA_ID: u32 = 0x444d_4131; // "DMA1"
+pub(crate) const DMA_VERSION: u32 = 1;
+pub(crate) const DMA_HAS_READ: u32 = 0x1;
+pub(crate) const DMA_HAS_WRITE: u32 = 0x2;
+pub(crate) const DMA_FLAG_ABSOLUTE_INNER: u32 = 0x1;
+pub(crate) const DMA_FLAG_WHITELIST: u32 = 0x2;
+pub(crate) const DMA_FLAG_COMPLETION_MSIX: u32 = 0x4;
+pub(crate) const DMA_FLAG_ASYNC: u32 = 0x8;
+pub(crate) const DMA_MAX_IN_FLIGHT: u32 = 1;
+
+/// DMA-safe inner range starts at the shared window: the low 1 MiB holds the
+/// firmware code and the `sp = 0x80ff_f000` stack.
+pub(crate) const DMA_INNER_BASE: u64 = SHARED_WINDOW_BASE;
+pub(crate) const DMA_INNER_SIZE: u32 = (INNER_DRAM_SIZE as u64 - SHARED_DRAM_OFFSET) as u32; // 15 MiB
+pub(crate) const DMA_CHUNK_BYTES: usize = 64 * 1024;
+
+pub(crate) const DMA_CAPS: u64 = (DMA_HAS_READ | DMA_HAS_WRITE) as u64
+    | (((DMA_FLAG_ABSOLUTE_INNER | DMA_FLAG_WHITELIST | DMA_FLAG_COMPLETION_MSIX | DMA_FLAG_ASYNC)
+        as u64)
+        << 8)
+    | ((DMA_MAX_IN_FLIGHT as u64) << 16)
+    | ((DMA_INNER_SIZE as u64) << 32);
+
+pub(crate) const DMA_CTRL_START: u32 = 0x1;
+pub(crate) const DMA_CTRL_IRQ_EN: u32 = 0x2;
+pub(crate) const DMA_STATUS_BUSY: u32 = 0x1;
+pub(crate) const DMA_STATUS_DONE: u32 = 0x2;
+pub(crate) const DMA_STATUS_ERROR: u32 = 0x4;
+pub(crate) const DMA_STATUS_CODE_SHIFT: u32 = 16;
+
+pub(crate) const DMA_OP_COPY_H2D: u32 = 0;
+pub(crate) const DMA_OP_COPY_D2H: u32 = 1;
+
+pub(crate) const WHITELIST_OFFSET: u64 = 0x200;
+pub(crate) const WHITELIST_SLOTS: usize = 64;
+pub(crate) const WHITELIST_ENTRY_BYTES: u64 = 24;
+pub(crate) const WHITELIST_BYTES: usize = WHITELIST_SLOTS * WHITELIST_ENTRY_BYTES as usize;
+pub(crate) const WHITELIST_END: u64 = WHITELIST_OFFSET + WHITELIST_BYTES as u64;
+
+pub(crate) const WL_VALID: u32 = 0x1;
+pub(crate) const WL_HOST_READ: u32 = 0x2;
+pub(crate) const WL_HOST_WRITE: u32 = 0x4;
+
+// UAPI/device status codes.
+pub(crate) const STATUS_OK: u32 = 0;
+pub(crate) const STATUS_EINVAL: u32 = 1;
+pub(crate) const STATUS_EOPNOTSUPP: u32 = 2;
+pub(crate) const STATUS_ENOREG: u32 = 3;
+pub(crate) const STATUS_ERANGE: u32 = 4;
+pub(crate) const STATUS_EIO: u32 = 5;
+pub(crate) const STATUS_ENODEV: u32 = 6;
+
+pub(crate) fn status_value(code: u32) -> u32 {
+    DMA_STATUS_ERROR | (code << DMA_STATUS_CODE_SHIFT)
+}
+
+pub(crate) fn status_code(status: u32) -> u32 {
+    (status >> DMA_STATUS_CODE_SHIFT) & 0xff
+}
