@@ -72,6 +72,129 @@ pub(crate) fn create(
     }
 }
 
+/// RISC-V SoC endpoint options shared by bzImage and firmware boots.
+struct RiscvSocOptions {
+    enabled: bool,
+    virtio_inner: bool,
+    virtio_blk: bool,
+    iommu: bool,
+    inner_os: Option<String>,
+    inner_uart_log: Option<String>,
+    inner_uart_input: Option<String>,
+}
+
+fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
+    let enabled = config_bool(&desc.config, &["riscv_soc"]).unwrap_or(false);
+    let vdpa = config_bool(&desc.config, &["riscv_soc_vdpa"]).unwrap_or(false);
+    let virtio_inner =
+        config_bool(&desc.config, &["riscv_soc_virtio_inner"]).unwrap_or(false) || vdpa;
+    let virtio_blk =
+        config_bool(&desc.config, &["riscv_soc_virtio_blk"]).unwrap_or(false) || virtio_inner;
+    let iommu = config_bool(&desc.config, &["riscv_soc_iommu"]).unwrap_or(false) || vdpa;
+    let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]).map(str::to_string);
+    let inner_uart_log =
+        config_str(&desc.config, &["riscv_soc_inner_uart_log"]).map(str::to_string);
+    let inner_uart_input =
+        config_str(&desc.config, &["riscv_soc_inner_uart_input"]).map(str::to_string);
+    if !enabled
+        && (inner_os.is_some()
+            || inner_uart_log.is_some()
+            || virtio_blk
+            || virtio_inner
+            || iommu
+            || vdpa)
+    {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa require riscv_soc = true",
+            desc.id
+        ));
+    }
+    if virtio_inner && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_virtio_inner requires riscv_soc_inner_os",
+            desc.id
+        ));
+    }
+    if vdpa && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_vdpa requires riscv_soc_inner_os",
+            desc.id
+        ));
+    }
+    if inner_uart_input.is_some() && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_inner_uart_input requires riscv_soc_inner_os",
+            desc.id
+        ));
+    }
+    if inner_uart_log.is_some() && inner_os.is_none() {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_inner_uart_log requires riscv_soc_inner_os",
+            desc.id
+        ));
+    }
+    if iommu && !virtio_blk {
+        return Err(format!(
+            "x86 CPU '{}': riscv_soc_iommu requires riscv_soc_virtio_blk or riscv_soc_virtio_inner",
+            desc.id
+        ));
+    }
+    Ok(RiscvSocOptions {
+        enabled,
+        virtio_inner,
+        virtio_blk,
+        iommu,
+        inner_os,
+        inner_uart_log,
+        inner_uart_input,
+    })
+}
+
+fn attach_riscv_soc(
+    cpu: &mut KvmCpu,
+    desc: &UnitDesc,
+    manifest_dir: &Path,
+    options: &RiscvSocOptions,
+) -> Result<(), String> {
+    if !options.enabled {
+        return Ok(());
+    }
+    if let Some(path) = &options.inner_uart_input {
+        cpu.set_riscv_inner_uart_input(Some(resolve(manifest_dir, path)));
+    }
+    if let Some(dir) = &options.inner_os {
+        let dir = resolve(manifest_dir, dir);
+        let bundle = Arc::new(InnerOsBundle::load(&dir).map_err(|error| {
+            format!(
+                "x86 CPU '{}': inner OS bundle '{}': {error}",
+                desc.id,
+                dir.display()
+            )
+        })?);
+        let uart_log = options
+            .inner_uart_log
+            .as_deref()
+            .map(|path| resolve(manifest_dir, path));
+        if options.virtio_inner {
+            cpu.add_riscv_soc_with_inner_os_and_virtio_inner(bundle, uart_log)
+                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+        } else if options.virtio_blk {
+            cpu.add_riscv_soc_with_inner_os_and_virtio_blk(bundle, uart_log)
+                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+        } else {
+            cpu.add_riscv_soc_with_inner_os(bundle, uart_log)
+                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+        }
+    } else if options.virtio_blk {
+        cpu.add_riscv_soc_with_virtio_blk()
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    } else {
+        cpu.add_riscv_soc()
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
+    Ok(())
+}
+
 fn create_bzimage(
     desc: &UnitDesc,
     manifest_dir: &Path,
@@ -108,57 +231,9 @@ fn create_bzimage(
         None => None,
     };
     let acpi = config_bool(&desc.config, &["acpi"]).unwrap_or(true);
-    let riscv_soc = config_bool(&desc.config, &["riscv_soc"]).unwrap_or(false);
-    let riscv_soc_vdpa = config_bool(&desc.config, &["riscv_soc_vdpa"]).unwrap_or(false);
-    let riscv_soc_virtio_inner =
-        config_bool(&desc.config, &["riscv_soc_virtio_inner"]).unwrap_or(false) || riscv_soc_vdpa;
-    let riscv_soc_virtio_blk = config_bool(&desc.config, &["riscv_soc_virtio_blk"])
-        .unwrap_or(false)
-        || riscv_soc_virtio_inner;
-    let riscv_soc_iommu =
-        config_bool(&desc.config, &["riscv_soc_iommu"]).unwrap_or(false) || riscv_soc_vdpa;
+    let riscv_soc = parse_riscv_soc(desc)?;
     let virtio_iommu = config_bool(&desc.config, &["virtio_iommu"]).unwrap_or(false);
-    let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]);
-    let inner_uart_log = config_str(&desc.config, &["riscv_soc_inner_uart_log"]);
-    let inner_uart_input = config_str(&desc.config, &["riscv_soc_inner_uart_input"]);
-    if !riscv_soc
-        && (inner_os.is_some()
-            || inner_uart_log.is_some()
-            || riscv_soc_virtio_blk
-            || riscv_soc_virtio_inner
-            || riscv_soc_iommu
-            || riscv_soc_vdpa)
-    {
-        return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa require riscv_soc = true",
-            desc.id
-        ));
-    }
-    if riscv_soc_virtio_inner && inner_os.is_none() {
-        return Err(format!(
-            "x86 CPU '{}': riscv_soc_virtio_inner requires riscv_soc_inner_os",
-            desc.id
-        ));
-    }
-    if riscv_soc_vdpa && inner_os.is_none() {
-        return Err(format!(
-            "x86 CPU '{}': riscv_soc_vdpa requires riscv_soc_inner_os",
-            desc.id
-        ));
-    }
-    if inner_uart_input.is_some() && inner_os.is_none() {
-        return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_uart_input requires riscv_soc_inner_os",
-            desc.id
-        ));
-    }
-    if riscv_soc_iommu && !riscv_soc_virtio_blk {
-        return Err(format!(
-            "x86 CPU '{}': riscv_soc_iommu requires riscv_soc_virtio_blk or riscv_soc_virtio_inner",
-            desc.id
-        ));
-    }
-    if virtio_iommu && riscv_soc_iommu {
+    if virtio_iommu && riscv_soc.iommu {
         return Err(format!(
             "x86 CPU '{}': virtio_iommu and riscv_soc_iommu are mutually exclusive",
             desc.id
@@ -180,7 +255,7 @@ fn create_bzimage(
     }
     .map_err(|error| error.to_string())?;
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
-    let viot_iommu_bdf = if riscv_soc_iommu {
+    let viot_iommu_bdf = if riscv_soc.iommu {
         Some(
             cpu.add_virtio_iommu()
                 .map_err(|error| format!("x86 CPU '{}': virtio-iommu: {error}", desc.id))?,
@@ -214,44 +289,7 @@ fn create_bzimage(
     } else {
         attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
     }
-    if let Some(path) = inner_uart_input {
-        cpu.set_riscv_inner_uart_input(Some(resolve(manifest_dir, path)));
-    }
-    if let Some(dir) = inner_os {
-        let dir = resolve(manifest_dir, dir);
-        let bundle = Arc::new(InnerOsBundle::load(&dir).map_err(|error| {
-            format!(
-                "x86 CPU '{}': inner OS bundle '{}': {error}",
-                desc.id,
-                dir.display()
-            )
-        })?);
-        let uart_log = inner_uart_log.map(|path| resolve(manifest_dir, path));
-        if riscv_soc_virtio_inner {
-            cpu.add_riscv_soc_with_inner_os_and_virtio_inner(bundle, uart_log)
-                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-        } else if riscv_soc_virtio_blk {
-            cpu.add_riscv_soc_with_inner_os_and_virtio_blk(bundle, uart_log)
-                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-        } else {
-            cpu.add_riscv_soc_with_inner_os(bundle, uart_log)
-                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-        }
-    } else if riscv_soc {
-        if inner_uart_log.is_some() {
-            return Err(format!(
-                "x86 CPU '{}': riscv_soc_inner_uart_log requires riscv_soc_inner_os",
-                desc.id
-            ));
-        }
-        if riscv_soc_virtio_blk {
-            cpu.add_riscv_soc_with_virtio_blk()
-                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-        } else {
-            cpu.add_riscv_soc()
-                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-        }
-    }
+    attach_riscv_soc(&mut cpu, desc, manifest_dir, &riscv_soc)?;
 
     let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
     cpu.set_console(console);
@@ -372,6 +410,13 @@ fn create_firmware(
         )
     })?;
     let virtio_iommu = config_bool(&desc.config, &["virtio_iommu"]).unwrap_or(false);
+    let riscv_soc = parse_riscv_soc(desc)?;
+    if virtio_iommu && riscv_soc.iommu {
+        return Err(format!(
+            "x86 CPU '{}': virtio_iommu and riscv_soc_iommu are mutually exclusive",
+            desc.id
+        ));
+    }
     let mut cpu = KvmCpu::new_with_irqchip_firmware(&desc.id, memory, vcpus, &firmware)
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
     if virtio_iommu {
@@ -387,6 +432,14 @@ fn create_firmware(
     } else {
         attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
     }
+    if riscv_soc.iommu {
+        let bdf = cpu
+            .add_virtio_iommu()
+            .map_err(|error| format!("x86 CPU '{}': virtio-iommu: {error}", desc.id))?;
+        cpu.enable_fw_cfg(vcpus, Some(bdf))
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
+    attach_riscv_soc(&mut cpu, desc, manifest_dir, &riscv_soc)?;
     let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
     cpu.set_console(console);
     if console {
