@@ -288,6 +288,140 @@ pub(crate) fn install(
     Ok(RSDP_ADDR)
 }
 
+/// ACPI tables packaged for OVMF's QEMU fw_cfg linker/loader.
+pub(crate) struct FirmwareAcpi {
+    /// `etc/acpi/tables` contents: XSDT container, FADT, MADT, MCFG, DSDT.
+    pub tables: Vec<u8>,
+    /// `etc/table-loader` contents (128-byte QEMU loader commands).
+    pub loader: Vec<u8>,
+}
+
+const LOADER_ENTRY_SIZE: usize = 128;
+const LOADER_FILE_NAME_SIZE: usize = 56;
+const LOADER_ALLOCATE: u32 = 1;
+const LOADER_ADD_POINTER: u32 = 2;
+const LOADER_ADD_CHECKSUM: u32 = 3;
+const LOADER_ALLOC_HIGH: u8 = 1;
+
+fn loader_entry(kind: u32) -> [u8; LOADER_ENTRY_SIZE] {
+    let mut entry = [0u8; LOADER_ENTRY_SIZE];
+    entry[0..4].copy_from_slice(&kind.to_le_bytes());
+    entry
+}
+
+fn loader_name(entry: &mut [u8; LOADER_ENTRY_SIZE], offset: usize, name: &str) {
+    let bytes = name.as_bytes();
+    let length = bytes.len().min(LOADER_FILE_NAME_SIZE - 1);
+    entry[offset..offset + length].copy_from_slice(&bytes[..length]);
+}
+
+fn loader_allocate(name: &str, alignment: u32, zone: u8) -> [u8; LOADER_ENTRY_SIZE] {
+    let mut entry = loader_entry(LOADER_ALLOCATE);
+    loader_name(&mut entry, 4, name);
+    entry[60..64].copy_from_slice(&alignment.to_le_bytes());
+    entry[64] = zone;
+    entry
+}
+
+fn loader_add_pointer(
+    pointer_file: &str,
+    pointee_file: &str,
+    pointer_offset: u32,
+    pointer_size: u8,
+) -> [u8; LOADER_ENTRY_SIZE] {
+    let mut entry = loader_entry(LOADER_ADD_POINTER);
+    loader_name(&mut entry, 4, pointer_file);
+    loader_name(&mut entry, 60, pointee_file);
+    entry[116..120].copy_from_slice(&pointer_offset.to_le_bytes());
+    entry[120] = pointer_size;
+    entry
+}
+
+fn loader_add_checksum(
+    file: &str,
+    result_offset: u32,
+    start: u32,
+    length: u32,
+) -> [u8; LOADER_ENTRY_SIZE] {
+    let mut entry = loader_entry(LOADER_ADD_CHECKSUM);
+    loader_name(&mut entry, 4, file);
+    entry[60..64].copy_from_slice(&result_offset.to_le_bytes());
+    entry[64..68].copy_from_slice(&start.to_le_bytes());
+    entry[68..72].copy_from_slice(&length.to_le_bytes());
+    entry
+}
+
+/// Build the ACPI tables and QEMU loader script for an OVMF firmware boot.
+///
+/// The tables live in one `etc/acpi/tables` blob. Cross-table pointers start
+/// as offsets into that blob; the loader adds the OVMF-chosen allocation base,
+/// then recomputes the table checksums. OVMF installs every AddPointer target
+/// that looks like an ACPI table, so the XSDT entries and the FADT's X_DSDT
+/// drive installation. RSDT/XSDT themselves are rebuilt by the ACPI table
+/// protocol.
+pub(crate) fn firmware_acpi(cpu_count: usize) -> OmniResult<FirmwareAcpi> {
+    if cpu_count == 0 || cpu_count > 256 {
+        return Err(OmniError::InvalidConfig(format!(
+            "invalid ACPI CPU count {cpu_count}"
+        )));
+    }
+
+    let mut madt = madt(cpu_count);
+    let mut mcfg = mcfg();
+    let mut dsdt = dsdt();
+    // The loader computes the checksums after patching pointers.
+    madt[9] = 0;
+    mcfg[9] = 0;
+    dsdt[9] = 0;
+    let mut fadt = fadt(0, 0);
+    fadt[9] = 0;
+
+    let align4 = |value: usize| (value + 3) & !3;
+    let xsdt_len = 36 + 8 * 4;
+    let fadt_off = align4(xsdt_len);
+    let madt_off = align4(fadt_off + fadt.len());
+    let mcfg_off = align4(madt_off + madt.len());
+    let dsdt_off = align4(mcfg_off + mcfg.len());
+    put_u64(&mut fadt, 0x8c, dsdt_off as u64); // X_DSDT (relative to the blob)
+
+    let mut xsdt = table_header(b"XSDT", 1, xsdt_len);
+    xsdt_entry(&mut xsdt, 0, fadt_off as u64);
+    xsdt_entry(&mut xsdt, 1, madt_off as u64);
+    xsdt_entry(&mut xsdt, 2, dsdt_off as u64);
+    xsdt_entry(&mut xsdt, 3, mcfg_off as u64);
+    xsdt[9] = 0;
+
+    let mut tables = vec![0u8; dsdt_off + dsdt.len()];
+    tables[..xsdt.len()].copy_from_slice(&xsdt);
+    tables[fadt_off..fadt_off + fadt.len()].copy_from_slice(&fadt);
+    tables[madt_off..madt_off + madt.len()].copy_from_slice(&madt);
+    tables[mcfg_off..mcfg_off + mcfg.len()].copy_from_slice(&mcfg);
+    tables[dsdt_off..dsdt_off + dsdt.len()].copy_from_slice(&dsdt);
+
+    let file = "etc/acpi/tables";
+    let mut loader = Vec::new();
+    loader.extend_from_slice(&loader_allocate(file, 0x1000, LOADER_ALLOC_HIGH));
+    for index in 0..4 {
+        loader.extend_from_slice(&loader_add_pointer(file, file, (36 + index * 8) as u32, 8));
+    }
+    loader.extend_from_slice(&loader_add_pointer(file, file, (fadt_off + 0x8c) as u32, 8));
+    for (offset, length) in [
+        (fadt_off, fadt.len()),
+        (madt_off, madt.len()),
+        (mcfg_off, mcfg.len()),
+        (dsdt_off, dsdt.len()),
+    ] {
+        loader.extend_from_slice(&loader_add_checksum(
+            file,
+            (offset + 9) as u32,
+            offset as u32,
+            length as u32,
+        ));
+    }
+
+    Ok(FirmwareAcpi { tables, loader })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

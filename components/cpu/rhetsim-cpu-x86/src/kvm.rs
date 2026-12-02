@@ -19,6 +19,7 @@
 //! The real-mode entry point matches where an x86 boot loader starts, so the
 //! same lifecycle can grow into the Linux bzImage boot path later.
 
+use crate::fwcfg::FwCfg;
 use crate::iommu::{IovaGuestMem, IovaMap, VirtioIommu, VIRTIO_F_ACCESS_PLATFORM};
 use crate::uart::Serial8250;
 use kvm_bindings::{
@@ -279,6 +280,7 @@ struct SmpShared {
     vm: Arc<VmFd>,
     uart: Arc<Mutex<Serial8250>>,
     cmos: Arc<Mutex<Cmos>>,
+    fw_cfg: Arc<Mutex<FwCfg>>,
     bus: Option<Arc<MemBus>>,
     pci: Arc<Mutex<PciHost>>,
     rx: Arc<RxKickerState>,
@@ -516,6 +518,13 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                             break;
                         }
                     }
+                } else if shared
+                    .fw_cfg
+                    .lock()
+                    .map(|mut fw_cfg| fw_cfg.write(port, data))
+                    .unwrap_or(false)
+                {
+                    // handled by fw_cfg
                 } else if cmos_write(&shared.cmos, port, data) {
                     // handled by the CMOS model
                 } else {
@@ -568,6 +577,13 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                             break;
                         }
                     }
+                } else if shared
+                    .fw_cfg
+                    .lock()
+                    .map(|mut fw_cfg| fw_cfg.read(port, data))
+                    .unwrap_or(false)
+                {
+                    // handled by fw_cfg
                 } else if !cmos_read(&shared.cmos, port, data)
                     && !smp_pm_read(&shared.acpi_enabled, shared.pm_start, port, data)
                 {
@@ -738,6 +754,8 @@ pub struct KvmCpu {
     uart: Arc<Mutex<Serial8250>>,
     /// CMOS/RTC index and data registers (ports 0x70/0x71).
     cmos: Arc<Mutex<Cmos>>,
+    /// QEMU fw_cfg items (firmware boots only).
+    fw_cfg: Arc<Mutex<FwCfg>>,
     /// Bytes already mirrored to stdout by the console mode.
     console_written: usize,
     max_exits: u64,
@@ -953,7 +971,25 @@ impl KvmCpu {
     ) -> OmniResult<Self> {
         let mut cpu = Self::new_inner(id, memory_size, CpuMode::Real16, true, vcpu_count)?;
         cpu.load_firmware(firmware)?;
+        cpu.enable_fw_cfg(vcpu_count)?;
         Ok(cpu)
+    }
+
+    /// Publish the ACPI tables through the QEMU fw_cfg interface.
+    ///
+    /// OVMF downloads `etc/table-loader` and `etc/acpi/tables`, patches the
+    /// relative pointers/checksums and installs the tables, giving Linux the
+    /// FADT/DSDT/MADT/MCFG that describe poweroff, reset, SMP and PCIe.
+    pub fn enable_fw_cfg(&mut self, cpu_count: usize) -> OmniResult<()> {
+        let acpi = crate::acpi::firmware_acpi(cpu_count)?;
+        let mut fw_cfg = self
+            .fw_cfg
+            .lock()
+            .map_err(|_| OmniError::Internal("fw_cfg lock poisoned".into()))?;
+        *fw_cfg = FwCfg::new();
+        fw_cfg.add_file("etc/acpi/tables", acpi.tables);
+        fw_cfg.add_file("etc/table-loader", acpi.loader);
+        Ok(())
     }
 
     fn new_inner(
@@ -1046,6 +1082,7 @@ impl KvmCpu {
             budget_debt_ns: 0,
             uart: Arc::new(Mutex::new(Serial8250::new())),
             cmos: Arc::new(Mutex::new(Cmos::new(memory_size))),
+            fw_cfg: Arc::new(Mutex::new(FwCfg::new())),
             console_written: 0,
             max_exits: MAX_EXITS,
             serial_input: false,
@@ -1802,6 +1839,13 @@ impl KvmCpu {
                         }
                         self.update_uart_irq()?;
                         self.flush_console();
+                    } else if self
+                        .fw_cfg
+                        .lock()
+                        .map(|mut fw_cfg| fw_cfg.write(port, data))
+                        .unwrap_or(false)
+                    {
+                        // handled by fw_cfg
                     } else if port == 0x402 {
                         // QEMU debug console used by firmware DEBUG builds.
                         for &byte in data {
@@ -1851,6 +1895,13 @@ impl KvmCpu {
                             }
                         }
                         self.update_uart_irq()?;
+                    } else if self
+                        .fw_cfg
+                        .lock()
+                        .map(|mut fw_cfg| fw_cfg.read(port, data))
+                        .unwrap_or(false)
+                    {
+                        // handled by fw_cfg
                     } else if !cmos_read(&self.cmos, port, data) && !self.pm_read(port, data) {
                         data.fill(0);
                     }
@@ -1906,6 +1957,7 @@ impl KvmCpu {
             vm: Arc::clone(&self.vm),
             uart: Arc::clone(&self.uart),
             cmos: Arc::clone(&self.cmos),
+            fw_cfg: Arc::clone(&self.fw_cfg),
             bus: self.bus.clone(),
             pci: Arc::clone(&self.pci),
             rx: Arc::clone(&self.rx),
