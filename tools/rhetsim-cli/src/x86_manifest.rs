@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::info;
 
-/// Whether the manifest contains an x86 unit whose payload is a bzImage.
+/// Whether the manifest contains an x86 unit that boots Linux (a bzImage or a
+/// firmware image such as OVMF).
 ///
 /// The CLI uses this to pick scheduler defaults suitable for a Linux boot
 /// (a bzImage needs seconds of guest time, not the flat-payload defaults).
@@ -25,6 +26,9 @@ pub(crate) fn manifest_has_bzimage(units: &[UnitDesc], manifest_dir: &Path) -> b
     units.iter().any(|desc| {
         if desc.kind != "rhetsim-cpu-x86" {
             return false;
+        }
+        if config_str(&desc.config, &["firmware", "ovmf", "ovmf_fd"]).is_some() {
+            return true;
         }
         let Some(path) = config_str(&desc.config, &["payload", "kernel"]) else {
             return false;
@@ -47,6 +51,9 @@ pub(crate) fn create(
     }
     if !KvmCpu::available() {
         return Err(format!("x86 CPU '{}': /dev/kvm is not available", desc.id));
+    }
+    if let Some(path) = config_str(&desc.config, &["firmware", "ovmf", "ovmf_fd"]) {
+        return create_firmware(desc, manifest_dir, bus, path);
     }
     let image_path = config_str(&desc.config, &["payload", "kernel"]).ok_or_else(|| {
         format!(
@@ -181,43 +188,7 @@ fn create_bzimage(
         )
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
 
-    if let Some(paths) = config_str_list(&desc.config, &["virtio_blk", "disk"])? {
-        for path in paths {
-            let path = resolve(manifest_dir, path);
-            cpu.add_virtio_blk_file(&path)
-                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-        }
-    }
-    if config_bool(&desc.config, &["virtio_console"]).unwrap_or(false) {
-        cpu.add_virtio_console()
-            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-    }
-    if config_bool(&desc.config, &["virtio_rng"]).unwrap_or(false) {
-        cpu.add_virtio_rng()
-            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-    }
-    let net_setting = config_str(&desc.config, &["virtio_net"]);
-    let net_enabled =
-        config_bool(&desc.config, &["virtio_net", "net"]).unwrap_or(false) || net_setting.is_some();
-    if net_enabled {
-        let backend = config_str(&desc.config, &["net_backend"])
-            .or_else(|| net_setting.filter(|value| *value != "true"))
-            .unwrap_or("null");
-        let kind = rhetsim_cpu_x86::NetBackendKind::parse(backend).ok_or_else(|| {
-            format!(
-                "x86 CPU '{}': unknown net backend '{backend}' (expected null, loopback, \
-                 socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])",
-                desc.id
-            )
-        })?;
-        cpu.add_virtio_net_with_backend(kind)
-            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-    } else if config_str(&desc.config, &["net_backend"]).is_some() {
-        return Err(format!(
-            "x86 CPU '{}': config.net_backend requires config.virtio_net",
-            desc.id
-        ));
-    }
+    attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
     if let Some(path) = inner_uart_input {
         cpu.set_riscv_inner_uart_input(Some(resolve(manifest_dir, path)));
     }
@@ -259,6 +230,9 @@ fn create_bzimage(
 
     let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
     cpu.set_console(console);
+    if console {
+        cpu.spawn_serial_input();
+    }
     if let Some(bus) = bus {
         cpu.set_bus(bus);
     }
@@ -273,6 +247,105 @@ fn create_bzimage(
         boot.initrd
             .map(|(addr, size)| format!("{addr:#x}+{size:#x}"))
             .unwrap_or_else(|| "none".to_string())
+    );
+    Ok(Box::new(cpu))
+}
+
+/// Attach the virtio devices shared by bzImage and firmware boots.
+fn attach_virtio_devices(
+    cpu: &mut KvmCpu,
+    desc: &UnitDesc,
+    manifest_dir: &Path,
+) -> Result<(), String> {
+    if let Some(value) = desc
+        .config
+        .get("max_exits")
+        .and_then(|value| value.as_u64())
+    {
+        cpu.set_max_exits(value);
+    }
+    if let Some(paths) = config_str_list(&desc.config, &["virtio_blk", "disk"])? {
+        for path in paths {
+            let path = resolve(manifest_dir, path);
+            cpu.add_virtio_blk_file(&path)
+                .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+        }
+    }
+    if config_bool(&desc.config, &["virtio_console"]).unwrap_or(false) {
+        cpu.add_virtio_console()
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
+    if config_bool(&desc.config, &["virtio_rng"]).unwrap_or(false) {
+        cpu.add_virtio_rng()
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    }
+    let net_setting = config_str(&desc.config, &["virtio_net"]);
+    let net_enabled =
+        config_bool(&desc.config, &["virtio_net", "net"]).unwrap_or(false) || net_setting.is_some();
+    if net_enabled {
+        let backend = config_str(&desc.config, &["net_backend"])
+            .or_else(|| net_setting.filter(|value| *value != "true"))
+            .unwrap_or("null");
+        let kind = rhetsim_cpu_x86::NetBackendKind::parse(backend).ok_or_else(|| {
+            format!(
+                "x86 CPU '{}': unknown net backend '{backend}' (expected null, loopback, user, \
+                 socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])",
+                desc.id
+            )
+        })?;
+        cpu.add_virtio_net_with_backend(kind)
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    } else if config_str(&desc.config, &["net_backend"]).is_some() {
+        return Err(format!(
+            "x86 CPU '{}': config.net_backend requires config.virtio_net",
+            desc.id
+        ));
+    }
+    Ok(())
+}
+
+/// Build a VM that starts at the x86 reset vector with a firmware flash image.
+fn create_firmware(
+    desc: &UnitDesc,
+    manifest_dir: &Path,
+    bus: Option<Arc<MemBus>>,
+    path: &str,
+) -> Result<Box<dyn Unit>, String> {
+    let vcpus = config_usize(&desc.config, &["vcpus", "cpu_count", "smp"]).unwrap_or(1);
+    if !(1..=64).contains(&vcpus) {
+        return Err(format!(
+            "x86 CPU '{}': vcpus must be between 1 and 64, got {vcpus}",
+            desc.id
+        ));
+    }
+    let memory =
+        config_usize(&desc.config, &["memory_size"]).unwrap_or(DEFAULT_BZIMAGE_MEMORY as usize);
+    let path = resolve(manifest_dir, path);
+    let firmware = std::fs::read(&path).map_err(|error| {
+        format!(
+            "x86 CPU '{}': read firmware '{}': {error}",
+            desc.id,
+            path.display()
+        )
+    })?;
+    let mut cpu = KvmCpu::new_with_irqchip_firmware(&desc.id, memory, vcpus, &firmware)
+        .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
+    let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
+    cpu.set_console(console);
+    if console {
+        cpu.spawn_serial_input();
+    }
+    if let Some(bus) = bus {
+        cpu.set_bus(bus);
+    }
+    info!(
+        target: "x86-kvm",
+        "firmware '{}': {} vCPU(s), {} MiB, reset vector, image {} bytes",
+        desc.id,
+        vcpus,
+        memory / (1024 * 1024),
+        firmware.len()
     );
     Ok(Box::new(cpu))
 }

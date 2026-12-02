@@ -215,7 +215,9 @@ fn print_usage() {
     eprintln!();
     eprintln!("x86 manifest units (kind = \"rhetsim-cpu-x86\", backend = \"kvm\"):");
     eprintln!("  config.payload       Flat image or Linux bzImage (alias: config.kernel)");
-    eprintln!("  config.vcpus         vCPUs for bzImage boot (1-64, default: 1)");
+    eprintln!("  config.firmware      Firmware flash image (OVMF.fd) at the 4 GiB reset vector");
+    eprintln!("  config.max_exits     KVM exit guard (0 disables it; default: 1000000)");
+    eprintln!("  config.vcpus         vCPUs for bzImage/firmware boot (1-64, default: 1)");
     eprintln!("  config.initrd        Initrd path for bzImage boot");
     eprintln!("  config.cmdline       Kernel command line (alias: config.append)");
     eprintln!("  config.acpi          Install ACPI tables (default: on for bzImage)");

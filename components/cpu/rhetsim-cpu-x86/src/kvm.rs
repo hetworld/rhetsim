@@ -76,6 +76,11 @@ const IDENTITY_MAP_ADDR: u64 = 0xfffb_c000;
 /// Guard against a payload that never halts or keeps trapping.
 const MAX_EXITS: u64 = 1_000_000;
 
+/// Firmware flash images end just below 4 GiB, where the reset vector lives.
+const FIRMWARE_TOP: u64 = 1 << 32;
+/// Largest firmware image that fits in the reset-vector window.
+const FIRMWARE_MAX_SIZE: usize = 4 * 1024 * 1024;
+
 /// Initial privilege/mode of the vCPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CpuMode {
@@ -188,6 +193,77 @@ impl Drop for GuestMemory {
     }
 }
 
+/// Minimal PC CMOS/RTC model (ports 0x70/0x71).
+///
+/// Firmware such as OVMF uses CMOS registers 0x34/0x35 to size guest RAM
+/// (above 16 MiB, in 64 KiB units) when the QEMU fw_cfg interface is absent.
+pub(crate) struct Cmos {
+    index: u8,
+    data: [u8; 256],
+}
+
+impl Cmos {
+    fn new(memory_size: usize) -> Self {
+        let mut data = [0u8; 256];
+        // Status A: no update in progress. Status B: 24-hour mode.
+        data[0x0a] = 0x26;
+        data[0x0b] = 0x02;
+        let above_16m = memory_size.saturating_sub(0x0100_0000);
+        let units = ((above_16m >> 16) & 0xffff) as u16;
+        data[0x34] = units as u8;
+        data[0x35] = (units >> 8) as u8;
+        Self { index: 0, data }
+    }
+
+    fn write_index(&mut self, value: u8) {
+        self.index = value;
+    }
+
+    fn read_data(&self) -> u8 {
+        self.data[self.index as usize]
+    }
+
+    fn write_data(&mut self, value: u8) {
+        self.data[self.index as usize] = value;
+    }
+}
+
+fn cmos_write(cmos: &Arc<Mutex<Cmos>>, port: u16, data: &[u8]) -> bool {
+    match port {
+        0x70 => {
+            if let (Ok(mut cmos), Some(&value)) = (cmos.lock(), data.first()) {
+                cmos.write_index(value);
+            }
+            true
+        }
+        0x71 => {
+            if let (Ok(mut cmos), Some(&value)) = (cmos.lock(), data.first()) {
+                cmos.write_data(value);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn cmos_read(cmos: &Arc<Mutex<Cmos>>, port: u16, data: &mut [u8]) -> bool {
+    match port {
+        0x70 => {
+            if let Ok(cmos) = cmos.lock() {
+                data.fill(cmos.index);
+            }
+            true
+        }
+        0x71 => {
+            if let Ok(cmos) = cmos.lock() {
+                data.fill(cmos.read_data());
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 impl GuestMem for GuestMemory {
     fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
         GuestMemory::read(self, addr, len)
@@ -202,6 +278,7 @@ impl GuestMem for GuestMemory {
 struct SmpShared {
     vm: Arc<VmFd>,
     uart: Arc<Mutex<Serial8250>>,
+    cmos: Arc<Mutex<Cmos>>,
     bus: Option<Arc<MemBus>>,
     pci: Arc<Mutex<PciHost>>,
     rx: Arc<RxKickerState>,
@@ -439,6 +516,8 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                             break;
                         }
                     }
+                } else if cmos_write(&shared.cmos, port, data) {
+                    // handled by the CMOS model
                 } else {
                     let mut bytes = [0u8; 4];
                     let len = data.len().min(bytes.len());
@@ -489,7 +568,9 @@ fn run_vcpu_thread(shared: Arc<SmpShared>, vcpu: VcpuFd, index: usize) -> VcpuFd
                             break;
                         }
                     }
-                } else if !smp_pm_read(&shared.acpi_enabled, shared.pm_start, port, data) {
+                } else if !cmos_read(&shared.cmos, port, data)
+                    && !smp_pm_read(&shared.acpi_enabled, shared.pm_start, port, data)
+                {
                     data.fill(0);
                 }
             }
@@ -639,6 +720,8 @@ pub struct KvmCpu {
     vcpus: Vec<VcpuFd>,
     /// Guest RAM registered with the VM.
     mem: Arc<GuestMemory>,
+    /// Firmware flash image mapped just below 4 GiB (KVM slot 1), if any.
+    firmware_mem: Option<GuestMemory>,
     entry: u64,
     stack: u64,
     halted: bool,
@@ -653,9 +736,16 @@ pub struct KvmCpu {
     budget_debt_ns: u64,
     /// 16550-compatible COM1 model shared by all vCPUs.
     uart: Arc<Mutex<Serial8250>>,
+    /// CMOS/RTC index and data registers (ports 0x70/0x71).
+    cmos: Arc<Mutex<Cmos>>,
     /// Bytes already mirrored to stdout by the console mode.
     console_written: usize,
     max_exits: u64,
+    /// Host stdin feeds the COM1 receive path (firmware console).
+    serial_input: bool,
+    /// Debug: count I/O port accesses when RHETSIM_X86_DEBUG is set.
+    debug_io: bool,
+    debug_ports: Mutex<std::collections::HashMap<u16, u64>>,
     /// Mirror COM1 bytes to stdout while the guest runs (CLI manifest mode).
     console: bool,
     /// Initial execution mode used by `reset`.
@@ -784,6 +874,35 @@ impl KvmCpu {
         &self.vcpus[0]
     }
 
+    /// Record and (first few times) log an I/O port access for debugging.
+    fn note_io(&self, port: u16, out: bool) {
+        if !self.debug_io {
+            return;
+        }
+        let Ok(mut ports) = self.debug_ports.lock() else {
+            return;
+        };
+        let count = ports.entry(port).or_insert(0);
+        if *count < 3 {
+            eprintln!("x86 io {} port={port:#x}", if out { "out" } else { "in" });
+        }
+        *count += 1;
+    }
+
+    fn dump_io_ports(&self) {
+        if !self.debug_io {
+            return;
+        }
+        let Ok(ports) = self.debug_ports.lock() else {
+            return;
+        };
+        let mut ports: Vec<_> = ports.iter().collect();
+        ports.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+        for (port, count) in ports.into_iter().take(12) {
+            eprintln!("x86 io port {port:#x}: {count}");
+        }
+    }
+
     fn uart(&self) -> OmniResult<std::sync::MutexGuard<'_, Serial8250>> {
         self.uart
             .lock()
@@ -822,6 +941,19 @@ impl KvmCpu {
         vcpu_count: usize,
     ) -> OmniResult<Self> {
         Self::new_inner(id, memory_size, mode, true, vcpu_count)
+    }
+
+    /// Create a VM that starts at the architectural x86 reset vector with a
+    /// firmware image (for example `OVMF.fd`) mapped just below 4 GiB.
+    pub fn new_with_irqchip_firmware(
+        id: &str,
+        memory_size: usize,
+        vcpu_count: usize,
+        firmware: &[u8],
+    ) -> OmniResult<Self> {
+        let mut cpu = Self::new_inner(id, memory_size, CpuMode::Real16, true, vcpu_count)?;
+        cpu.load_firmware(firmware)?;
+        Ok(cpu)
     }
 
     fn new_inner(
@@ -905,6 +1037,7 @@ impl KvmCpu {
             vm: Arc::new(vm),
             vcpus,
             mem: Arc::new(mem),
+            firmware_mem: None,
             entry: DEFAULT_ENTRY,
             stack: DEFAULT_STACK,
             halted: false,
@@ -912,8 +1045,12 @@ impl KvmCpu {
             budgeted_exec: false,
             budget_debt_ns: 0,
             uart: Arc::new(Mutex::new(Serial8250::new())),
+            cmos: Arc::new(Mutex::new(Cmos::new(memory_size))),
             console_written: 0,
             max_exits: MAX_EXITS,
+            serial_input: false,
+            debug_io: std::env::var_os("RHETSIM_X86_DEBUG").is_some(),
+            debug_ports: Mutex::new(std::collections::HashMap::new()),
             console: false,
             mode,
             bus: None,
@@ -935,6 +1072,45 @@ impl KvmCpu {
     /// Load bytes into guest physical memory.
     pub fn load(&mut self, addr: u64, data: &[u8]) -> OmniResult<()> {
         self.mem.write(addr, data)
+    }
+
+    /// Map `firmware` as a writable flash region ending at 4 GiB and reset the
+    /// BSP to the architectural reset vector.
+    ///
+    /// Slot 1 backs the image, so OVMF can execute from the high flash window
+    /// and persist its variable store; DRAM remains slot 0.
+    pub fn load_firmware(&mut self, firmware: &[u8]) -> OmniResult<()> {
+        if firmware.is_empty() {
+            return Err(OmniError::InvalidConfig("firmware image is empty".into()));
+        }
+        if self.firmware_mem.is_some() {
+            return Err(OmniError::InvalidConfig(
+                "firmware is already loaded".into(),
+            ));
+        }
+        if firmware.len() > FIRMWARE_MAX_SIZE {
+            return Err(OmniError::InvalidConfig(format!(
+                "firmware image is {} bytes; the reset-vector window holds at most {FIRMWARE_MAX_SIZE}",
+                firmware.len()
+            )));
+        }
+        let size = firmware.len().max(PAGE_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let base = FIRMWARE_TOP - size as u64;
+        let mem = GuestMemory::new(size)?;
+        mem.write(0, firmware)?;
+        let region = kvm_userspace_memory_region {
+            slot: 1,
+            guest_phys_addr: base,
+            memory_size: size as u64,
+            userspace_addr: mem.as_ptr() as u64,
+            flags: 0,
+        };
+        // SAFETY: the region describes the live, page-aligned firmware buffer
+        // owned by `mem`, and slot 1 does not overlap DRAM slot 0.
+        unsafe { self.vm.set_user_memory_region(region) }
+            .map_err(|e| kvm_err("register firmware memory", e))?;
+        self.firmware_mem = Some(mem);
+        self.reset_hart()
     }
 
     /// Read bytes from guest physical memory (tests/debugging).
@@ -1320,11 +1496,79 @@ impl KvmCpu {
         self.console_written = 0;
         self.acpi_enabled.store(false, Ordering::Relaxed);
         self.pm_start = Instant::now();
+        if self.firmware_mem.is_some() {
+            return self.reset_firmware();
+        }
         match self.mode {
             CpuMode::Real16 => self.reset_real16(),
             CpuMode::Protected32 => self.reset_protected32(),
             CpuMode::Long64 => self.reset_long64(),
         }
+    }
+
+    /// Put the vCPU into the architectural x86 reset state.
+    ///
+    /// Firmware starts in real mode with CS:IP = f000:fff0 and the reset-time
+    /// control-register values, not at a flat payload entry.
+    fn reset_firmware(&mut self) -> OmniResult<()> {
+        let mut sregs = self
+            .bsp()
+            .get_sregs()
+            .map_err(|e| kvm_err("get segment registers", e))?;
+        sregs.cs = kvm_segment {
+            base: 0xffff_0000,
+            limit: 0xffff,
+            selector: 0xf000,
+            type_: 0xb,
+            present: 1,
+            dpl: 0,
+            db: 0,
+            s: 1,
+            l: 0,
+            g: 0,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
+        };
+        sregs.ds = real_mode_segment(0x3);
+        sregs.es = real_mode_segment(0x3);
+        sregs.fs = real_mode_segment(0x3);
+        sregs.gs = real_mode_segment(0x3);
+        sregs.ss = real_mode_segment(0x3);
+        sregs.cr0 = 0x6000_0010;
+        sregs.cr3 = 0;
+        sregs.cr4 = 0;
+        sregs.efer = 0;
+        sregs.cr8 = 0;
+        self.bsp()
+            .set_sregs(&sregs)
+            .map_err(|e| kvm_err("set segment registers", e))?;
+
+        let mut regs = self
+            .bsp()
+            .get_regs()
+            .map_err(|e| kvm_err("get general registers", e))?;
+        regs.rax = 0;
+        regs.rbx = 0;
+        regs.rcx = 0;
+        regs.rdx = 0;
+        regs.rsi = 0;
+        regs.rdi = 0;
+        regs.rbp = 0;
+        regs.rsp = 0;
+        regs.r8 = 0;
+        regs.r9 = 0;
+        regs.r10 = 0;
+        regs.r11 = 0;
+        regs.r12 = 0;
+        regs.r13 = 0;
+        regs.r14 = 0;
+        regs.r15 = 0;
+        regs.rip = 0xfff0;
+        regs.rflags = 0x2;
+        self.bsp()
+            .set_regs(&regs)
+            .map_err(|e| kvm_err("set general registers", e))
     }
 
     /// Put the vCPU into 16-bit real mode at `entry` with `stack`.
@@ -1477,6 +1721,49 @@ impl KvmCpu {
         loop {
             exits += 1;
             if self.max_exits != 0 && exits > self.max_exits {
+                self.dump_io_ports();
+                if self.debug_io {
+                    if let Ok(regs) = self.bsp().get_regs() {
+                        eprintln!(
+                            "x86 max-exits rip={:#x} rflags={:#x}",
+                            regs.rip, regs.rflags
+                        );
+                        if let Some(fw) = self.firmware_mem.as_ref() {
+                            let base = FIRMWARE_TOP - fw.size() as u64;
+                            if regs.rip >= base && regs.rip < FIRMWARE_TOP {
+                                if let Ok(bytes) = fw.read(regs.rip - base, 16) {
+                                    eprintln!("x86 firmware bytes at rip: {bytes:02x?}");
+                                }
+                            }
+                        }
+                        let start = regs.rip.saturating_sub(16);
+                        if let Ok(bytes) = self.mem.read(start, 48) {
+                            eprintln!("x86 DRAM @ {start:#x}: {bytes:02x?}");
+                        }
+                        eprintln!("x86 rsp={:#x}", regs.rsp);
+                        if let Ok(stack) = self.mem.read(regs.rsp, 48) {
+                            eprintln!("x86 stack @ {:#x}: {stack:02x?}", regs.rsp);
+                            let ret = u64::from_le_bytes(stack[..8].try_into().unwrap_or_default());
+                            eprintln!("x86 return address: {ret:#x}");
+                            let start = ret.saturating_sub(24);
+                            if let Ok(code) = self.mem.read(start, 64) {
+                                eprintln!("x86 caller @ {start:#x}: {code:02x?}");
+                            }
+                        }
+                    }
+                    if let Ok(sregs) = self.bsp().get_sregs() {
+                        eprintln!(
+                            "x86 max-exits cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} cs={:#x} base={:#x} l={}",
+                            sregs.cr0,
+                            sregs.cr3,
+                            sregs.cr4,
+                            sregs.efer,
+                            sregs.cs.selector,
+                            sregs.cs.base,
+                            sregs.cs.l
+                        );
+                    }
+                }
                 return Err(OmniError::Timeout(format!(
                     "x86 vCPU exceeded {} exits without halting",
                     self.max_exits
@@ -1497,6 +1784,7 @@ impl KvmCpu {
             };
             match exit {
                 VcpuExit::IoOut(port, data) => {
+                    self.note_io(port, true);
                     let pci_handled = {
                         let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
                         pci.io_write(port, data)
@@ -1514,6 +1802,13 @@ impl KvmCpu {
                         }
                         self.update_uart_irq()?;
                         self.flush_console();
+                    } else if port == 0x402 {
+                        // QEMU debug console used by firmware DEBUG builds.
+                        for &byte in data {
+                            eprint!("{}", byte as char);
+                        }
+                    } else if cmos_write(&self.cmos, port, data) {
+                        // handled by the CMOS model
                     } else {
                         let mut bytes = [0u8; 4];
                         let len = data.len().min(bytes.len());
@@ -1539,6 +1834,7 @@ impl KvmCpu {
                     }
                 }
                 VcpuExit::IoIn(port, data) => {
+                    self.note_io(port, false);
                     let pci_handled = {
                         let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
                         pci.io_read(port, data)
@@ -1555,7 +1851,7 @@ impl KvmCpu {
                             }
                         }
                         self.update_uart_irq()?;
-                    } else if !self.pm_read(port, data) {
+                    } else if !cmos_read(&self.cmos, port, data) && !self.pm_read(port, data) {
                         data.fill(0);
                     }
                 }
@@ -1609,6 +1905,7 @@ impl KvmCpu {
         let shared = Arc::new(SmpShared {
             vm: Arc::clone(&self.vm),
             uart: Arc::clone(&self.uart),
+            cmos: Arc::clone(&self.cmos),
             bus: self.bus.clone(),
             pci: Arc::clone(&self.pci),
             rx: Arc::clone(&self.rx),
@@ -1832,6 +2129,43 @@ impl KvmCpu {
     /// Override the exit guard (mainly for tests).
     pub fn set_max_exits(&mut self, max_exits: u64) {
         self.max_exits = max_exits;
+    }
+
+    /// Feed host stdin into the COM1 receive path (firmware console input).
+    ///
+    /// This is opt-in because bzImage guests use the virtio-console for
+    /// stdin; two readers would split the input stream.
+    pub fn spawn_serial_input(&mut self) {
+        if self.serial_input {
+            return;
+        }
+        self.serial_input = true;
+        let uart = Arc::clone(&self.uart);
+        let vm = Arc::clone(&self.vm);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut stdin = std::io::stdin();
+            let mut buffer = [0u8; 64];
+            loop {
+                match stdin.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        let assert = {
+                            let mut uart = uart.lock().unwrap_or_else(|error| error.into_inner());
+                            for &byte in &buffer[..count] {
+                                uart.push_rx(byte);
+                            }
+                            uart.irq_asserted()
+                        };
+                        if assert {
+                            let _ = vm.set_irq_line(COM1_IRQ, true);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
     }
 
     /// Mirror COM1 output to stdout as the guest runs.

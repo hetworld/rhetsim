@@ -142,7 +142,11 @@ impl VirtioPci {
             data[0x3d] = 0x01; // Interrupt Pin: INTA#
             data[0x06] |= 0x10; // status: capabilities list
             data[0x34] = 0x40; // capability pointer
-                               // MSI-X capability (0x40): four vectors, table in BAR0.
+                               // Non-transitional virtio-pci: the subsystem ID carries the
+                               // device type (0x40 + type). UEFI's Virtio10 driver requires it.
+            data[0x2c..0x2e].copy_from_slice(&VIRTIO_VENDOR_ID.to_le_bytes());
+            data[0x2e..0x30].copy_from_slice(&(0x40u16 + backend.device_type()).to_le_bytes());
+            // MSI-X capability (0x40): four vectors, table in BAR0.
             data[0x40] = 0x11;
             data[0x41] = 0x50;
             data[0x42] = (MSIX_TABLE_ENTRIES as u8).wrapping_sub(1); // table size - 1

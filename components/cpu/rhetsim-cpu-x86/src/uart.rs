@@ -30,6 +30,8 @@ pub(crate) struct Serial8250 {
     thre_irq: bool,
     /// Loopback receive FIFO (used by the driver's autoconfiguration).
     loopback: VecDeque<u8>,
+    /// Host input queued for the guest receive path.
+    rx: VecDeque<u8>,
     /// Bytes actually transmitted.
     output: Vec<u8>,
 }
@@ -47,6 +49,7 @@ impl Serial8250 {
             efr: 0,
             thre_irq: false,
             loopback: VecDeque::new(),
+            rx: VecDeque::new(),
             output: Vec::new(),
         }
     }
@@ -59,6 +62,13 @@ impl Serial8250 {
         &self.output
     }
 
+    /// Queue a byte received from the host.
+    pub(crate) fn push_rx(&mut self, byte: u8) {
+        if self.rx.len() < 4096 {
+            self.rx.push_back(byte);
+        }
+    }
+
     /// Whether the UART currently drives its interrupt line.
     ///
     /// On a PC, MCR.OUT2 gates the UART's IRQ line to the PIC. The 8250
@@ -69,7 +79,7 @@ impl Serial8250 {
             return false;
         }
         (self.ier & UART_IER_THRI != 0 && self.thre_irq)
-            || (self.ier & UART_IER_RDI != 0 && !self.loopback.is_empty())
+            || (self.ier & UART_IER_RDI != 0 && (!self.rx.is_empty() || !self.loopback.is_empty()))
     }
 
     fn loopback_msr(&self) -> u8 {
@@ -104,11 +114,19 @@ impl Serial8250 {
         }
 
         match offset {
-            0 => self.loopback.pop_front().unwrap_or(0),
+            0 => {
+                if self.mcr & UART_MCR_LOOP != 0 {
+                    self.loopback.pop_front().unwrap_or(0)
+                } else {
+                    self.rx.pop_front().unwrap_or(0)
+                }
+            }
             1 => self.ier & 0x0f,
             2 => {
                 let fifo = if self.fcr & 0x01 != 0 { 0xc0 } else { 0x00 };
-                let id = if self.ier & UART_IER_RDI != 0 && !self.loopback.is_empty() {
+                let id = if self.ier & UART_IER_RDI != 0
+                    && (!self.rx.is_empty() || !self.loopback.is_empty())
+                {
                     0x04
                 } else if self.ier & UART_IER_THRI != 0 && self.thre_irq {
                     // Reading IIR acknowledges the THRE interrupt.
@@ -123,7 +141,7 @@ impl Serial8250 {
             4 => self.mcr,
             5 => {
                 let mut lsr = 0x60; // THRE | TEMT
-                if !self.loopback.is_empty() {
+                if !self.rx.is_empty() || !self.loopback.is_empty() {
                     lsr |= 0x01; // data ready
                 }
                 lsr

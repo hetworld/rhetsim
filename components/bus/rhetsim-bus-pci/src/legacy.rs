@@ -90,7 +90,7 @@ impl PciConfig {
         data[0x09..0x0c].copy_from_slice(&class_code.to_le_bytes()[..3]);
         data[0x0e] = 0; // header type 0
         data[0x3d] = 0; // no INTx pin; MSI-X only
-        let type_bits = if bar0_64 { 0x4u32 } else { 0 };
+        let type_bits = if bar0_64 { 0xCu32 } else { 0 };
         data[0x10..0x14].copy_from_slice(&type_bits.to_le_bytes());
         Self {
             data,
@@ -143,7 +143,11 @@ impl PciConfig {
             } else if (0x14..0x18).contains(&position) && self.bar0_64 && self.bar1_probing {
                 0
             } else {
-                self.data.get(position).copied().unwrap_or(0xff)
+                // Unimplemented config bytes (including the extended config
+                // space beyond 256 bytes) read as zero. Returning all-ones
+                // makes firmware treat 0xffff as an extended capability and
+                // fail while walking the list.
+                self.data.get(position).copied().unwrap_or(0)
             };
             value |= (byte as u32) << (8 * index);
         }
@@ -158,7 +162,7 @@ impl PciConfig {
                 self.bar0_probing = false;
                 let size_mask = self.bar0_size.saturating_sub(1);
                 let base = value & !size_mask & !0xf;
-                let type_bits = if self.bar0_64 { 0x4u32 } else { 0 };
+                let type_bits = if self.bar0_64 { 0xCu32 } else { 0 };
                 self.data[0x10..0x14].copy_from_slice(&(base | type_bits).to_le_bytes());
             }
             return;
@@ -190,7 +194,7 @@ impl PciConfig {
         } else {
             let mask = !(self.bar0_size - 1) & 0xffff_fff0;
             if self.bar0_64 {
-                mask | 0x4
+                mask | 0xC
             } else {
                 mask
             }
@@ -215,6 +219,8 @@ impl PciConfig {
 pub struct PciHost {
     config_address: u32,
     host_bridge: HostBridge,
+    /// x86 ICH9 LPC (00:1f.0); firmware such as OVMF reads its PMBASE.
+    lpc: Option<HostBridge>,
     root_ports: Vec<RootPort>,
     /// Base of the ECAM (MMCONFIG) window; x86 defaults to [`ECAM_BASE`].
     ecam_base: u64,
@@ -228,7 +234,12 @@ impl Default for PciHost {
 
 impl PciHost {
     pub fn new() -> Self {
-        Self::with_ecam_base(ECAM_BASE)
+        let mut host = Self::with_ecam_base(ECAM_BASE);
+        host.lpc = Some(HostBridge {
+            bdf: (0, 0x1f, 0),
+            config: x86_lpc_config(),
+        });
+        host
     }
 
     /// Build a host bridge whose ECAM window starts at `ecam_base`.
@@ -248,6 +259,7 @@ impl PciHost {
                 bdf: (0, 0, 0),
                 config,
             },
+            lpc: None,
             root_ports: Vec::new(),
             ecam_base,
         }
@@ -299,6 +311,9 @@ impl PciHost {
             if device == 0 && function == 0 {
                 return Some(&mut self.host_bridge);
             }
+            if device == 0x1f && function == 0 {
+                return self.lpc.as_mut().map(|lpc| lpc as &mut dyn PciFunction);
+            }
             return self
                 .root_ports
                 .iter_mut()
@@ -347,6 +362,16 @@ impl PciHost {
         let Some((bdf, register)) = self.decode_ecam(addr, data.len()) else {
             return false;
         };
+        let debug = std::env::var_os("RHETSIM_X86_DEBUG").is_some();
+        if debug {
+            eprintln!(
+                "pci ecam_read {:02x}:{:02x}.{} reg={register:#x} size={}",
+                bdf.0,
+                bdf.1,
+                bdf.2,
+                data.len()
+            );
+        }
         let mut offset = 0;
         while offset < data.len() {
             let size = (data.len() - offset).min(4);
@@ -358,6 +383,9 @@ impl PciHost {
             }
             offset += size;
         }
+        if debug {
+            eprintln!("  -> data={data:02x?}");
+        }
         true
     }
 
@@ -366,6 +394,13 @@ impl PciHost {
         let Some((bdf, register)) = self.decode_ecam(addr, data.len()) else {
             return false;
         };
+        let debug = std::env::var_os("RHETSIM_X86_DEBUG").is_some();
+        if debug {
+            eprintln!(
+                "pci ecam_write {:02x}:{:02x}.{} reg={register:#x} data={data:02x?}",
+                bdf.0, bdf.1, bdf.2
+            );
+        }
         let mut offset = 0;
         while offset < data.len() {
             let size = (data.len() - offset).min(4);
@@ -384,8 +419,13 @@ impl PciHost {
     /// Handle a legacy config-space I/O read.
     pub fn io_read(&mut self, port: u16, data: &mut [u8]) -> bool {
         if (0xcf8..=0xcff).contains(&port) {
-            if std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
-                eprintln!("pci io_read port={port:#x} size={}", data.len());
+            let debug = std::env::var_os("RHETSIM_X86_DEBUG").is_some();
+            if debug {
+                eprintln!(
+                    "pci io_read port={port:#x} size={} addr={:#010x}",
+                    data.len(),
+                    self.config_address
+                );
             }
             let mut value = 0xffff_ffff;
             if port < 0xcfc {
@@ -394,6 +434,9 @@ impl PciHost {
                 if let Some(dev) = self.device((bus, device, function)) {
                     value = dev.config_read(register + (port as usize - 0xcfc), data.len());
                 }
+            }
+            if debug {
+                eprintln!("  -> value={value:#010x}");
             }
             for (index, byte) in data.iter_mut().enumerate() {
                 *byte = (value >> (8 * index.min(3))) as u8;
@@ -406,7 +449,8 @@ impl PciHost {
     /// Handle a legacy config-space I/O write.
     pub fn io_write(&mut self, port: u16, data: &[u8]) -> bool {
         if (0xcf8..=0xcff).contains(&port) {
-            if std::env::var_os("RHETSIM_X86_DEBUG").is_some() {
+            let debug = std::env::var_os("RHETSIM_X86_DEBUG").is_some();
+            if debug {
                 eprintln!("pci io_write port={port:#x} data={data:02x?}");
             }
             let mut value = 0u32;
@@ -421,7 +465,15 @@ impl PciHost {
                     let mask = !(0xffu32 << shift);
                     self.config_address = (self.config_address & mask) | (value << shift);
                 }
+                if debug {
+                    eprintln!("  config_address -> {:#010x}", self.config_address);
+                }
             } else if let Some((bus, device, function, register)) = self.decode_address() {
+                if debug {
+                    eprintln!(
+                        "  write {bus:02x}:{device:02x}.{function} reg={register:#x} value={value:#010x}"
+                    );
+                }
                 if let Some(dev) = self.device((bus, device, function)) {
                     dev.config_write(register + (port as usize - 0xcfc), data.len(), value);
                 }
@@ -480,6 +532,19 @@ impl PciHost {
 struct HostBridge {
     bdf: (u8, u8, u8),
     config: PciConfig,
+}
+
+/// ICH9 LPC bridge at 00:1f.0 (Q35 platform).
+///
+/// Firmware such as OVMF reads the ACPI PM base from PMBASE (config 0x40)
+/// while bringing up the platform; with no LPC device the read returns
+/// 0xffffffff and the firmware computes an invalid port and spins.
+fn x86_lpc_config() -> PciConfig {
+    let mut config = PciConfig::new(0x8086, 0x2918, 0x02, 0x0006_0100, 0);
+    config.data_mut()[0x0e] = 0x80; // multifunction device
+    config.data_mut()[0x40..0x42].copy_from_slice(&0x0600u16.to_le_bytes());
+    config.data_mut()[0x44] = 0x10; // ACPI_CNTL: ACPI enable
+    config
 }
 
 impl PciFunction for HostBridge {
@@ -654,13 +719,13 @@ mod tests {
     fn bar64_sizing_and_assignment() {
         let mut config = PciConfig::new_64(0x1af4, 0x1042, 1, 0x010000, 0x4000);
         config.write(0x10, 4, 0xffff_ffff);
-        assert_eq!(config.read(0x10, 4), 0xffff_c004);
+        assert_eq!(config.read(0x10, 4), 0xffff_c00c);
         config.write(0x14, 4, 0xffff_ffff);
         assert_eq!(config.read(0x14, 4), 0);
         config.write(0x10, 4, 0x8000_0000);
         config.write(0x14, 4, 0x0000_0001);
         assert_eq!(config.bar0_base(), 0x1_8000_0000);
-        assert_eq!(config.read(0x10, 4) & 0xf, 0x4);
+        assert_eq!(config.read(0x10, 4) & 0xf, 0xc);
     }
 
     #[test]
