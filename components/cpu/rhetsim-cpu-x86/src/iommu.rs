@@ -3,6 +3,7 @@
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::GuestMem;
 use rhetsim_virtio::{VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub const VIRTIO_F_ACCESS_PLATFORM: u64 = 1 << 33;
@@ -12,6 +13,21 @@ const VIRTIO_IOMMU_S_OK: u8 = 0x00;
 const VIRTIO_IOMMU_S_UNSUPP: u8 = 0x02;
 const VIRTIO_IOMMU_S_INVAL: u8 = 0x04;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+
+fn iommu_debug() -> bool {
+    std::env::var_os("RHETSIM_IOMMU_DEBUG").is_some()
+}
+
+/// VIOT endpoint ID for a PCI function.
+///
+/// The ACPI VIOT PCI range numbers endpoints as `endpoint_start +
+/// ((bus - range_start_bus) << 8) + device << 3 + function`; this matches the
+/// IDs Linux derives from the table.
+pub(crate) fn viot_endpoint(bdf: (u8, u8, u8), range_start_bus: u8) -> u32 {
+    let bus_offset = u32::from(bdf.0.wrapping_sub(range_start_bus));
+    let devfn = (u32::from(bdf.1) << 3) | u32::from(bdf.2);
+    (bus_offset << 8) | devfn
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Mapping {
@@ -23,12 +39,28 @@ struct Mapping {
 
 pub struct IovaMap {
     mappings: Mutex<Vec<Mapping>>,
+    /// Endpoint ID (from the VIOT table) to the domain the guest attached it
+    /// to. Each device behind the IOMMU uses its own endpoint.
+    endpoints: Mutex<HashMap<u32, u32>>,
 }
 
 impl IovaMap {
     pub fn new() -> Self {
         Self {
             mappings: Mutex::new(Vec::new()),
+            endpoints: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn attach(&self, endpoint: u32, domain: u32) {
+        if let Ok(mut endpoints) = self.endpoints.lock() {
+            endpoints.insert(endpoint, domain);
+        }
+    }
+
+    fn detach(&self, endpoint: u32) {
+        if let Ok(mut endpoints) = self.endpoints.lock() {
+            endpoints.remove(&endpoint);
         }
     }
 
@@ -82,8 +114,31 @@ impl IovaMap {
         if let Ok(mut mappings) = self.mappings.lock() {
             mappings.clear();
         }
+        if let Ok(mut endpoints) = self.endpoints.lock() {
+            endpoints.clear();
+        }
     }
 
+    /// Translate an IOVA for the domain the endpoint is attached to.
+    pub fn translate_endpoint(&self, endpoint: u32, addr: u64, len: u64) -> Option<u64> {
+        let domain = *self.endpoints.lock().ok()?.get(&endpoint)?;
+        self.translate_domain(domain, addr, len)
+    }
+
+    /// Translate an IOVA in a specific domain.
+    pub fn translate_domain(&self, domain: u32, addr: u64, len: u64) -> Option<u64> {
+        let end = addr.checked_add(len)?;
+        let mappings = self.mappings.lock().ok()?;
+        mappings.iter().find_map(|mapping| {
+            if mapping.domain == domain && addr >= mapping.virt_start && end <= mapping.virt_end {
+                Some(mapping.phys_start + (addr - mapping.virt_start))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Translate an IOVA without a domain filter (single-device users).
     pub fn translate(&self, addr: u64, len: u64) -> Option<u64> {
         let end = addr.checked_add(len)?;
         let mappings = self.mappings.lock().ok()?;
@@ -100,18 +155,45 @@ impl IovaMap {
 pub struct IovaGuestMem {
     mem: Arc<dyn GuestMem>,
     map: Arc<IovaMap>,
+    /// VIOT endpoint ID; when set, translation is limited to its domain.
+    endpoint: Option<u32>,
 }
 
 impl IovaGuestMem {
     pub fn new(mem: Arc<dyn GuestMem>, map: Arc<IovaMap>) -> Self {
-        Self { mem, map }
+        Self {
+            mem,
+            map,
+            endpoint: None,
+        }
+    }
+
+    pub fn with_endpoint(mem: Arc<dyn GuestMem>, map: Arc<IovaMap>, endpoint: u32) -> Self {
+        Self {
+            mem,
+            map,
+            endpoint: Some(endpoint),
+        }
+    }
+
+    fn translate(&self, addr: u64, len: u64) -> Option<u64> {
+        let translated = match self.endpoint {
+            Some(endpoint) => self.map.translate_endpoint(endpoint, addr, len),
+            None => self.map.translate(addr, len),
+        };
+        if translated.is_none() && iommu_debug() {
+            eprintln!(
+                "iommu: no translation for endpoint {:?} addr {addr:#x} len {len:#x}",
+                self.endpoint
+            );
+        }
+        translated
     }
 }
 
 impl GuestMem for IovaGuestMem {
     fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
         let gpa = self
-            .map
             .translate(addr, len as u64)
             .ok_or(OmniError::AddressNotMapped(addr))?;
         self.mem.read_guest(gpa, len)
@@ -119,7 +201,6 @@ impl GuestMem for IovaGuestMem {
 
     fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
         let gpa = self
-            .map
             .translate(addr, data.len() as u64)
             .ok_or(OmniError::AddressNotMapped(addr))?;
         self.mem.write_guest(gpa, data)
@@ -163,12 +244,23 @@ impl VirtioIommu {
                 if total_len < 24 || request.len() < 12 {
                     return VIRTIO_IOMMU_S_INVAL;
                 }
+                let domain = u32::from_le_bytes(request[4..8].try_into().unwrap());
+                let endpoint = u32::from_le_bytes(request[8..12].try_into().unwrap());
+                if iommu_debug() {
+                    eprintln!("iommu: attach endpoint {endpoint} domain {domain}");
+                }
+                self.map.attach(endpoint, domain);
             }
             0x02 => {
                 // DETACH: same layout as ATTACH.
                 if total_len < 24 || request.len() < 12 {
                     return VIRTIO_IOMMU_S_INVAL;
                 }
+                let endpoint = u32::from_le_bytes(request[8..12].try_into().unwrap());
+                if iommu_debug() {
+                    eprintln!("iommu: detach endpoint {endpoint}");
+                }
+                self.map.detach(endpoint);
             }
             0x03 => {
                 // MAP: head(4) domain(4) virt_start(8) virt_end(8)
@@ -181,6 +273,11 @@ impl VirtioIommu {
                 let virt_end_inclusive = u64::from_le_bytes(request[16..24].try_into().unwrap());
                 let phys_start = u64::from_le_bytes(request[24..32].try_into().unwrap());
                 let virt_end = virt_end_inclusive.saturating_add(1);
+                if iommu_debug() {
+                    eprintln!(
+                        "iommu: map domain {domain} virt {virt_start:#x}..{virt_end:#x} phys {phys_start:#x}"
+                    );
+                }
                 self.map.add(domain, virt_start, virt_end, phys_start);
             }
             0x04 => {
@@ -355,6 +452,47 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_attach_limits_translation_to_its_domain() {
+        let map = IovaMap::new();
+        map.attach(0, 7);
+        map.attach(1, 9);
+        map.add(7, 0x1000, 0x2000, 0x7000);
+        map.add(9, 0x1000, 0x2000, 0x9000);
+        assert_eq!(map.translate_endpoint(0, 0x1000, 1), Some(0x7000));
+        assert_eq!(map.translate_endpoint(1, 0x1000, 1), Some(0x9000));
+        assert_eq!(map.translate_endpoint(2, 0x1000, 1), None);
+        map.detach(0);
+        assert_eq!(map.translate_endpoint(0, 0x1000, 1), None);
+    }
+
+    #[test]
+    fn attach_request_records_endpoint_domain() {
+        let mut bytes = vec![0u8; 0x200];
+        bytes[0x100] = 0x01;
+        bytes[0x104..0x108].copy_from_slice(&7u32.to_le_bytes());
+        bytes[0x108..0x10c].copy_from_slice(&0u32.to_le_bytes());
+        let mem = RwMem(Mutex::new(bytes));
+        let map = Arc::new(IovaMap::new());
+        let mut device = VirtioIommu::new(Arc::clone(&map));
+        let chain = [
+            VirtioDesc {
+                addr: 0x100,
+                len: 20,
+                flags: 1,
+            },
+            VirtioDesc {
+                addr: 0x114,
+                len: 4,
+                flags: VIRTQ_DESC_F_WRITE,
+            },
+        ];
+        assert_eq!(device.handle(0, &chain, &mem).unwrap(), Some(4));
+        assert_eq!(mem.0.lock().unwrap()[0x114], VIRTIO_IOMMU_S_OK);
+        map.add(7, 0x1000, 0x2000, 0x7000);
+        assert_eq!(map.translate_endpoint(0, 0x1000, 1), Some(0x7000));
+    }
+
+    #[test]
     fn iova_guest_mem_translates_and_rejects_unmapped() {
         let mut bytes = vec![0u8; 0x8000];
         bytes[0x7000] = 0x42;
@@ -367,5 +505,12 @@ mod tests {
         assert_eq!(mem.read_guest(0x1800, 1).unwrap(), vec![0x43]);
         assert!(mem.read_guest(0x2000, 1).is_err());
         assert!(mem.read_guest(0x1fff, 2).is_err());
+    }
+
+    #[test]
+    fn viot_endpoint_ids_follow_bus_and_devfn() {
+        assert_eq!(viot_endpoint((3, 0, 0), 3), 0);
+        assert_eq!(viot_endpoint((4, 0, 0), 3), 256);
+        assert_eq!(viot_endpoint((3, 1, 2), 3), 10);
     }
 }

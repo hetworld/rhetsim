@@ -117,6 +117,7 @@ fn create_bzimage(
         || riscv_soc_virtio_inner;
     let riscv_soc_iommu =
         config_bool(&desc.config, &["riscv_soc_iommu"]).unwrap_or(false) || riscv_soc_vdpa;
+    let virtio_iommu = config_bool(&desc.config, &["virtio_iommu"]).unwrap_or(false);
     let inner_os = config_str(&desc.config, &["riscv_soc_inner_os"]);
     let inner_uart_log = config_str(&desc.config, &["riscv_soc_inner_uart_log"]);
     let inner_uart_input = config_str(&desc.config, &["riscv_soc_inner_uart_input"]);
@@ -157,6 +158,18 @@ fn create_bzimage(
             desc.id
         ));
     }
+    if virtio_iommu && riscv_soc_iommu {
+        return Err(format!(
+            "x86 CPU '{}': virtio_iommu and riscv_soc_iommu are mutually exclusive",
+            desc.id
+        ));
+    }
+    if virtio_iommu && !acpi {
+        return Err(format!(
+            "x86 CPU '{}': virtio_iommu requires acpi = true",
+            desc.id
+        ));
+    }
 
     let bzimage =
         BzImage::parse(image).map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
@@ -170,6 +183,14 @@ fn create_bzimage(
     let viot_iommu_bdf = if riscv_soc_iommu {
         Some(
             cpu.add_virtio_iommu()
+                .map_err(|error| format!("x86 CPU '{}': virtio-iommu: {error}", desc.id))?,
+        )
+    } else if virtio_iommu {
+        // Attach the boot disks first: the firmware does not drive the
+        // IOMMU, so they must stay outside the VIOT range.
+        attach_virtio_disks(&mut cpu, desc, manifest_dir)?;
+        Some(
+            cpu.add_virtio_iommu_for_virtio()
                 .map_err(|error| format!("x86 CPU '{}': virtio-iommu: {error}", desc.id))?,
         )
     } else {
@@ -188,7 +209,11 @@ fn create_bzimage(
         )
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
 
-    attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
+    if virtio_iommu {
+        attach_virtio_rest(&mut cpu, desc)?;
+    } else {
+        attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
+    }
     if let Some(path) = inner_uart_input {
         cpu.set_riscv_inner_uart_input(Some(resolve(manifest_dir, path)));
     }
@@ -251,8 +276,11 @@ fn create_bzimage(
     Ok(Box::new(cpu))
 }
 
-/// Attach the virtio devices shared by bzImage and firmware boots.
-fn attach_virtio_devices(
+/// Attach the virtio block disks and apply the I/O exit budget.
+///
+/// Disks are attached before any virtio-iommu so firmware boots (which do not
+/// drive the IOMMU) keep the boot disk outside the VIOT range.
+fn attach_virtio_disks(
     cpu: &mut KvmCpu,
     desc: &UnitDesc,
     manifest_dir: &Path,
@@ -271,6 +299,11 @@ fn attach_virtio_devices(
                 .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
         }
     }
+    Ok(())
+}
+
+/// Attach the virtio console, RNG and network devices.
+fn attach_virtio_rest(cpu: &mut KvmCpu, desc: &UnitDesc) -> Result<(), String> {
     if config_bool(&desc.config, &["virtio_console"]).unwrap_or(false) {
         cpu.add_virtio_console()
             .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
@@ -304,6 +337,16 @@ fn attach_virtio_devices(
     Ok(())
 }
 
+/// Attach the virtio devices shared by bzImage and firmware boots.
+fn attach_virtio_devices(
+    cpu: &mut KvmCpu,
+    desc: &UnitDesc,
+    manifest_dir: &Path,
+) -> Result<(), String> {
+    attach_virtio_disks(cpu, desc, manifest_dir)?;
+    attach_virtio_rest(cpu, desc)
+}
+
 /// Build a VM that starts at the x86 reset vector with a firmware flash image.
 fn create_firmware(
     desc: &UnitDesc,
@@ -328,9 +371,22 @@ fn create_firmware(
             path.display()
         )
     })?;
+    let virtio_iommu = config_bool(&desc.config, &["virtio_iommu"]).unwrap_or(false);
     let mut cpu = KvmCpu::new_with_irqchip_firmware(&desc.id, memory, vcpus, &firmware)
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
-    attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
+    if virtio_iommu {
+        // The boot disk must stay outside the IOMMU: OVMF does not drive it.
+        attach_virtio_disks(&mut cpu, desc, manifest_dir)?;
+        let bdf = cpu
+            .add_virtio_iommu_for_virtio()
+            .map_err(|error| format!("x86 CPU '{}': virtio-iommu: {error}", desc.id))?;
+        // Republish the fw_cfg ACPI tables now that the VIOT entry has a BDF.
+        cpu.enable_fw_cfg(vcpus, Some(bdf))
+            .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+        attach_virtio_rest(&mut cpu, desc)?;
+    } else {
+        attach_virtio_devices(&mut cpu, desc, manifest_dir)?;
+    }
     let console = config_bool(&desc.config, &["console"]).unwrap_or(true);
     cpu.set_console(console);
     if console {

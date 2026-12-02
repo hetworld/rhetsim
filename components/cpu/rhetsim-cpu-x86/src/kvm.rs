@@ -21,7 +21,7 @@
 
 use crate::console::ConsoleFilter;
 use crate::fwcfg::FwCfg;
-use crate::iommu::{IovaGuestMem, IovaMap, VirtioIommu, VIRTIO_F_ACCESS_PLATFORM};
+use crate::iommu::{viot_endpoint, IovaGuestMem, IovaMap, VirtioIommu, VIRTIO_F_ACCESS_PLATFORM};
 use crate::uart::Serial8250;
 use kvm_bindings::{
     kvm_msi, kvm_msr_entry, kvm_pit_config, kvm_segment, kvm_userspace_memory_region, Msrs,
@@ -777,6 +777,10 @@ pub struct KvmCpu {
     pci: Arc<Mutex<PciHost>>,
     /// Shared IOVA map when a virtio-iommu function is attached.
     iommu_map: Option<Arc<IovaMap>>,
+    /// Route subsequently attached virtio devices through the IOMMU.
+    iommu_wraps_virtio: bool,
+    /// First bus covered by the VIOT PCI range (the IOMMU bus plus one).
+    viot_start_bus: u8,
     /// FIFO for host keyboard input to the inner SoC UART.
     riscv_inner_uart_input: Option<PathBuf>,
     /// Host-side RX kick state for socket/TAP net backends.
@@ -974,7 +978,7 @@ impl KvmCpu {
     ) -> OmniResult<Self> {
         let mut cpu = Self::new_inner(id, memory_size, CpuMode::Real16, true, vcpu_count)?;
         cpu.load_firmware(firmware)?;
-        cpu.enable_fw_cfg(vcpu_count)?;
+        cpu.enable_fw_cfg(vcpu_count, None)?;
         Ok(cpu)
     }
 
@@ -983,8 +987,12 @@ impl KvmCpu {
     /// OVMF downloads `etc/table-loader` and `etc/acpi/tables`, patches the
     /// relative pointers/checksums and installs the tables, giving Linux the
     /// FADT/DSDT/MADT/MCFG that describe poweroff, reset, SMP and PCIe.
-    pub fn enable_fw_cfg(&mut self, cpu_count: usize) -> OmniResult<()> {
-        let acpi = crate::acpi::firmware_acpi(cpu_count)?;
+    pub fn enable_fw_cfg(
+        &mut self,
+        cpu_count: usize,
+        viot_iommu_bdf: Option<u16>,
+    ) -> OmniResult<()> {
+        let acpi = crate::acpi::firmware_acpi(cpu_count, viot_iommu_bdf)?;
         let mut fw_cfg = self
             .fw_cfg
             .lock()
@@ -1097,6 +1105,8 @@ impl KvmCpu {
             bus: None,
             pci: Arc::new(Mutex::new(PciHost::new())),
             iommu_map: None,
+            iommu_wraps_virtio: false,
+            viot_start_bus: 0,
             riscv_inner_uart_input: None,
             rx: Arc::new(RxKickerState::new()),
             irqchip,
@@ -1231,7 +1241,20 @@ impl KvmCpu {
         device.set_interrupt_line(ROOT_PORT_GSI_BASE.wrapping_add(bdf.0 - 1));
         bus.add_device(Box::new(device))?;
         self.iommu_map = Some(map);
+        self.viot_start_bus = bdf.0.wrapping_add(1);
         Ok((u16::from(bdf.0) << 8) | (u16::from(bdf.1) << 3) | u16::from(bdf.2))
+    }
+
+    /// Attach a virtio-iommu and route subsequently attached virtio devices
+    /// through it.
+    ///
+    /// Boot disks must be attached first: firmware such as OVMF does not drive
+    /// the IOMMU, so they stay outside the VIOT range. The next virtio
+    /// function gets the first bus covered by the VIOT table.
+    pub fn add_virtio_iommu_for_virtio(&mut self) -> OmniResult<u16> {
+        let bdf = self.add_virtio_iommu()?;
+        self.iommu_wraps_virtio = true;
+        Ok(bdf)
     }
 
     /// Route host keyboard input from `path` (a FIFO) to the inner UART.
@@ -1358,7 +1381,7 @@ impl KvmCpu {
     }
 
     fn attach_virtio(&mut self, backend: Box<dyn VirtioBackend>) -> OmniResult<()> {
-        let mem: Arc<dyn GuestMem> = self.mem.clone();
+        let mut backend = backend;
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
         });
@@ -1366,6 +1389,22 @@ impl KvmCpu {
         let bdf = bus.next_bdf().ok_or_else(|| {
             OmniError::InvalidConfig("no free PCIe root port for virtio endpoint".into())
         })?;
+        let mem: Arc<dyn GuestMem> = if self.iommu_wraps_virtio {
+            match &self.iommu_map {
+                Some(map) => {
+                    backend = Box::new(AccessPlatformBackend { inner: backend });
+                    let endpoint = viot_endpoint(bdf, self.viot_start_bus);
+                    Arc::new(IovaGuestMem::with_endpoint(
+                        self.mem.clone(),
+                        Arc::clone(map),
+                        endpoint,
+                    ))
+                }
+                None => self.mem.clone(),
+            }
+        } else {
+            self.mem.clone()
+        };
         let mut device = VirtioPci::new(bdf, backend, mem, msi);
         // A root port's function index maps 1:1 to its secondary bus; the
         // DSDT routes that function's INTA to ROOT_PORT_GSI_BASE + function.

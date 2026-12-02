@@ -196,7 +196,10 @@ fn xsdt_entry(table: &mut [u8], index: usize, address: u64) {
 }
 
 fn viot(iommu_bdf: u16) -> Vec<u8> {
-    // VIOT: a PCI range covering buses 2-15 plus the virtio-iommu PCI node.
+    // VIOT: a PCI range covering the buses after the IOMMU's own bus, plus
+    // the virtio-iommu PCI node. The IOMMU and devices attached before it
+    // (boot disks) must stay outside its scope.
+    let start_bus = (iommu_bdf >> 8).wrapping_add(1);
     let mut table = table_header(b"VIOT", 0, 88);
     put_u16(&mut table, 36, 2); // node_count
     put_u16(&mut table, 38, 48); // node_offset
@@ -207,7 +210,7 @@ fn viot(iommu_bdf: u16) -> Vec<u8> {
     put_u32(&mut table, 52, 0); // endpoint_start
     put_u16(&mut table, 56, 0); // segment_start
     put_u16(&mut table, 58, 0); // segment_end
-    put_u16(&mut table, 60, 0x0200); // BDF start: bus 2
+    put_u16(&mut table, 60, start_bus << 8); // BDF start
     put_u16(&mut table, 62, 0x0fff); // BDF end: bus 15, all dev/fn
     put_u16(&mut table, 64, 72); // output IOMMU node offset
 
@@ -358,8 +361,12 @@ fn loader_add_checksum(
 /// then recomputes the table checksums. OVMF installs every AddPointer target
 /// that looks like an ACPI table, so the XSDT entries and the FADT's X_DSDT
 /// drive installation. RSDT/XSDT themselves are rebuilt by the ACPI table
-/// protocol.
-pub(crate) fn firmware_acpi(cpu_count: usize) -> OmniResult<FirmwareAcpi> {
+/// protocol. A VIOT table is added when `viot_iommu_bdf` names a
+/// virtio-iommu function.
+pub(crate) fn firmware_acpi(
+    cpu_count: usize,
+    viot_iommu_bdf: Option<u16>,
+) -> OmniResult<FirmwareAcpi> {
     if cpu_count == 0 || cpu_count > 256 {
         return Err(OmniError::InvalidConfig(format!(
             "invalid ACPI CPU count {cpu_count}"
@@ -369,19 +376,28 @@ pub(crate) fn firmware_acpi(cpu_count: usize) -> OmniResult<FirmwareAcpi> {
     let mut madt = madt(cpu_count);
     let mut mcfg = mcfg();
     let mut dsdt = dsdt();
+    let mut viot_table = viot_iommu_bdf.map(viot);
     // The loader computes the checksums after patching pointers.
     madt[9] = 0;
     mcfg[9] = 0;
     dsdt[9] = 0;
+    if let Some(table) = viot_table.as_mut() {
+        table[9] = 0;
+    }
     let mut fadt = fadt(0, 0);
     fadt[9] = 0;
 
     let align4 = |value: usize| (value + 3) & !3;
-    let xsdt_len = 36 + 8 * 4;
+    let entry_count = if viot_table.is_some() { 5 } else { 4 };
+    let xsdt_len = 36 + 8 * entry_count;
     let fadt_off = align4(xsdt_len);
     let madt_off = align4(fadt_off + fadt.len());
     let mcfg_off = align4(madt_off + madt.len());
     let dsdt_off = align4(mcfg_off + mcfg.len());
+    let viot_off = viot_table.as_ref().map(|_| align4(dsdt_off + dsdt.len()));
+    let tables_len = viot_off.map_or(dsdt_off + dsdt.len(), |offset| {
+        offset + viot_table.as_ref().map_or(0, Vec::len)
+    });
     put_u64(&mut fadt, 0x8c, dsdt_off as u64); // X_DSDT (relative to the blob)
 
     let mut xsdt = table_header(b"XSDT", 1, xsdt_len);
@@ -389,28 +405,38 @@ pub(crate) fn firmware_acpi(cpu_count: usize) -> OmniResult<FirmwareAcpi> {
     xsdt_entry(&mut xsdt, 1, madt_off as u64);
     xsdt_entry(&mut xsdt, 2, dsdt_off as u64);
     xsdt_entry(&mut xsdt, 3, mcfg_off as u64);
+    if let Some(offset) = viot_off {
+        xsdt_entry(&mut xsdt, 4, offset as u64);
+    }
     xsdt[9] = 0;
 
-    let mut tables = vec![0u8; dsdt_off + dsdt.len()];
+    let mut tables = vec![0u8; tables_len];
     tables[..xsdt.len()].copy_from_slice(&xsdt);
     tables[fadt_off..fadt_off + fadt.len()].copy_from_slice(&fadt);
     tables[madt_off..madt_off + madt.len()].copy_from_slice(&madt);
     tables[mcfg_off..mcfg_off + mcfg.len()].copy_from_slice(&mcfg);
     tables[dsdt_off..dsdt_off + dsdt.len()].copy_from_slice(&dsdt);
+    if let (Some(offset), Some(table)) = (viot_off, viot_table.as_ref()) {
+        tables[offset..offset + table.len()].copy_from_slice(table);
+    }
 
     let file = "etc/acpi/tables";
     let mut loader = Vec::new();
     loader.extend_from_slice(&loader_allocate(file, 0x1000, LOADER_ALLOC_HIGH));
-    for index in 0..4 {
+    for index in 0..entry_count {
         loader.extend_from_slice(&loader_add_pointer(file, file, (36 + index * 8) as u32, 8));
     }
     loader.extend_from_slice(&loader_add_pointer(file, file, (fadt_off + 0x8c) as u32, 8));
-    for (offset, length) in [
+    let mut checksums = vec![
         (fadt_off, fadt.len()),
         (madt_off, madt.len()),
         (mcfg_off, mcfg.len()),
         (dsdt_off, dsdt.len()),
-    ] {
+    ];
+    if let (Some(offset), Some(table)) = (viot_off, viot_table.as_ref()) {
+        checksums.push((offset, table.len()));
+    }
+    for (offset, length) in checksums {
         loader.extend_from_slice(&loader_add_checksum(
             file,
             (offset + 9) as u32,
@@ -458,5 +484,35 @@ mod tests {
         assert_eq!(u16_at(&table, 74), 16);
         assert_eq!(u16_at(&table, 76), 0);
         assert_eq!(u16_at(&table, 78), 0x0100);
+    }
+
+    #[test]
+    fn viot_range_starts_after_the_iommu_bus() {
+        let table = viot(0x0200);
+        assert_eq!(u16_at(&table, 60), 0x0300);
+        assert_eq!(u16_at(&table, 62), 0x0fff);
+    }
+
+    #[test]
+    fn firmware_acpi_adds_viot_when_requested() {
+        let acpi = firmware_acpi(1, Some(0x0200)).expect("firmware ACPI");
+        assert_eq!(u32_at(&acpi.tables, 4), 36 + 8 * 5);
+        let offset = {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&acpi.tables[36 + 8 * 4..36 + 8 * 5]);
+            u64::from_le_bytes(bytes) as usize
+        };
+        assert_eq!(&acpi.tables[offset..offset + 4], b"VIOT");
+        assert_eq!(acpi.tables[offset + 9], 0); // loader fills the checksum
+                                                // 1 Allocate + 5 XSDT pointers + 1 X_DSDT pointer + 5 checksums.
+        assert_eq!(acpi.loader.len(), 12 * LOADER_ENTRY_SIZE);
+        let pointers = (0..12)
+            .filter(|index| {
+                let start = index * LOADER_ENTRY_SIZE;
+                u32::from_le_bytes(acpi.loader[start..start + 4].try_into().unwrap())
+                    == LOADER_ADD_POINTER
+            })
+            .count();
+        assert_eq!(pointers, 6);
     }
 }
