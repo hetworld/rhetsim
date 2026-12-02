@@ -367,12 +367,13 @@ impl VirtioPci {
             self.assert_intx();
             return;
         }
-        let index = if vector == VIRTIO_MSI_NO_VECTOR {
-            0
-        } else {
-            vector as usize
-        };
-        let entry = match self.msix_table.get(index) {
+        if vector == VIRTIO_MSI_NO_VECTOR {
+            // The driver did not request an interrupt for this queue (for
+            // example the virtio-iommu request queue is polled). Do not fall
+            // back to vector 0: that is the config vector.
+            return;
+        }
+        let entry = match self.msix_table.get(vector as usize) {
             Some(entry) => *entry,
             None => return,
         };
