@@ -2288,6 +2288,10 @@ impl Unit for KvmCpu {
         self.reset_hart()
     }
 
+    fn reset_requested(&self) -> bool {
+        KvmCpu::reset_requested(self)
+    }
+
     fn execution_backend(&mut self) -> Option<&mut dyn ExecutionBackend> {
         Some(self)
     }

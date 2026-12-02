@@ -217,6 +217,7 @@ fn print_usage() {
     eprintln!("  config.payload       Flat image or Linux bzImage (alias: config.kernel)");
     eprintln!("  config.firmware      Firmware flash image (OVMF.fd) at the 4 GiB reset vector");
     eprintln!("  config.max_exits     KVM exit guard (0 disables it; default: 1000000)");
+    eprintln!("  --max-reboots <n>    Rebuild the platform on guest ACPI reset (default: 0)");
     eprintln!("  config.vcpus         vCPUs for bzImage/firmware boot (1-64, default: 1)");
     eprintln!("  config.initrd        Initrd path for bzImage boot");
     eprintln!("  config.cmdline       Kernel command line (alias: config.append)");
@@ -335,43 +336,69 @@ fn main() {
         },
     );
 
-    let exec_units = match build_platform(&manifest, manifest_dir) {
-        Ok(r) => r,
-        Err(e) => {
-            error!(target: "cli", "Error building platform: {e}");
-            std::process::exit(1);
+    let max_reboots = parse_opt(&args, "--max-reboots", 0);
+    let mut reboots = 0u64;
+    loop {
+        let exec_units = match build_platform(&manifest, manifest_dir) {
+            Ok(r) => r,
+            Err(e) => {
+                error!(target: "cli", "Error building platform: {e}");
+                std::process::exit(1);
+            }
+        };
+
+        if exec_units.is_empty() {
+            info!(target: "sched", "No executable units found. Nothing to simulate.");
+            return;
         }
-    };
 
-    if exec_units.is_empty() {
-        info!(target: "sched", "No executable units found. Nothing to simulate.");
-        return;
-    }
-
-    let mut scheduler = Scheduler::new(quantum);
-    for (id, kind, unit_arc) in &exec_units {
-        scheduler.add_unit(Arc::clone(unit_arc));
-        info!(target: "sched", "  [exec] {id} ({kind})");
-    }
-
-    info!(
-        target: "sched",
-        "Running simulation for {} ns (quantum={}ns, {} executable units)",
-        run_time,
-        quantum,
-        exec_units.len()
-    );
-
-    match scheduler.run_default(run_time) {
-        Ok(stats) => {
-            info!(target: "sched", "Simulation complete:");
-            info!(target: "sched", "  Quanta executed: {}", stats.quanta_executed);
-            info!(target: "sched", "  Total ns elapsed: {}", stats.total_ns_elapsed);
+        let mut scheduler = Scheduler::new(quantum);
+        for (id, kind, unit_arc) in &exec_units {
+            scheduler.add_unit(Arc::clone(unit_arc));
+            info!(target: "sched", "  [exec] {id} ({kind})");
         }
-        Err(e) => {
-            error!(target: "sched", "Simulation error: {e}");
-            std::process::exit(1);
+
+        info!(
+            target: "sched",
+            "Running simulation for {} ns (quantum={}ns, {} executable units)",
+            run_time,
+            quantum,
+            exec_units.len()
+        );
+
+        match scheduler.run_default(run_time) {
+            Ok(stats) => {
+                info!(target: "sched", "Simulation complete:");
+                info!(target: "sched", "  Quanta executed: {}", stats.quanta_executed);
+                info!(target: "sched", "  Total ns elapsed: {}", stats.total_ns_elapsed);
+            }
+            Err(e) => {
+                error!(target: "sched", "Simulation error: {e}");
+                std::process::exit(1);
+            }
         }
+
+        let reset = exec_units.iter().any(|(_, _, unit)| {
+            unit.lock()
+                .map(|unit| unit.reset_requested())
+                .unwrap_or(false)
+        });
+        if !reset {
+            break;
+        }
+        if reboots >= max_reboots {
+            warn!(
+                target: "sched",
+                "guest reset requested but --max-reboots ({max_reboots}) is exhausted"
+            );
+            break;
+        }
+        reboots += 1;
+        info!(
+            target: "sched",
+            "guest reset: rebooting ({reboots}/{max_reboots})"
+        );
+        drop(scheduler);
     }
 }
 
