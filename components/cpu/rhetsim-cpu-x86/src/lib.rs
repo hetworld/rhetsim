@@ -5,6 +5,8 @@ mod acpi;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 pub mod bzimage;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+mod console;
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 mod fwcfg;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 mod iommu;
@@ -12,6 +14,8 @@ mod iommu;
 mod kvm;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 mod uart;
+#[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+pub use console::ConsoleFilter;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 pub use kvm::{
     long_mode_reserved_start, CpuMode, KvmCpu, COM1_PORT, GDT_ADDR, GDT_SIZE,

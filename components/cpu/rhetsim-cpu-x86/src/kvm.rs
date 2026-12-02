@@ -19,6 +19,7 @@
 //! The real-mode entry point matches where an x86 boot loader starts, so the
 //! same lifecycle can grow into the Linux bzImage boot path later.
 
+use crate::console::ConsoleFilter;
 use crate::fwcfg::FwCfg;
 use crate::iommu::{IovaGuestMem, IovaMap, VirtioIommu, VIRTIO_F_ACCESS_PLATFORM};
 use crate::uart::Serial8250;
@@ -758,6 +759,8 @@ pub struct KvmCpu {
     fw_cfg: Arc<Mutex<FwCfg>>,
     /// Bytes already mirrored to stdout by the console mode.
     console_written: usize,
+    /// Drops terminal resize requests emitted by firmware from the mirror.
+    console_filter: ConsoleFilter,
     max_exits: u64,
     /// Host stdin feeds the COM1 receive path (firmware console).
     serial_input: bool,
@@ -1084,6 +1087,7 @@ impl KvmCpu {
             cmos: Arc::new(Mutex::new(Cmos::new(memory_size))),
             fw_cfg: Arc::new(Mutex::new(FwCfg::new())),
             console_written: 0,
+            console_filter: ConsoleFilter::new(),
             max_exits: MAX_EXITS,
             serial_input: false,
             debug_io: std::env::var_os("RHETSIM_X86_DEBUG").is_some(),
@@ -1531,6 +1535,7 @@ impl KvmCpu {
         self.budget_debt_ns = 0;
         self.uart()?.reset();
         self.console_written = 0;
+        self.console_filter = ConsoleFilter::new();
         self.acpi_enabled.store(false, Ordering::Relaxed);
         self.pm_start = Instant::now();
         if self.firmware_mem.is_some() {
@@ -2121,6 +2126,7 @@ impl KvmCpu {
         self.budget_debt_ns = 0;
         self.uart()?.reset();
         self.console_written = 0;
+        self.console_filter = ConsoleFilter::new();
         self.acpi_enabled.store(false, Ordering::Relaxed);
         self.pm_start = Instant::now();
         Ok(())
@@ -2289,8 +2295,9 @@ impl KvmCpu {
         };
         let output = uart.output();
         if output.len() > self.console_written {
+            let filtered = self.console_filter.filter(&output[self.console_written..]);
             let mut stdout = std::io::stdout();
-            let _ = stdout.write_all(&output[self.console_written..]);
+            let _ = stdout.write_all(&filtered);
             let _ = stdout.flush();
             self.console_written = output.len();
         }
@@ -2369,14 +2376,18 @@ impl ExecutionBackend for KvmCpu {
             let slice_ns = self.budget_debt_ns.min(MAX_SLICE_NS);
             self.budget_debt_ns -= slice_ns;
             let console = self.console;
-            self.run_smp(Duration::from_nanos(slice_ns), &mut |chunk| {
+            let mut filter = std::mem::take(&mut self.console_filter);
+            let result = self.run_smp(Duration::from_nanos(slice_ns), &mut |chunk| {
                 if console {
+                    let filtered = filter.filter(chunk);
                     let mut stdout = std::io::stdout();
-                    let _ = stdout.write_all(chunk);
+                    let _ = stdout.write_all(&filtered);
                     let _ = stdout.flush();
                 }
                 true
-            })?;
+            });
+            self.console_filter = filter;
+            result?;
             return Ok(budget_ns);
         }
         // KVM executes in real time; the virtual-time budget is advisory for

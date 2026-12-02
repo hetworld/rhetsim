@@ -8,7 +8,7 @@
 
 use crate::quick::QuickConfig;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
-use rhetsim_cpu_x86::{CpuMode, InnerOsBundle, KvmCpu, NetBackendKind, COM1_PORT};
+use rhetsim_cpu_x86::{ConsoleFilter, CpuMode, InnerOsBundle, KvmCpu, NetBackendKind, COM1_PORT};
 use rhetsim_virtio_console::{spawn_stdin, ConsoleInput};
 use std::io::Write as IoWrite;
 use std::path::PathBuf;
@@ -457,11 +457,13 @@ fn build_bzimage_cpu(
 fn stream_output(cpu: &mut KvmCpu, sink: &mut dyn IoWrite) -> Result<bool, String> {
     cpu.set_stop_io_port(COM1_PORT);
     let mut written = 0usize;
+    let mut filter = ConsoleFilter::new();
     loop {
         let result = cpu.run();
         let output = cpu.output();
         if output.len() > written {
-            sink.write_all(&output[written..])
+            let filtered = filter.filter(&output[written..]);
+            sink.write_all(&filtered)
                 .map_err(|error| format!("write UART output: {error}"))?;
             sink.flush()
                 .map_err(|error| format!("flush UART output: {error}"))?;
@@ -489,14 +491,15 @@ fn stream_output_smp(
 ) -> Result<bool, String> {
     let seconds = crate::parse_opt(args, "--boot-timeout", 120).max(1);
     let mut write_error = None;
-    let result = cpu.run_smp(Duration::from_secs(seconds), &mut |chunk| match sink
-        .write_all(chunk)
-        .and_then(|()| sink.flush())
-    {
-        Ok(()) => true,
-        Err(error) => {
-            write_error = Some(format!("write UART output: {error}"));
-            false
+    let mut filter = ConsoleFilter::new();
+    let result = cpu.run_smp(Duration::from_secs(seconds), &mut |chunk| {
+        let filtered = filter.filter(chunk);
+        match sink.write_all(&filtered).and_then(|()| sink.flush()) {
+            Ok(()) => true,
+            Err(error) => {
+                write_error = Some(format!("write UART output: {error}"));
+                false
+            }
         }
     });
     if let Some(error) = write_error {
@@ -513,13 +516,15 @@ fn stream_output_smp(
 }
 
 fn write_output(args: &[String], output: &[u8]) -> Result<(), String> {
+    let mut filter = ConsoleFilter::new();
+    let filtered = filter.filter(output);
     if let Some(path) = crate::parse_str_opt(args, "--uart-log") {
-        std::fs::write(&path, output)
+        std::fs::write(&path, &filtered)
             .map_err(|error| format!("write UART log '{path}': {error}"))?;
     } else {
         let mut stdout = std::io::stdout();
         stdout
-            .write_all(output)
+            .write_all(&filtered)
             .map_err(|error| format!("write stdout: {error}"))?;
         stdout
             .flush()
