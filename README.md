@@ -279,7 +279,7 @@ rhetsim/
 │   ├── rhetsim-core/        # L1+L2: traits and abstractions, zero business deps
 │   ├── rhetsim-manifest/    # L3: declarative platform description and realizer
 │   ├── rhetsim-runtime/     # Scheduler, UnitThread, SimClock, BootSequencer
-│   ├── rhetsim-platform/    # Platform presets, DTB builder and validation
+│   ├── rhetsim-dtb/         # DTB builder from platform manifests
 │   ├── rhetsim-fdt/         # FDT tree, DTS printer and /chosen patcher
 │   ├── rhetsim-tcg/         # TCG engine: frontend/backend traits, TB cache, Cranelift RISC-V/ARM frontends
 │   └── rhetsim-compat/      # L4: QEMU CLI parser and QMP server

@@ -1,5 +1,10 @@
-//! Platform-level helpers built on the manifest and FDT crates.
+//! DTB construction from platform manifests.
+//!
+//! The generic FDT parser/serializer lives in `rhetsim-fdt`; this crate maps a
+//! loaded [`rhetsim_manifest::Manifest`] to the device tree a machine boots.
 
-pub mod dtb;
+mod builder;
 
-pub use dtb::{CpuProfileSource, DtbBuilder, DtbError, DtbOptions, RiscvProfileSource};
+pub use builder::{
+    read_dtb, CpuProfileSource, DtbBuilder, DtbError, DtbOptions, RiscvProfileSource,
+};

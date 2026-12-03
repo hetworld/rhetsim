@@ -631,6 +631,7 @@ dependencies = [
  "rhetsim-cpu-mock",
  "rhetsim-cpu-riscv",
  "rhetsim-cpu-x86",
+ "rhetsim-dtb",
  "rhetsim-fdt",
  "rhetsim-intc-clint",
  "rhetsim-intc-gicv3",
@@ -643,7 +644,6 @@ dependencies = [
  "rhetsim-mem-gddr",
  "rhetsim-mem-sram",
  "rhetsim-misc-sifive-test",
- "rhetsim-platform",
  "rhetsim-runtime",
  "rhetsim-virtio",
  "rhetsim-virtio-blk",
@@ -734,6 +734,17 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "rhetsim-core",
+]
+
+[[package]]
+name = "rhetsim-dtb"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-cpu-riscv",
+ "rhetsim-fdt",
+ "rhetsim-manifest",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -830,17 +841,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhetsim-platform"
-version = "0.1.0"
-dependencies = [
- "rhetsim-cpu-riscv",
- "rhetsim-fdt",
- "rhetsim-manifest",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "rhetsim-runtime"
 version = "0.1.0"
 dependencies = [
@@ -860,6 +860,7 @@ dependencies = [
  "rhetsim-manifest",
  "rhetsim-mem-dram",
  "rhetsim-virtio",
+ "rhetsim-virtio-console",
  "tokio",
  "tracing",
  "tracing-subscriber",

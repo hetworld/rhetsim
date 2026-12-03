@@ -6,10 +6,10 @@
 //! user supplies one with `-dtb`.
 
 use rhetsim_cpu_riscv::RiscvCpuType;
+use rhetsim_dtb::{DtbBuilder, DtbOptions, RiscvProfileSource};
 use rhetsim_fdt::{ChosenPatch, Fdt};
 use rhetsim_manifest::dtb::count_cpu_nodes;
 use rhetsim_manifest::manifest::{BootDesc, BusDesc, Manifest, MemTargetDesc, UnitDesc};
-use rhetsim_platform::dtb::{DtbBuilder, DtbOptions, RiscvProfileSource};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
