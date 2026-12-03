@@ -256,12 +256,16 @@ remain pending.
 
 **Goal:** Dynamic binary translation pipeline + RTL verification bridge.
 
-**Prerequisite decision:** Whether the existing Cranelift JIT in `rhetsim-cpu-riscv` is upgraded in place or replaced by a custom TCG pipeline. The Cranelift JIT and opt-in MTTCG are the current production path; this phase covers the TCG IR pipeline and RTL bridge, which remain planned.
+**Prerequisite decision (resolved):** the existing Cranelift JIT moved into
+`rhetsim-tcg/src/frontends/riscv/` as the first TCG frontend; the Cranelift
+path and opt-in MTTCG remain the production execution path. The custom TCG IR
+pipeline, additional frontends and the RTL bridge remain planned.
 
 **Deliverables:**
-- `rhetsim-tcg`: IR implementation, basic optimizer passes, TB cache (skeleton exists)
+- `rhetsim-tcg`: Cranelift-based RISC-V frontend/JIT and TB cache (migrated);
+  custom IR implementation, optimizer passes and additional frontends planned
 - x86-64 host backend (JIT to host machine)
-- RISC-V / ARM frontend migration to TCG pipeline
+- ARM frontend and further RISC-V/ARM coverage on the TCG pipeline
 - RtlBackend interface + FPGA bridge driver
 - Mixed-precision co-simulation (functional + cycle-accurate)
 

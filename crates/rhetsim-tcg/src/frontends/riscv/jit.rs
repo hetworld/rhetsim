@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
-use crate::decode::{decode, decode_compressed, Instruction};
-use crate::fp;
-use crate::profile::RiscvCpuType;
+use super::decode::{decode, decode_compressed, Instruction};
+use super::fp;
+use super::profile::RiscvCpuType;
 
 const EXIT_ECALL: u64 = 1;
 const EXIT_TRAP: u64 = 2;
@@ -1751,7 +1751,7 @@ fn boxed_single_bits(builder: &mut FunctionBuilder, bits: Value) -> Value {
     let upper = builder.ins().ushr_imm_u(bits, 32);
     let boxed = builder.ins().icmp(IntCC::Equal, upper, mask);
     let low = builder.ins().band(bits, mask);
-    let canonical = builder.ins().iconst(I64, crate::fp::CANONICAL_F32 as i64);
+    let canonical = builder.ins().iconst(I64, super::fp::CANONICAL_F32 as i64);
     builder.ins().select(boxed, low, canonical)
 }
 
@@ -2122,13 +2122,13 @@ fn emit_fp_end(builder: &mut FunctionBuilder, ctx: &EmitCtx) {
 
 fn canonicalize_f32(builder: &mut FunctionBuilder, value: Value) -> Value {
     let nan = builder.ins().fcmp(FloatCC::Unordered, value, value);
-    let canonical = const_f32(builder, crate::fp::CANONICAL_F32);
+    let canonical = const_f32(builder, super::fp::CANONICAL_F32);
     builder.ins().select(nan, canonical, value)
 }
 
 fn canonicalize_f64(builder: &mut FunctionBuilder, value: Value) -> Value {
     let nan = builder.ins().fcmp(FloatCC::Unordered, value, value);
-    let canonical = const_f64(builder, crate::fp::CANONICAL_F64);
+    let canonical = const_f64(builder, super::fp::CANONICAL_F64);
     builder.ins().select(nan, canonical, value)
 }
 
@@ -2372,7 +2372,7 @@ fn emit_fp_op(
             let snan_a = emit_is_snan(builder, eff_a, is_double);
             let snan_b = emit_is_snan(builder, eff_b, is_double);
             let s_nan = builder.ins().bor(snan_a, snan_b);
-            let nv = builder.ins().iconst(I64, crate::fp::FFLAG_NV as i64);
+            let nv = builder.ins().iconst(I64, super::fp::FFLAG_NV as i64);
             or_fcsr_if(builder, ctx, s_nan, nv);
             let v = if is_double {
                 let a = f64_of(builder, a_bits);
@@ -2411,7 +2411,7 @@ fn emit_fp_op(
                 let nan_b = emit_is_nan(builder, eff_b, is_double);
                 builder.ins().bor(nan_a, nan_b)
             };
-            let nv = builder.ins().iconst(I64, crate::fp::FFLAG_NV as i64);
+            let nv = builder.ins().iconst(I64, super::fp::FFLAG_NV as i64);
             or_fcsr_if(builder, ctx, invalid, nv);
             let cc = match funct3 {
                 2 => FloatCC::Equal,

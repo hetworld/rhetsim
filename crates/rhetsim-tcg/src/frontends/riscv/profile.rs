@@ -180,11 +180,11 @@ const RHETSIM_IMAC_IMPLEMENTED: IsaExtensions = COMMON_IMPLEMENTED
     .union(IsaExtensions::SSTC)
     .union(IsaExtensions::C);
 
-// Test-only fixture: exercises the paths where C is absent (C gating, misa).
-#[cfg(test)]
+// Test fixture: exercises the paths where C is absent (C gating, misa).
+// Kept available outside `cfg(test)` because the CPU crate's tests use it
+// through the re-exported profile module.
 const RHETSIM_IMA_IMPLEMENTED: IsaExtensions = COMMON_IMPLEMENTED.union(IsaExtensions::SSTC);
 
-#[cfg(test)]
 const RHETSIM_IMA_PROFILE: CpuProfile = CpuProfile {
     name: "rhetsim-rv64ima",
     vendor: "RhetSim",
@@ -364,8 +364,8 @@ pub enum RiscvCpuType {
     THeadC908,
     /// T-Head C908 with the remaining XThead vendor extensions and Smepmp.
     THeadC908Full,
-    /// Test-only fixture without the C extension, used by gating tests.
-    #[cfg(test)]
+    /// Test fixture without the C extension, used by gating tests.
+    #[doc(hidden)]
     RhetSimRv64Ima,
 }
 
@@ -419,7 +419,6 @@ impl RiscvCpuType {
             Self::SiFiveU74 => &SIFIVE_U74_PROFILE,
             Self::THeadC908 => &THEAD_C908_PROFILE,
             Self::THeadC908Full => &THEAD_C908_FULL_PROFILE,
-            #[cfg(test)]
             Self::RhetSimRv64Ima => &RHETSIM_IMA_PROFILE,
         }
     }

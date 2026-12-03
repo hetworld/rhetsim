@@ -249,14 +249,16 @@ MTTCG 是功能执行路径，不是时序模型。
 
 **目标：** 动态二进制翻译管线 + RTL 验证桥。
 
-**前置决策：** 现有 `rhetsim-cpu-riscv` 的 Cranelift JIT 是保留升级还是被自研
-TCG 替换。Cranelift JIT 与可选 MTTCG 是当前生产路径；本阶段覆盖 TCG IR
-管线与 RTL 桥，仍为计划中。
+**前置决策（已确定）：** 现有 Cranelift JIT 已迁入
+`rhetsim-tcg/src/frontends/riscv/`，作为第一个 TCG 前端；Cranelift 路径与
+可选 MTTCG 仍是生产执行路径。自研 TCG IR 管线、更多前端和 RTL 桥仍按计划
+推进。
 
 **交付件：**
-- `rhetsim-tcg`：IR 实现、基础优化 pass、TB cache（骨架已存在）
+- `rhetsim-tcg`：Cranelift RISC-V 前端/JIT 与 TB cache（已迁入）；自研 IR、
+  优化 pass 和更多前端仍计划中
 - x86-64 Host Backend（JIT 到宿主机）
-- RISC-V / ARM 前端迁移到 TCG 管线
+- ARM 前端及其余 RISC-V/ARM 的 TCG 管线覆盖
 - RtlBackend 接口 + FPGA bridge driver
 - 混合精度协仿真（功能级 + 周期精确）
 

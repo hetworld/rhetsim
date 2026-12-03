@@ -2350,6 +2350,11 @@ TCG IR 是内部实现细节，不暴露给其他 crate
 移植自 QEMU TCG，但接口边界完全重新定义
 ```
 
+> 当前实现：基于 Cranelift 的 RISC-V 翻译器位于
+> `rhetsim-tcg/src/frontends/riscv/`（`jit.rs`、`decode.rs`、`profile.rs`、
+> `fp.rs`）。下面的 `TcgEngine`/`TcgFrontend` 是多架构目标接口；RISC-V
+> 前端早于通用 IR，后续会随该层实现逐步适配。
+
 ### 8.1  TcgEngine — TCG 引擎主接口
 
 ```rust
