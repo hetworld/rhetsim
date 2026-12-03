@@ -80,12 +80,13 @@ make CROSS_COMPILE=riscv64-linux-gnu- PLATFORM=generic FW_JUMP_ADDR=0x80200000
 cd -
 ```
 
-Build the Linux kernel (a minimal config is provided in the repo):
+Build the Linux kernel (the reference config is maintained by the
+rhetsim-dev-platform checkout at `env/configs/linux/rv64imac_defconfig`):
 
 ```bash
 git clone --depth 1 --branch v6.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git ../linux-6.1
 cd ../linux-6.1
-cp ../rhetsim/platforms/reference/embedded/linux-rv64imac.config .config
+cp /path/to/rhetsim-dev-platform/env/configs/linux/rv64imac_defconfig .config
 make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc)
 cd -
 ```
@@ -161,9 +162,9 @@ RISC-V CPU units select a profile with `cpu_type` in the platform manifest:
 Reference machines live under `platforms/reference/embedded/` (`riscv-virt`,
 `k230`, `visionfive2`) and `platforms/reference/server/`
 (`riscv-virt-advanced`); each machine directory keeps its SoC profile under
-`soc/`. `rhetsim-rv64-advanced` advertises F/D, but the provided
-`linux-rv64imac.config` sets `CONFIG_FPU=n`; enable FPU in the kernel and use an
-lp64d userland to run floating-point code.
+`soc/`. `rhetsim-rv64-advanced` advertises F/D, but the reference kernel
+config sets `CONFIG_FPU=n`; enable FPU in the kernel and use an lp64d userland
+to run floating-point code.
 
 **Layered topology**
 

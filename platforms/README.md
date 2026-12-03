@@ -26,7 +26,6 @@ reference/
 │   │   ├── board.toml
 │   │   └── soc/
 │   │       └── riscv-virt-u74.{toml,dts,dtb}
-│   └── linux-rv64imac.config  # shared kernel configuration
 ├── server/                    # server-class machines
 │   └── riscv-virt-advanced/
 │       ├── machine.toml
@@ -87,5 +86,5 @@ replacement at the same path:
 - `server/aarch64-virt.toml` was an unused standalone ARM manifest and was
   removed.
 - `platforms/reference/.gitkeep` was removed; the directory is populated.
-- `embedded/linux-rv64imac.config` keeps its path; it is a class-level shared
-  kernel configuration, not part of a machine.
+- `embedded/linux-rv64imac.config` was removed; the reference kernel config is
+  maintained by rhetsim-dev-platform at `env/configs/linux/rv64imac_defconfig`.

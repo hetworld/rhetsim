@@ -77,12 +77,13 @@ make CROSS_COMPILE=riscv64-linux-gnu- PLATFORM=generic FW_JUMP_ADDR=0x80200000
 cd -
 ```
 
-编译 Linux 内核（仓库内提供了最小化配置）：
+编译 Linux 内核（参考配置由 rhetsim-dev-platform 维护在
+`env/configs/linux/rv64imac_defconfig`）：
 
 ```bash
 git clone --depth 1 --branch v6.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git ../linux-6.1
 cd ../linux-6.1
-cp ../rhetsim/platforms/reference/embedded/linux-rv64imac.config .config
+cp /path/to/rhetsim-dev-platform/env/configs/linux/rv64imac_defconfig .config
 make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc)
 cd -
 ```
@@ -155,8 +156,8 @@ RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：
 参考机器位于 `platforms/reference/embedded/`（`riscv-virt`、`k230`、
 `visionfive2`）和 `platforms/reference/server/`（`riscv-virt-advanced`）；每个
 机器目录在 `soc/` 下保存对应的 SoC 配置档。
-`rhetsim-rv64-advanced` 声明了 F/D，但仓库提供的 `linux-rv64imac.config` 设置
-`CONFIG_FPU=n`；要运行浮点代码，需在内核中启用 FPU 并使用 lp64d 用户态。
+`rhetsim-rv64-advanced` 声明了 F/D，但参考内核配置设置 `CONFIG_FPU=n`；要运行
+浮点代码，需在内核中启用 FPU 并使用 lp64d 用户态。
 
 **分层拓扑**
 
