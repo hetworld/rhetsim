@@ -82,7 +82,7 @@ cd -
 ```bash
 git clone --depth 1 --branch v6.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git ../linux-6.1
 cd ../linux-6.1
-cp ../rhetsim/platforms/reference/server/linux-rv64imac.config .config
+cp ../rhetsim/platforms/reference/embedded/linux-rv64imac.config .config
 make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc)
 cd -
 ```
@@ -153,26 +153,30 @@ RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：
 | `thead-c908-full` | C908 + Smepmp + XThead 厂商扩展 | 玄铁 C908 完整档 |
 
 每个档的参考平台位于
-`platforms/reference/server/riscv-virt-*.{toml,dts,dtb}`。
+`platforms/reference/embedded/riscv-virt-*.{toml,dts,dtb}`；server 类的
+`riscv-virt-advanced` 位于 `platforms/reference/server/`。
 `rhetsim-rv64-advanced` 声明了 F/D，但仓库提供的 `linux-rv64imac.config` 设置
 `CONFIG_FPU=n`；要运行浮点代码，需在内核中启用 FPU 并使用 lp64d 用户态。
 
 **分层拓扑**
 
-扁平 manifest 继续可用，machine 文件也可以组合 SoC 层和 board 层：
+扁平 manifest 继续可用，machine 目录也可以组合 board（board 内含 SoC）和
+启动描述：
 
 ```toml
+# topology/riscv-virt/machine.toml
 name = "riscv-virt"
-soc = "../soc/riscv-virt-soc.toml"
-board = "../board/riscv-virt-board.toml"
+board = "board.toml"
 
 [boot]
-dtb = "../../riscv-virt.dtb"
+dtb = "../../embedded/riscv-virt.dtb"
 ```
 
-加载器把两层合并成同一个扁平 manifest，并校验重复 ID、悬空总线引用、地址重叠、
-SoC CPU 配置档以及 DTB 的 `riscv,isa`。参考组合（`riscv-virt`、`advanced`、
-`k230`、`visionfive2`）位于 `platforms/reference/server/topology/`。
+`board.toml` 通过 `soc = "soc.toml"` 指定它包含的 SoC；加载器把 machine、
+board、SoC 三层合并成同一个扁平 manifest，并校验重复 ID、悬空总线引用、地址
+重叠、SoC CPU 配置档以及 DTB 的 `riscv,isa`。参考组合（`riscv-virt`、`advanced`、
+`k230`、`visionfive2`）位于 `platforms/reference/topology/<machine>/`，每个
+machine 有自己的 board。
 
 **异构 RISC-V PCIe endpoint**
 

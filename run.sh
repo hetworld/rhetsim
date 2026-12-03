@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-MANIFEST="${SCRIPT_DIR}/platforms/reference/server/riscv-virt.toml"
+MANIFEST="${SCRIPT_DIR}/platforms/reference/embedded/riscv-virt.toml"
 BIN="${SCRIPT_DIR}/target/release/rhetsim-cli"
 
 FIRMWARE="${RHETSIM_FIRMWARE:-${SCRIPT_DIR}/../opensbi/build/platform/generic/firmware/fw_jump.bin}"

@@ -1992,23 +1992,28 @@ component still consume one `Manifest`. A layered composition is an authoring
 format that is resolved into that flat Manifest at load time.
 
 ```toml
-# machine/riscv-virt.machine.toml
+# topology/riscv-virt/machine.toml
 name = "riscv-virt"
-soc = "../soc/riscv-virt-soc.toml"
-board = "../board/riscv-virt-board.toml"
+board = "board.toml"
 
 [boot]
-dtb = "../../riscv-virt.dtb"
+dtb = "../../embedded/riscv-virt.dtb"
 ```
 
-- **SoC** (`soc/*.toml`) — chip-level units (CPU cores, CLINT, PLIC), the
+- **SoC** (`soc.toml`) — chip-level units (CPU cores, CLINT, PLIC), the
   chip-side address map and the CPU profile/ISA declaration.
-- **Board** (`board/*.toml`) — DRAM, external devices and the board-side
-  address windows. It may declare a board `dts`.
-- **Machine** (`machine/*.toml`) — selects one SoC and one board and owns
-  firmware, kernel, initrd, DTB and bootargs.
+- **Board** (`board.toml`) — DRAM, external devices and the board-side
+  address windows. It names the SoC it contains (`soc = "soc.toml"`) and may
+  declare a board `dts`.
+- **Machine** (`machine.toml`) — selects one board and owns firmware, kernel,
+  initrd, DTB and bootargs.
 
-Both layers may contribute units and buses. A bus with the same `id` in both
+The semantic hierarchy is machine ⊃ board ⊃ soc: the machine names its board,
+and the board names its SoC. An older two-layer machine may name the SoC
+directly (`soc = ...` in the machine file); naming it in both places is an
+error.
+
+The board and SoC layers may contribute units and buses. A bus with the same `id` in both
 layers is merged: initiators/participants are unioned, targets/connections are
 concatenated, and fields that must agree (the PCIe root complex, the
 interconnect addressing mode) are checked.
@@ -2025,11 +2030,11 @@ The loader validates the merged manifest:
 5. The ISA declared by the SoC matches `riscv,isa` in the machine's DTB (or the
    board DTS when no DTB is present); the `g` and `b` aliases are expanded.
 
-Flat manifests skip rules 4–5 and keep working unchanged. Reference
-compositions live in `platforms/reference/server/topology/`: `riscv-virt`
-composes the reference SoC with the virt board, `advanced` composes the
-complete standard SoC with it, `k230` composes the T-Head C908 SoC with the
-same board, and `visionfive2` composes the SiFive U74 SoC with it.
+Flat manifests skip rules 4–5 and keep working unchanged. Reference machines
+live in `platforms/reference/topology/<machine>/`: `riscv-virt`,
+`riscv-virt-advanced`, `k230` and `visionfive2`. Each has its own board and
+SoC; built-in boards are deliberately not shared, while reuse across machines
+remains a user-side configuration choice.
 
 ## 4  rhetsim-runtime — Runtime and Scheduling Layer
 

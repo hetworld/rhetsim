@@ -25,7 +25,7 @@ fn opensbi_trace() {
         .parent()
         .unwrap()
         .join("opensbi/build/platform/generic/firmware/fw_jump.bin");
-    let dtb_path = workspace.join("platforms/reference/server/riscv-virt.dtb");
+    let dtb_path = workspace.join("platforms/reference/embedded/riscv-virt.dtb");
 
     let fw_data = match std::fs::read(&fw_path) {
         Ok(d) => d,

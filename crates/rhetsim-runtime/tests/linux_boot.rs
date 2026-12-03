@@ -45,7 +45,7 @@ fn linux_boot() {
         .parent()
         .unwrap()
         .join("linux-6.1/arch/riscv/boot/Image");
-    let dtb_path = workspace.join("platforms/reference/server/riscv-virt.dtb");
+    let dtb_path = workspace.join("platforms/reference/embedded/riscv-virt.dtb");
 
     let fw_data = match std::fs::read(&fw_path) {
         Ok(d) => d,

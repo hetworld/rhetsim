@@ -2,8 +2,7 @@
 # reference virt board. The kernel still needs CONFIG_FPU=y and an lp64d
 # userland before floating-point code can run.
 name = "riscv-virt-advanced"
-soc = "../soc/advanced-soc.toml"
-board = "../board/riscv-virt-board.toml"
+board = "board.toml"
 
 [boot]
-dtb = "../../riscv-virt-advanced.dtb"
+dtb = "../../server/riscv-virt-advanced.dtb"

@@ -2,8 +2,14 @@ use rhetsim_fdt::{ChosenPatch, Fdt};
 use std::path::{Path, PathBuf};
 
 fn reference(name: &str) -> PathBuf {
+    let dir = if name == "riscv-virt-advanced.dtb" {
+        "server"
+    } else {
+        "embedded"
+    };
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../platforms/reference/server")
+        .join("../../platforms/reference")
+        .join(dir)
         .join(name)
 }
 

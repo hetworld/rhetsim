@@ -85,7 +85,7 @@ Build the Linux kernel (a minimal config is provided in the repo):
 ```bash
 git clone --depth 1 --branch v6.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git ../linux-6.1
 cd ../linux-6.1
-cp ../rhetsim/platforms/reference/server/linux-rv64imac.config .config
+cp ../rhetsim/platforms/reference/embedded/linux-rv64imac.config .config
 make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- -j$(nproc)
 cd -
 ```
@@ -159,30 +159,32 @@ RISC-V CPU units select a profile with `cpu_type` in the platform manifest:
 | `thead-c908-full` | C908 + Smepmp + XThead vendor extensions | T-Head C908 full |
 
 Reference platforms for every profile live in
-`platforms/reference/server/riscv-virt-*.{toml,dts,dtb}`.
+`platforms/reference/embedded/riscv-virt-*.{toml,dts,dtb}`; the server-class
+`riscv-virt-advanced` lives in `platforms/reference/server/`.
 `rhetsim-rv64-advanced` advertises F/D, but the provided
 `linux-rv64imac.config` sets `CONFIG_FPU=n`; enable FPU in the kernel and use an
 lp64d userland to run floating-point code.
 
 **Layered topology**
 
-Flat manifests keep working, and a machine file can instead compose a SoC layer
-with a board layer:
+Flat manifests keep working, and a machine directory can instead compose a
+board (which contains its SoC) with a boot description:
 
 ```toml
+# topology/riscv-virt/machine.toml
 name = "riscv-virt"
-soc = "../soc/riscv-virt-soc.toml"
-board = "../board/riscv-virt-board.toml"
+board = "board.toml"
 
 [boot]
-dtb = "../../riscv-virt.dtb"
+dtb = "../../embedded/riscv-virt.dtb"
 ```
 
-The loader merges both layers into the same flat manifest and validates
-duplicate ids, dangling bus references, overlapping memory maps, the SoC CPU
-profile and the DTB `riscv,isa` string. Reference compositions (`riscv-virt`,
-`advanced`, `k230`, `visionfive2`) live in
-`platforms/reference/server/topology/`.
+`board.toml` names the SoC it contains (`soc = "soc.toml"`); the loader merges
+machine, board and SoC into the same flat manifest and validates duplicate ids,
+dangling bus references, overlapping memory maps, the SoC CPU profile and the
+DTB `riscv,isa` string. Reference machines (`riscv-virt`,
+`riscv-virt-advanced`, `k230`, `visionfive2`) live in
+`platforms/reference/topology/<machine>/`; each has its own board.
 
 **Heterogeneous RISC-V PCIe endpoint**
 

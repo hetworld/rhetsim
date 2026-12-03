@@ -1,7 +1,7 @@
 # Board layer: DRAM, external devices and the board-side address windows.
-# The reference virt board is SoC-agnostic: the machine picks the DTB that
-# matches its SoC profile, so this layer declares no board DTS of its own.
-name = "riscv-virt-board"
+# Each reference board is tied to its machine/SoC; it names its SoC below.
+name = "k230-board"
+soc = "soc.toml"
 
 [[units]]
 id   = "dram0"

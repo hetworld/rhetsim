@@ -1991,22 +1991,26 @@ static SCHEMA_JSON: &str = r#"{
 `Manifest`。分层组合只是一种编写格式，在加载时解析成该扁平 Manifest。
 
 ```toml
-# machine/riscv-virt.machine.toml
+# topology/riscv-virt/machine.toml
 name = "riscv-virt"
-soc = "../soc/riscv-virt-soc.toml"
-board = "../board/riscv-virt-board.toml"
+board = "board.toml"
 
 [boot]
-dtb = "../../riscv-virt.dtb"
+dtb = "../../embedded/riscv-virt.dtb"
 ```
 
-- **SoC**（`soc/*.toml`）— 芯片级单元（CPU 核、CLINT、PLIC）、芯片侧地址映射，
+- **SoC**（`soc.toml`）— 芯片级单元（CPU 核、CLINT、PLIC）、芯片侧地址映射，
   以及 CPU 配置档/ISA 声明。
-- **Board**（`board/*.toml`）— DRAM、外部设备和板级地址窗口；可选声明板级 `dts`。
-- **Machine**（`machine/*.toml`）— 选择一个 SoC 和一个 board，并持有 firmware、
-  kernel、initrd、DTB 和 bootargs。
+- **Board**（`board.toml`）— DRAM、外部设备和板级地址窗口；通过
+  `soc = "soc.toml"` 指定它包含的 SoC，可选声明板级 `dts`。
+- **Machine**（`machine.toml`）— 选择一块 board，并持有 firmware、kernel、
+  initrd、DTB 和 bootargs。
 
-两层都可以贡献 units 和 buses。两层中 `id` 相同的 bus 会合并：initiators/
+语义层级是 machine ⊃ board ⊃ soc：machine 指定 board，board 指定 SoC。兼容
+旧的二层写法：machine 可以直接 `soc = ...`；同时在 machine 和 board 指定 SoC
+会报错。
+
+board 和 SoC 层都可以贡献 units 和 buses。两层中 `id` 相同的 bus 会合并：initiators/
 participants 取并集，targets/connections 依次追加；必须一致的字（PCIe root
 complex、interconnect 地址模式）会做校验。
 
@@ -2021,10 +2025,10 @@ complex、interconnect 地址模式）会做校验。
 5. SoC 声明的 ISA 与 machine 的 DTB 中 `riscv,isa` 一致（没有 DTB 时退回
    board DTS）；`g`、`b` 别名会展开。
 
-扁平 Manifest 跳过第 4、5 条，保持完全兼容。参考组合位于
-`platforms/reference/server/topology/`：`riscv-virt` 组合参考 SoC 与 virt
-board，`advanced` 组合完整标准 SoC 与同一 board，`k230` 组合玄铁 C908 SoC
-与同一 board，`visionfive2` 组合 SiFive U74 SoC 与同一 board。
+扁平 Manifest 跳过第 4、5 条，保持完全兼容。参考 machine 位于
+`platforms/reference/topology/<machine>/`：`riscv-virt`、
+`riscv-virt-advanced`、`k230`、`visionfive2`。每个 machine 有自己的 board 和
+SoC；内置 board 刻意不共享，跨 machine 复用属于用户侧配置选择。
 
 ## 7  rhetsim-runtime — 运行时与调度层
 

@@ -10,11 +10,11 @@ fn repo_root() -> PathBuf {
 }
 
 fn reference(name: &str) -> PathBuf {
-    repo_root().join("platforms/reference/server").join(name)
+    repo_root().join("platforms/reference").join(name)
 }
 
 fn topology(name: &str) -> PathBuf {
-    reference("topology/machine").join(name)
+    reference("topology").join(name).join("machine.toml")
 }
 
 fn unit_signature(unit: &rhetsim_manifest::UnitDesc) -> String {
@@ -71,29 +71,31 @@ fn all_reference_manifests_still_load() {
 
 #[test]
 fn flat_profile_manifests_use_their_profile_dtb() {
-    for entry in std::fs::read_dir(reference("")).expect("reference dir") {
-        let path = entry.expect("entry").path();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("toml")
-            || !name.starts_with("riscv-virt")
-        {
-            continue;
+    for class in ["embedded", "server"] {
+        for entry in std::fs::read_dir(reference(class)).expect("reference dir") {
+            let path = entry.expect("entry").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("toml")
+                || !name.starts_with("riscv-virt")
+            {
+                continue;
+            }
+            let manifest =
+                load_from_file(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let dtb = manifest
+                .boot
+                .dtb
+                .unwrap_or_else(|| panic!("{}: no boot.dtb", path.display()));
+            assert_eq!(
+                Path::new(&dtb).file_stem(),
+                path.file_stem(),
+                "{} should boot its own DTB, not {dtb}",
+                path.display()
+            );
         }
-        let manifest =
-            load_from_file(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let dtb = manifest
-            .boot
-            .dtb
-            .unwrap_or_else(|| panic!("{}: no boot.dtb", path.display()));
-        assert_eq!(
-            Path::new(&dtb).file_stem(),
-            path.file_stem(),
-            "{} should boot its own DTB, not {dtb}",
-            path.display()
-        );
     }
 }
 
@@ -102,14 +104,17 @@ fn manifest_files(dir: &Path) -> Vec<PathBuf> {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
         let path = entry.expect("dir entry").path();
         if path.is_dir() {
-            // Layer fragments are not standalone manifests; machines are
-            // reached through topology/machine.
-            if path.ends_with("topology/soc") || path.ends_with("topology/board") {
-                continue;
-            }
             files.extend(manifest_files(&path));
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
-            files.push(path);
+            // board.toml / soc.toml are layer fragments, not manifests;
+            // machine.toml and the flat class manifests are loadable.
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if name != "board.toml" && name != "soc.toml" {
+                files.push(path);
+            }
         }
     }
     files
@@ -117,8 +122,8 @@ fn manifest_files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn layered_riscv_virt_matches_flat_fixture() {
-    let flat = load_from_file(&reference("riscv-virt.toml")).expect("load flat");
-    let layered = load_from_file(&topology("riscv-virt.machine.toml")).expect("load layered");
+    let flat = load_from_file(&reference("embedded/riscv-virt.toml")).expect("load flat");
+    let layered = load_from_file(&topology("riscv-virt")).expect("load layered");
 
     assert_eq!(flat.name, layered.name);
     assert_eq!(unit_map(&flat), unit_map(&layered));
@@ -131,8 +136,8 @@ fn layered_riscv_virt_matches_flat_fixture() {
 
 #[test]
 fn layered_advanced_matches_flat_fixture() {
-    let flat = load_from_file(&reference("riscv-virt-advanced.toml")).expect("load flat");
-    let layered = load_from_file(&topology("advanced.machine.toml")).expect("load layered");
+    let flat = load_from_file(&reference("server/riscv-virt-advanced.toml")).expect("load flat");
+    let layered = load_from_file(&topology("riscv-virt-advanced")).expect("load layered");
 
     assert_eq!(flat.name, layered.name);
     assert_eq!(unit_map(&flat), unit_map(&layered));
@@ -146,9 +151,9 @@ fn layered_advanced_matches_flat_fixture() {
 #[test]
 fn named_soc_compositions_load() {
     for (machine, profile) in [
-        ("advanced.machine.toml", "rhetsim-rv64-advanced"),
-        ("k230.machine.toml", "thead-c908"),
-        ("visionfive2.machine.toml", "sifive-u74"),
+        ("riscv-virt-advanced", "rhetsim-rv64-advanced"),
+        ("k230", "thead-c908"),
+        ("visionfive2", "sifive-u74"),
     ] {
         let (manifest, report) = load_from_file_with_report(&topology(machine))
             .unwrap_or_else(|e| panic!("{machine}: {e}"));
@@ -185,7 +190,7 @@ fn named_soc_compositions_load() {
 #[test]
 fn layered_manifest_rejects_isa_mismatch() {
     let dir = temp_dir("isa-mismatch");
-    let dtb = reference("riscv-virt.dtb");
+    let dtb = reference("embedded/riscv-virt.dtb");
     write_layer_fixture(
         &dir,
         // The DTB advertises rv64imac, so this declaration must fail.
@@ -206,7 +211,7 @@ fn layered_manifest_rejects_isa_mismatch() {
 #[test]
 fn layered_manifest_rejects_cpu_profile_mismatch() {
     let dir = temp_dir("profile-mismatch");
-    let dtb = reference("riscv-virt.dtb");
+    let dtb = reference("embedded/riscv-virt.dtb");
     write_layer_fixture(&dir, "rv64imac", "sifive-u74", "rhetsim-rv64imac", &dtb);
 
     let error = load_from_file(&dir.join("machine.toml")).expect_err("profile mismatch");

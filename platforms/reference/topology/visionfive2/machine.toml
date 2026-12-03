@@ -2,8 +2,7 @@
 # The simulator reuses the virt device map; JH7110-specific board devices and a
 # JH7110 DTS are not modelled yet.
 name = "visionfive2"
-soc = "../soc/visionfive2-soc.toml"
-board = "../board/riscv-virt-board.toml"
+board = "board.toml"
 
 [boot]
-dtb = "../../riscv-virt-u74.dtb"
+dtb = "../../embedded/riscv-virt-u74.dtb"

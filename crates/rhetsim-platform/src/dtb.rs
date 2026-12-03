@@ -576,8 +576,14 @@ mod tests {
     use std::path::PathBuf;
 
     fn reference(name: &str) -> PathBuf {
+        let dir = if name.starts_with("riscv-virt-advanced") {
+            "server"
+        } else {
+            "embedded"
+        };
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../platforms/reference/server")
+            .join("../../platforms/reference")
+            .join(dir)
             .join(name)
     }
 

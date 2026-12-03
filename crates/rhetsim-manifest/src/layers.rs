@@ -1,9 +1,13 @@
 //! SoC / Board / Machine composition.
 //!
-//! A layered machine file names one SoC layer and one board layer. The loader
-//! merges the two layers and the machine's boot description into the same flat
-//! [`Manifest`] the rest of the simulator already consumes: there are no
+//! A machine names one board; the board names the SoC it contains. The loader
+//! merges the three layers and the machine's boot description into the same
+//! flat [`Manifest`] the rest of the simulator already consumes: there are no
 //! runtime topology objects, and a flat manifest keeps working unchanged.
+//!
+//! A machine may also name the SoC directly (`soc = ...` in the machine file)
+//! for older two-layer compositions; naming a SoC in both the machine and the
+//! board is an error.
 //!
 //! Layer files use the flat schema minus `[boot]`; the machine owns firmware,
 //! kernel, initrd, DTB and bootargs. SoC and board layers may both contribute
@@ -16,12 +20,14 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// A machine composes one SoC and one board and owns the boot assets.
+/// A machine composes one board (which contains its SoC) and owns the boot
+/// assets. Older two-layer machines may name the SoC directly instead.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineDef {
     pub name: String,
-    pub soc: PathBuf,
+    #[serde(default)]
+    pub soc: Option<PathBuf>,
     pub board: PathBuf,
     #[serde(default)]
     pub boot: BootDesc,
@@ -32,6 +38,9 @@ pub struct MachineDef {
 #[serde(deny_unknown_fields)]
 pub struct LayerDef {
     pub name: String,
+    /// SoC contained by this board layer (relative to the board file).
+    #[serde(default)]
+    pub soc: Option<PathBuf>,
     /// ISA string the layer expects the board DTB to advertise.
     #[serde(default)]
     pub isa: Option<String>,
@@ -77,10 +86,26 @@ pub fn load_layered(path: &Path) -> OmniResult<ResolvedLayers> {
         .map_err(|e| OmniError::InvalidConfig(format!("{}: {e}", path.display())))?;
 
     let base_dir = parent_dir(path);
-    let soc_path = resolve(&base_dir, &machine.soc);
     let board_path = resolve(&base_dir, &machine.board);
-    let soc = load_layer(&soc_path)?;
     let board = load_layer(&board_path)?;
+    let board_dir = parent_dir(&board_path);
+    let soc_path = match (&machine.soc, &board.soc) {
+        (Some(path), None) => resolve(&base_dir, path),
+        (None, Some(path)) => resolve(&board_dir, path),
+        (Some(_), Some(_)) => {
+            return Err(OmniError::InvalidConfig(format!(
+                "{}: the machine and its board both name a SoC; keep one",
+                path.display()
+            )))
+        }
+        (None, None) => {
+            return Err(OmniError::InvalidConfig(format!(
+                "{}: neither the machine nor its board names a SoC",
+                path.display()
+            )))
+        }
+    };
+    let soc = load_layer(&soc_path)?;
 
     let isa = merged_declaration("isa", &soc.isa, &board.isa)?;
     let cpu_profile = merged_declaration("cpu_profile", &soc.cpu_profile, &board.cpu_profile)?;
@@ -94,7 +119,7 @@ pub fn load_layered(path: &Path) -> OmniResult<ResolvedLayers> {
         isa,
         cpu_profile,
         base_dir,
-        board_dir: parent_dir(&board_path),
+        board_dir,
     })
 }
 
