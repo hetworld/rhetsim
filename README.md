@@ -289,12 +289,13 @@ rhetsim/
 │   ├── memory/              # DRAM, SRAM, GDDR
 │   ├── bus/                 # PCIe host bridge / ECAM
 │   ├── io/                  # UART, DMA, Mailbox
-│   ├── virtio/              # virtio transport and virtio-blk
-│   ├── char/ net/ storage/  # virtio-console, virtio-rng, virtio-net, disk images
+│   ├── virtio/              # virtio transport
+│   ├── char/ net/ storage/  # virtio-console/rng, virtio-net/blk, disk images
+│   ├── cache/ misc/         # cache model, SiFive test finisher
 │   └── accel/               # GPGPU, DPU, heterogeneous RISC-V SoC
-├── platforms/                # Pre-built platform profiles (TOML/JSON)
+├── platforms/                # Reference machines (embedded/server/hetero)
 ├── tools/                   # rhetsim-cli, rhetsim-dbg (GDB stub)
-├── tests/                   # Integration and system tests (16 scenarios)
+├── tests/                   # Integration tests and fixtures
 └── docs/                    # Technical documentation
 ```
 

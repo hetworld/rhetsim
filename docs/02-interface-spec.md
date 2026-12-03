@@ -3111,7 +3111,7 @@ rhetsim/
 │   │       ├── engine.rs           # TcgEngine<F,B>
 │   │       ├── frontend.rs         # TcgFrontend trait / CpuState trait
 │   │       ├── host_backend.rs     # TcgHostBackend trait
-│   │       ├── ir.rs               # TcgIrBlock / TcgOp
+│   │       ├── ir.rs               # TcgBlock / CompiledBlock
 │   │       ├── optimizer.rs        # constant folding / dead code elimination
 │   │       ├── tb_cache.rs         # TbCache
 │   │       ├── frontends/

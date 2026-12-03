@@ -281,12 +281,13 @@ rhetsim/
 │   ├── memory/              # DRAM、SRAM、GDDR
 │   ├── bus/                 # PCIe host bridge / ECAM
 │   ├── io/                  # UART、DMA、Mailbox
-│   ├── virtio/              # virtio 传输层与 virtio-blk
-│   ├── char/ net/ storage/  # virtio-console、virtio-rng、virtio-net、磁盘镜像
+│   ├── virtio/              # virtio 传输层
+│   ├── char/ net/ storage/  # virtio-console/rng、virtio-net/blk、磁盘镜像
+│   ├── cache/ misc/         # 缓存模型、SiFive test finisher
 │   └── accel/               # GPGPU、DPU、异构 RISC-V SoC
-├── platforms/                # 预置平台 Profile（TOML/JSON）
+├── platforms/                # 参考机器（embedded/server/hetero）
 ├── tools/                   # rhetsim-cli、rhetsim-dbg（GDB stub）
-├── tests/                   # 集成与系统测试（16 个场景）
+├── tests/                   # 集成测试与 fixtures
 └── docs/                    # 技术文档
 ```
 
