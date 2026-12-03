@@ -1,6 +1,6 @@
 //! Generate Rust UAPI constants from the guest-driver C header.
 //!
-//! `software/hetero/guest/hetero_uapi.h` is the canonical ABI definition.
+//! `uapi/hetero_uapi.h` is the canonical ABI definition.
 //! The device model only needs the numeric `#define` values, so parse those
 //! (including simple references to other defines) and emit typed Rust
 //! constants into `OUT_DIR`. Struct layouts and ioctls stay in the header.
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let header = manifest.join("../../../software/hetero/guest/hetero_uapi.h");
+    let header = manifest.join("uapi/hetero_uapi.h");
     println!("cargo:rerun-if-changed={}", header.display());
 
     let source = fs::read_to_string(&header)
@@ -31,7 +31,7 @@ fn main() {
     let mut names: Vec<_> = resolved.keys().cloned().collect();
     names.sort();
     let mut output = String::new();
-    output.push_str("// @generated from software/hetero/guest/hetero_uapi.h; do not edit.\n");
+    output.push_str("// @generated from uapi/hetero_uapi.h; do not edit.\n");
     for name in names {
         let value = resolved[&name];
         writeln!(output, "pub const {name}: u64 = {value:#x};").unwrap();
