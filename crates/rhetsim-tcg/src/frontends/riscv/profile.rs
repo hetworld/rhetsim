@@ -365,7 +365,6 @@ pub enum RiscvCpuType {
     /// T-Head C908 with the remaining XThead vendor extensions and Smepmp.
     THeadC908Full,
     /// Test fixture without the C extension, used by gating tests.
-    #[doc(hidden)]
     RhetSimRv64Ima,
 }
 

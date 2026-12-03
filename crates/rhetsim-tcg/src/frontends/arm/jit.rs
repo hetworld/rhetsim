@@ -91,11 +91,7 @@ extern "C" fn arm_helper_sdiv(a: u64, b: u64) -> u64 {
 }
 
 extern "C" fn arm_helper_udiv(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        0
-    } else {
-        a / b
-    }
+    a.checked_div(b).unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
@@ -1028,6 +1024,7 @@ fn address(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // codegen helper; grouping would obscure call sites
 fn emit_load(
     builder: &mut FunctionBuilder,
     ctx: &EmitCtx,
