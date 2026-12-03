@@ -10,6 +10,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
 use super::decode::{decode, Cond, Instruction, ShiftType, WriteBack};
+use super::sysreg::{SYSREG_DAIF, SYSREG_ELR_EL1, SYSREG_NZCV, SYSREG_SPSR_EL1, SYSREG_VBAR_EL1};
 use crate::engine::TcgEngine;
 use crate::frontend::TcgFrontend;
 use crate::host_backend::{HelperSymbol, TcgHostBackend};
@@ -28,6 +29,10 @@ pub struct ArmJitState {
     pub pc: u64,
     /// NZCV in bits [31:28], matching the interpreter's `nzcv` field.
     pub nzcv: u64,
+    pub daif: u64,
+    pub vbar_el1: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
     pub exit_reason: u64,
     pub exit_pc: u64,
     pub insn_count: u64,
@@ -36,13 +41,21 @@ pub struct ArmJitState {
 const STATE_SP: i32 = 31 * 8;
 const STATE_PC: i32 = STATE_SP + 8;
 const STATE_NZCV: i32 = STATE_PC + 8;
-const STATE_EXIT_REASON: i32 = STATE_NZCV + 8;
+const STATE_DAIF: i32 = STATE_NZCV + 8;
+const STATE_VBAR: i32 = STATE_DAIF + 8;
+const STATE_ELR: i32 = STATE_VBAR + 8;
+const STATE_SPSR: i32 = STATE_ELR + 8;
+const STATE_EXIT_REASON: i32 = STATE_SPSR + 8;
 const STATE_EXIT_PC: i32 = STATE_EXIT_REASON + 8;
 
 const _: () = {
     assert!(std::mem::offset_of!(ArmJitState, sp) == STATE_SP as usize);
     assert!(std::mem::offset_of!(ArmJitState, pc) == STATE_PC as usize);
     assert!(std::mem::offset_of!(ArmJitState, nzcv) == STATE_NZCV as usize);
+    assert!(std::mem::offset_of!(ArmJitState, daif) == STATE_DAIF as usize);
+    assert!(std::mem::offset_of!(ArmJitState, vbar_el1) == STATE_VBAR as usize);
+    assert!(std::mem::offset_of!(ArmJitState, elr_el1) == STATE_ELR as usize);
+    assert!(std::mem::offset_of!(ArmJitState, spsr_el1) == STATE_SPSR as usize);
     assert!(std::mem::offset_of!(ArmJitState, exit_reason) == STATE_EXIT_REASON as usize);
     assert!(std::mem::offset_of!(ArmJitState, exit_pc) == STATE_EXIT_PC as usize);
 };
@@ -67,6 +80,22 @@ extern "C" fn arm_helper_store(context: *mut u8, addr: u64, size: u64, value: u6
     let cpu = context.cpu_ptr;
     store(cpu, addr, size, value);
     0
+}
+
+extern "C" fn arm_helper_sdiv(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        0
+    } else {
+        (a as i64).wrapping_div(b as i64) as u64
+    }
+}
+
+extern "C" fn arm_helper_udiv(a: u64, b: u64) -> u64 {
+    if b == 0 {
+        0
+    } else {
+        a / b
+    }
 }
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
@@ -172,6 +201,8 @@ impl ArmFrontend {
         let mut func = Function::with_name_signature(UserFuncName::testcase("arm_tb"), signature);
         let load_ref = backend.declare_helper(&mut func, "arm_helper_load");
         let store_ref = backend.declare_helper(&mut func, "arm_helper_store");
+        let sdiv_ref = backend.declare_helper(&mut func, "arm_helper_sdiv");
+        let udiv_ref = backend.declare_helper(&mut func, "arm_helper_udiv");
         let frontend_config = backend.target_config();
 
         let mut terminated = false;
@@ -189,6 +220,8 @@ impl ArmFrontend {
                 mem_ctx,
                 load_ref,
                 store_ref,
+                sdiv_ref,
+                udiv_ref,
                 exit_block,
             };
 
@@ -290,6 +323,18 @@ fn arm_helper_symbols() -> Vec<HelperSymbol> {
             returns: &[I64],
             address: arm_helper_store as *const u8,
         },
+        HelperSymbol {
+            name: "arm_helper_sdiv",
+            params: &[I64, I64],
+            returns: &[I64],
+            address: arm_helper_sdiv as *const u8,
+        },
+        HelperSymbol {
+            name: "arm_helper_udiv",
+            params: &[I64, I64],
+            returns: &[I64],
+            address: arm_helper_udiv as *const u8,
+        },
     ]
 }
 
@@ -298,6 +343,8 @@ struct EmitCtx {
     mem_ctx: Value,
     load_ref: FuncRef,
     store_ref: FuncRef,
+    sdiv_ref: FuncRef,
+    udiv_ref: FuncRef,
     exit_block: Block,
 }
 
@@ -601,6 +648,22 @@ fn emit_instruction(
             let result = trunc(builder, __raw, sf);
             store_gpr(builder, ctx.state_ptr, rd, result);
         }
+        Instruction::Sdiv { sf, rd, rn, rm } => {
+            let a = load_gpr(builder, ctx.state_ptr, rn);
+            let b = load_gpr(builder, ctx.state_ptr, rm);
+            let call = builder.ins().call(ctx.sdiv_ref, &[a, b]);
+            let raw = builder.inst_results(call)[0];
+            let result = trunc(builder, raw, sf);
+            store_gpr(builder, ctx.state_ptr, rd, result);
+        }
+        Instruction::Udiv { sf, rd, rn, rm } => {
+            let a = load_gpr(builder, ctx.state_ptr, rn);
+            let b = load_gpr(builder, ctx.state_ptr, rm);
+            let call = builder.ins().call(ctx.udiv_ref, &[a, b]);
+            let raw = builder.inst_results(call)[0];
+            let result = trunc(builder, raw, sf);
+            store_gpr(builder, ctx.state_ptr, rd, result);
+        }
         Instruction::Lslv { sf, rd, rn, rm } => {
             let a = load_gpr(builder, ctx.state_ptr, rn);
             let raw_shift = load_gpr(builder, ctx.state_ptr, rm);
@@ -802,6 +865,46 @@ fn emit_instruction(
             let value = iconst(builder, base.wrapping_add(offset as u64));
             store_gpr(builder, ctx.state_ptr, rd, value);
         }
+        Instruction::Mrs { rt, sysreg } => {
+            let value = match sysreg {
+                SYSREG_NZCV => load_state(builder, ctx.state_ptr, STATE_NZCV),
+                SYSREG_DAIF => load_state(builder, ctx.state_ptr, STATE_DAIF),
+                SYSREG_VBAR_EL1 => load_state(builder, ctx.state_ptr, STATE_VBAR),
+                SYSREG_ELR_EL1 => load_state(builder, ctx.state_ptr, STATE_ELR),
+                SYSREG_SPSR_EL1 => load_state(builder, ctx.state_ptr, STATE_SPSR),
+                _ => return false,
+            };
+            store_gpr(builder, ctx.state_ptr, rt, value);
+        }
+        Instruction::Msr { rt, sysreg } => {
+            let value = load_gpr(builder, ctx.state_ptr, rt);
+            match sysreg {
+                SYSREG_NZCV => {
+                    let value = builder.ins().band_imm_s(value, 0xF000_0000);
+                    store_state(builder, ctx.state_ptr, STATE_NZCV, value);
+                }
+                SYSREG_DAIF => {
+                    let value = builder.ins().band_imm_s(value, 0x3C0);
+                    store_state(builder, ctx.state_ptr, STATE_DAIF, value);
+                }
+                SYSREG_VBAR_EL1 => store_state(builder, ctx.state_ptr, STATE_VBAR, value),
+                SYSREG_ELR_EL1 => store_state(builder, ctx.state_ptr, STATE_ELR, value),
+                SYSREG_SPSR_EL1 => store_state(builder, ctx.state_ptr, STATE_SPSR, value),
+                _ => return false,
+            }
+        }
+        Instruction::Eret => {
+            let target = load_state(builder, ctx.state_ptr, STATE_ELR);
+            let spsr = load_state(builder, ctx.state_ptr, STATE_SPSR);
+            let nzcv = builder.ins().band_imm_s(spsr, 0xF000_0000);
+            store_state(builder, ctx.state_ptr, STATE_NZCV, nzcv);
+            let daif = builder.ins().band_imm_s(spsr, 0x3C0);
+            store_state(builder, ctx.state_ptr, STATE_DAIF, daif);
+            emit_exit_value(builder, ctx, target, EXIT_BLOCK_END);
+            builder.ins().jump(ctx.exit_block, &[]);
+            return true;
+        }
+        Instruction::Wfi => {}
         Instruction::Nop => {}
         Instruction::Svc { .. } => {
             emit_exit_const(builder, ctx, insn_pc, EXIT_SVC);
@@ -828,6 +931,8 @@ fn is_supported(insn: Instruction) -> bool {
         | Instruction::AndsImm { .. }
         | Instruction::Madd { .. }
         | Instruction::Msub { .. }
+        | Instruction::Sdiv { .. }
+        | Instruction::Udiv { .. }
         | Instruction::Lslv { .. }
         | Instruction::Lsrv { .. }
         | Instruction::Asrv { .. }
@@ -851,8 +956,13 @@ fn is_supported(insn: Instruction) -> bool {
         | Instruction::Cbnz { .. }
         | Instruction::Svc { .. }
         | Instruction::Nop
+        | Instruction::Wfi
+        | Instruction::Eret
         | Instruction::Adr { .. }
         | Instruction::Adrp { .. } => true,
+        Instruction::Mrs { sysreg, .. } | Instruction::Msr { sysreg, .. } => {
+            supported_sysreg(sysreg)
+        }
         Instruction::AddReg { shift, .. }
         | Instruction::SubReg { shift, .. }
         | Instruction::AddsReg { shift, .. }
@@ -862,6 +972,13 @@ fn is_supported(insn: Instruction) -> bool {
         | Instruction::EorReg { shift, .. } => shift != ShiftType::Ror,
         _ => false,
     }
+}
+
+fn supported_sysreg(sysreg: u16) -> bool {
+    matches!(
+        sysreg,
+        SYSREG_NZCV | SYSREG_DAIF | SYSREG_VBAR_EL1 | SYSREG_ELR_EL1 | SYSREG_SPSR_EL1
+    )
 }
 
 fn is_block_end(insn: Instruction) -> bool {
@@ -876,6 +993,7 @@ fn is_block_end(insn: Instruction) -> bool {
             | Instruction::Cbz { .. }
             | Instruction::Cbnz { .. }
             | Instruction::Svc { .. }
+            | Instruction::Eret
     )
 }
 
@@ -1145,6 +1263,10 @@ mod tests {
             sp: memory.memory.len() as u64,
             pc: 0,
             nzcv: 0,
+            daif: 0,
+            vbar_el1: 0,
+            elr_el1: 0,
+            spsr_el1: 0,
             exit_reason: 0,
             exit_pc: 0,
             insn_count: 0,
@@ -1244,5 +1366,53 @@ mod tests {
         ]);
         assert_eq!(state.regs[1], 0);
         assert_eq!(state.regs[2], 1);
+    }
+
+    #[test]
+    fn sdiv_udiv() {
+        let state = run(&[
+            0xD2800540, // MOVZ X0, #42
+            0xD28000E1, // MOVZ X1, #7
+            0x9AC10C02, // SDIV X2, X0, X1
+            0x9AC10803, // UDIV X3, X0, X1
+            0xD4000001,
+        ]);
+        assert_eq!(state.regs[2], 6);
+        assert_eq!(state.regs[3], 6);
+    }
+
+    #[test]
+    fn msr_mrs_nzcv() {
+        let state = run(&[
+            0xD2A80000, // MOVZ X0, #0x4000, LSL #16 (Z flag)
+            0xD51B4200, // MSR NZCV, X0
+            0xD53B4201, // MRS X1, NZCV
+            0xD4000001,
+        ]);
+        assert_eq!(state.regs[1], 0x4000_0000);
+    }
+
+    #[test]
+    fn wfi_advances() {
+        let state = run(&[
+            0xD2800020, // MOVZ X0, #1
+            0xD503207F, // WFI
+            0xD2800041, // MOVZ X1, #2
+            0xD4000001,
+        ]);
+        assert_eq!(state.regs[0], 1);
+        assert_eq!(state.regs[1], 2);
+    }
+
+    #[test]
+    fn eret_to_elr() {
+        let state = run(&[
+            0xD2800200, // MOVZ X0, #0x10
+            0xD5184020, // MSR ELR_EL1, X0
+            0xD69F03E0, // ERET
+            0xD503201F, // NOP
+            0xD4000001, // SVC at 0x10
+        ]);
+        assert_eq!(state.exit_reason, EXIT_SVC);
     }
 }

@@ -7,19 +7,12 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::MemAccessSize;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_intc_gicv3::Gicv3;
+use rhetsim_tcg::frontends::arm::sysreg::{
+    SYSREG_DAIF, SYSREG_ELR_EL1, SYSREG_ICC_BPR1, SYSREG_ICC_EOIR1, SYSREG_ICC_IAR1,
+    SYSREG_ICC_IGRPEN1, SYSREG_ICC_PMR, SYSREG_NZCV, SYSREG_SPSR_EL1, SYSREG_VBAR_EL1,
+};
 use rhetsim_tcg::frontends::arm::{ArmHelperContext, ArmJitEngine, ArmJitState, EXIT_SVC};
 use std::sync::Arc;
-
-const SYSREG_NZCV: u16 = 0xDA10;
-const SYSREG_DAIF: u16 = 0xDA11;
-const SYSREG_VBAR_EL1: u16 = 0xC600;
-const SYSREG_ELR_EL1: u16 = 0xC201;
-const SYSREG_SPSR_EL1: u16 = 0xC200;
-const SYSREG_ICC_IAR1: u16 = 0xC660;
-const SYSREG_ICC_PMR: u16 = 0xC230;
-const SYSREG_ICC_EOIR1: u16 = 0xC661;
-const SYSREG_ICC_BPR1: u16 = 0xC663;
-const SYSREG_ICC_IGRPEN1: u16 = 0xC667;
 
 enum MemBackend {
     Flat { memory: Vec<u8> },
@@ -1078,6 +1071,10 @@ impl ArmCpu {
             sp: self.sp,
             pc: self.pc,
             nzcv: self.nzcv as u64,
+            daif: self.daif as u64,
+            vbar_el1: self.vbar_el1,
+            elr_el1: self.elr_el1,
+            spsr_el1: self.spsr_el1,
             exit_reason: 0,
             exit_pc: 0,
             insn_count: 0,
@@ -1099,6 +1096,10 @@ impl ArmCpu {
         self.regs = state.regs;
         self.sp = state.sp;
         self.nzcv = state.nzcv as u32;
+        self.daif = state.daif as u32;
+        self.vbar_el1 = state.vbar_el1;
+        self.elr_el1 = state.elr_el1;
+        self.spsr_el1 = state.spsr_el1;
         self.pc = state.pc;
         self.insn_count += state.insn_count;
         if state.exit_reason == EXIT_SVC {
@@ -1426,15 +1427,44 @@ mod tests {
     }
 
     #[test]
-    fn test_jit_falls_back_for_sdiv() {
+    fn test_jit_sdiv_udiv() {
         let mut cpu = cpu_with(&[
             0xD2800540, // MOVZ X0, #42
             0xD28000E1, // MOVZ X1, #7
-            0x9AC10C02, // SDIV X2, X0, X1 (not in the JIT subset)
+            0x9AC10C02, // SDIV X2, X0, X1
+            0x9AC10803, // UDIV X3, X0, X1
             0xD4000001, // SVC #0
         ]);
         cpu.set_jit_hot_threshold(1);
         cpu.exec(10).unwrap();
         assert_eq!(cpu.reg(2), 6);
+        assert_eq!(cpu.reg(3), 6);
+        assert!(cpu.jit_stats().unwrap().0 > 0);
+    }
+
+    #[test]
+    fn test_jit_msr_mrs() {
+        let mut cpu = cpu_with(&[
+            0xD2A80000, // MOVZ X0, #0x4000, LSL #16 (Z flag)
+            0xD51B4200, // MSR NZCV, X0
+            0xD53B4201, // MRS X1, NZCV
+            0xD4000001, // SVC #0
+        ]);
+        cpu.set_jit_hot_threshold(1);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(1), 0x4000_0000);
+        assert!(cpu.jit_stats().unwrap().0 > 0);
+    }
+
+    #[test]
+    fn test_jit_falls_back_for_unsupported_sysreg() {
+        let mut cpu = cpu_with(&[
+            0xD2800540, // MOVZ X0, #42
+            0xD538CC02, // MRS X2, ICC_IAR1 (not in the JIT subset)
+            0xD4000001, // SVC #0
+        ]);
+        cpu.set_jit_hot_threshold(1);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(2), 0);
     }
 }
