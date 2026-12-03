@@ -1,19 +1,16 @@
 //! End-to-end test: load Manifest → realize Platform → schedule execution
 
-use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::unit::UnitCaps;
 use rhetsim_cpu_mock::MockCpu;
-use rhetsim_manifest::{load_from_str, ComponentRegistry, Realizer};
+use rhetsim_manifest::{load_from_str, ComponentDesc, ComponentRegistry, Realizer};
 use rhetsim_runtime::Scheduler;
 use std::sync::Arc;
 
 fn mock_registry() -> Arc<ComponentRegistry> {
     let mut reg = ComponentRegistry::new();
-    reg.register(
-        "mock-cpu",
-        Box::new(|desc| Ok(Box::new(MockCpu::new(&desc.id)))),
-        None,
-        &[BackendKind::Mock],
+    reg.register_unit(
+        ComponentDesc::new("mock-cpu", env!("CARGO_PKG_VERSION"), UnitCaps::EXECUTABLE),
+        Box::new(|ctx| Ok(Box::new(MockCpu::new(&ctx.desc.id)))),
     );
     Arc::new(reg)
 }

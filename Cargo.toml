@@ -43,7 +43,6 @@ rhetsim-manifest = { path = "crates/rhetsim-manifest" }
 rhetsim-dtb      = { path = "crates/rhetsim-dtb" }
 rhetsim-runtime  = { path = "crates/rhetsim-runtime" }
 rhetsim-tcg      = { path = "crates/rhetsim-tcg" }
-rhetsim-compat   = { path = "crates/rhetsim-compat" }
 serde            = { version = "1", features = ["derive"] }
 serde_json       = "1"
 thiserror        = "1"

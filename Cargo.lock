@@ -787,7 +787,9 @@ name = "rhetsim-manifest"
 version = "0.1.0"
 dependencies = [
  "rhetsim-core",
+ "rhetsim-cpu-mock",
  "rhetsim-fdt",
+ "rhetsim-mem-dram",
  "serde",
  "serde_json",
  "thiserror",

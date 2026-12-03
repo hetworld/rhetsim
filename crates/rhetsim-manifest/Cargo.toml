@@ -10,3 +10,7 @@ serde        = { workspace = true }
 serde_json   = { workspace = true }
 thiserror    = { workspace = true }
 toml         = "0.8"
+
+[dev-dependencies]
+rhetsim-cpu-mock = { path = "../../components/cpu/rhetsim-cpu-mock" }
+rhetsim-mem-dram = { path = "../../components/memory/rhetsim-mem-dram" }

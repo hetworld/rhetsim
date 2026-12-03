@@ -21,12 +21,12 @@ use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
 use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
+use rhetsim_manifest::{ComponentDesc, ComponentRegistry, Realizer, UnitBuildCtx};
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
 use rhetsim_runtime::scheduler::Scheduler;
 use rhetsim_virtio::{NullKicker, VirtioBackend, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
 use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
-use std::collections::HashMap;
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,8 +265,9 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--list-units") {
+        let registry = component_registry();
         println!("Available unit kinds:");
-        for kind in KNOWN_KINDS {
+        for kind in registry.known_kinds() {
             println!("  {kind}");
         }
         return;
@@ -2025,23 +2026,45 @@ pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Unit kinds that manifest mode can construct.
-///
-/// Keep in sync with `create_mem_target` and `create_unit`.
-const KNOWN_KINDS: &[&str] = &[
-    "rhetsim-cpu-riscv",
-    "rhetsim-cpu-arm",
-    "rhetsim-cpu-x86",
-    "rhetsim-cpu-mock",
-    "rhetsim-mem-dram",
-    "rhetsim-mem-sram",
-    "rhetsim-mem-gddr",
-    "rhetsim-accel-gpgpu",
-    "rhetsim-io-uart",
-    "rhetsim-intc-clint",
-    "rhetsim-intc-plic",
-    "rhetsim-intc-gicv3",
-];
+/// 组件注册表：CLI 是组合根，把具体组件接入通用 Realizer。
+fn component_registry() -> ComponentRegistry {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut registry = ComponentRegistry::new();
+
+    for kind in ["rhetsim-mem-dram", "rhetsim-mem-sram", "rhetsim-mem-gddr"] {
+        registry.register_memory(
+            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE),
+            Box::new(create_mem_target),
+        );
+    }
+
+    for kind in [
+        "rhetsim-cpu-riscv",
+        "rhetsim-cpu-arm",
+        "rhetsim-cpu-x86",
+        "rhetsim-cpu-mock",
+        "rhetsim-accel-gpgpu",
+    ] {
+        registry.register_unit(
+            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE),
+            Box::new(create_unit),
+        );
+    }
+
+    for kind in [
+        "rhetsim-io-uart",
+        "rhetsim-intc-clint",
+        "rhetsim-intc-plic",
+        "rhetsim-intc-gicv3",
+    ] {
+        registry.register_unit(
+            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE),
+            Box::new(create_unit),
+        );
+    }
+
+    registry
+}
 
 type UnitArc = Arc<Mutex<Box<dyn Unit>>>;
 
@@ -2049,65 +2072,29 @@ fn build_platform(
     manifest: &Manifest,
     manifest_dir: &Path,
 ) -> Result<Vec<(String, String, UnitArc)>, String> {
-    // Phase 1: Create memory targets for bus mapping
-    let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
-    for desc in &manifest.units {
-        if let Some(target) = create_mem_target(desc)? {
-            mem_targets.insert(desc.id.clone(), target);
-        }
+    let realizer = Realizer::new(Arc::new(component_registry()));
+    let platform = realizer
+        .realize_with_dir(manifest, manifest_dir)
+        .map_err(|error| error.to_string())?;
+
+    for warning in &platform.warnings {
+        warn!(target: "platform", "{warning}");
     }
 
-    // Phase 2: Build MemBuses and map targets into them
-    let mut buses: HashMap<String, Arc<MemBus>> = HashMap::new();
-    for bus_desc in &manifest.buses {
-        if let BusDesc::Mem { id, targets, .. } = bus_desc {
-            let mut bus = MemBus::new(id);
-            for target_desc in targets {
-                if let Some(target) = mem_targets.get(&target_desc.unit) {
-                    if let Err(e) =
-                        bus.map(Arc::clone(target), target_desc.base, MemAttrs::rw(), None)
-                    {
-                        warn!(target: "platform", "Failed to map {} into {}: {}", target_desc.unit, id, e);
-                    }
-                }
-            }
-            buses.insert(id.clone(), Arc::new(bus));
-        }
+    let mut exec_units = Vec::new();
+    for unit in platform.unit_reg.executable_units() {
+        let guard = unit
+            .lock()
+            .map_err(|_| "unit registry mutex poisoned".to_string())?;
+        let id = guard.id().as_str().to_string();
+        let kind = guard.kind().to_string();
+        drop(guard);
+        exec_units.push((id, kind, Arc::clone(&unit)));
     }
-
-    // Phase 3: Create executable units (CPUs, GPGPUs, peripherals)
-    let mut exec_units: Vec<(String, String, UnitArc)> = Vec::new();
-
-    for desc in &manifest.units {
-        if is_memory(&desc.kind) {
-            continue;
-        }
-        match create_unit(desc, &buses, &manifest.buses, manifest_dir) {
-            Ok(Some(unit)) => {
-                let unit_ref: &dyn Unit = unit.as_ref();
-                let id = unit_ref.id().as_str().to_string();
-                let kind = unit_ref.kind().to_string();
-                let caps = unit_ref.caps();
-                if caps.contains(UnitCaps::EXECUTABLE) {
-                    exec_units.push((id, kind, Arc::new(Mutex::new(unit))));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => warn!(target: "platform", "Skipping unit '{}': {}", desc.id, e),
-        }
-    }
-
     Ok(exec_units)
 }
 
-fn is_memory(kind: &str) -> bool {
-    matches!(
-        kind,
-        "rhetsim-mem-dram" | "rhetsim-mem-sram" | "rhetsim-mem-gddr"
-    )
-}
-
-fn create_mem_target(desc: &UnitDesc) -> Result<Option<Arc<dyn MemTarget>>, String> {
+fn create_mem_target(desc: &UnitDesc) -> OmniResult<Arc<dyn MemTarget>> {
     match desc.kind.as_str() {
         "rhetsim-mem-dram" => {
             let size = cfg_usize(
@@ -2116,16 +2103,16 @@ fn create_mem_target(desc: &UnitDesc) -> Result<Option<Arc<dyn MemTarget>>, Stri
                 cfg_usize(&desc.config, "size_mb", 64) * 1024 * 1024,
             );
             let base = cfg_u64(&desc.config, "base", 0);
-            Ok(Some(Arc::new(rhetsim_mem_dram::Dram::with_base(
+            Ok(Arc::new(rhetsim_mem_dram::Dram::with_base(
                 &desc.id, size, base,
-            ))))
+            )))
         }
         "rhetsim-mem-sram" => {
             let size = cfg_usize(&desc.config, "size", 4096);
             let base = cfg_u64(&desc.config, "base", 0);
-            Ok(Some(Arc::new(rhetsim_mem_sram::Sram::with_base(
+            Ok(Arc::new(rhetsim_mem_sram::Sram::with_base(
                 &desc.id, size, base,
-            ))))
+            )))
         }
         "rhetsim-mem-gddr" => {
             let size = cfg_usize(
@@ -2134,111 +2121,96 @@ fn create_mem_target(desc: &UnitDesc) -> Result<Option<Arc<dyn MemTarget>>, Stri
                 cfg_usize(&desc.config, "size_mb", 64) * 1024 * 1024,
             );
             let base = cfg_u64(&desc.config, "base", 0);
-            Ok(Some(Arc::new(rhetsim_mem_gddr::Gddr::with_base(
+            Ok(Arc::new(rhetsim_mem_gddr::Gddr::with_base(
                 &desc.id, size, base,
-            ))))
+            )))
         }
-        _ => Ok(None),
+        other => Err(OmniError::InvalidConfig(format!(
+            "'{other}' is not a registered memory kind"
+        ))),
     }
 }
 
-fn create_unit(
-    desc: &UnitDesc,
-    buses: &HashMap<String, Arc<MemBus>>,
-    bus_descs: &[BusDesc],
-    manifest_dir: &Path,
-) -> Result<Option<Box<dyn Unit>>, String> {
-    let bus = find_bus_for_initiator(&desc.id, buses, bus_descs);
+fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
+    let desc = ctx.desc;
+    let bus = ctx.mem_bus.clone();
+    let manifest_dir = ctx.manifest_dir;
 
     match desc.kind.as_str() {
         "rhetsim-cpu-riscv" => {
             let mem_base = cfg_u64(&desc.config, "mem_base", 0x8000_0000);
-            let cpu_type = cfg_riscv_cpu_type(&desc.config)?;
+            let cpu_type = cfg_riscv_cpu_type(&desc.config).map_err(OmniError::InvalidConfig)?;
             if let Some(bus) = bus {
-                Ok(Some(Box::new(rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
+                Ok(Box::new(rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
                     &desc.id, bus, mem_base, cpu_type,
-                ))))
+                )))
             } else {
                 let mem_size = cfg_usize(&desc.config, "mem_size", 64 * 1024);
-                Ok(Some(Box::new(rhetsim_cpu_riscv::RiscvCpu::new_with_type(
+                Ok(Box::new(rhetsim_cpu_riscv::RiscvCpu::new_with_type(
                     &desc.id, mem_size, mem_base, cpu_type,
-                ))))
+                )))
             }
         }
         "rhetsim-cpu-arm" => {
             let mem_base = cfg_u64(&desc.config, "mem_base", 0);
             if let Some(bus) = bus {
-                Ok(Some(Box::new(rhetsim_cpu_arm::cpu::ArmCpu::with_bus(
+                Ok(Box::new(rhetsim_cpu_arm::cpu::ArmCpu::with_bus(
                     &desc.id, bus, mem_base,
-                ))))
+                )))
             } else {
-                Err(format!(
+                Err(OmniError::InvalidConfig(format!(
                     "ARM CPU '{}' requires a MemBus (no flat-memory mode)",
                     desc.id
-                ))
+                )))
             }
         }
         #[cfg(target_arch = "x86_64")]
-        "rhetsim-cpu-x86" => crate::x86_manifest::create(desc, manifest_dir, bus).map(Some),
+        "rhetsim-cpu-x86" => {
+            crate::x86_manifest::create(desc, manifest_dir, bus).map_err(OmniError::InvalidConfig)
+        }
         #[cfg(not(target_arch = "x86_64"))]
-        "rhetsim-cpu-x86" => Err(format!(
+        "rhetsim-cpu-x86" => Err(OmniError::InvalidConfig(format!(
             "x86 CPU '{}': KVM execution is only supported on x86_64 hosts",
             desc.id
-        )),
-        "rhetsim-cpu-mock" => Ok(Some(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id)))),
+        ))),
+        "rhetsim-cpu-mock" => Ok(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id))),
         "rhetsim-accel-gpgpu" => {
             let vram_size = cfg_usize(&desc.config, "vram_size", 64 * 1024);
-            Ok(Some(Box::new(rhetsim_accel_gpgpu::Gpgpu::new(
+            Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::new(
                 &desc.id, vram_size,
-            ))))
+            )))
         }
-        "rhetsim-io-uart" => Ok(Some(Box::new(rhetsim_io_uart::Uart::new(&desc.id)))),
+        "rhetsim-io-uart" => Ok(Box::new(rhetsim_io_uart::Uart::new(&desc.id))),
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);
             let base = cfg_u64(&desc.config, "base", 0x0200_0000);
-            Ok(Some(Box::new(rhetsim_intc_clint::Clint::new(
+            Ok(Box::new(rhetsim_intc_clint::Clint::new(
                 &desc.id, num_harts, base,
-            ))))
+            )))
         }
         "rhetsim-intc-plic" => {
             let num_sources = cfg_usize(&desc.config, "num_sources", 64);
             let num_contexts = cfg_usize(&desc.config, "num_contexts", 2);
             let base = cfg_u64(&desc.config, "base", 0x0C00_0000);
-            Ok(Some(Box::new(rhetsim_intc_plic::Plic::new(
+            Ok(Box::new(rhetsim_intc_plic::Plic::new(
                 &desc.id,
                 num_sources,
                 num_contexts,
                 base,
-            ))))
+            )))
         }
         "rhetsim-intc-gicv3" => {
             let num_cpus = cfg_usize(&desc.config, "num_cpus", 1);
             let num_spis = cfg_usize(&desc.config, "num_irqs", 64);
             let base = cfg_u64(&desc.config, "base", 0x0800_0000);
-            Ok(Some(Box::new(rhetsim_intc_gicv3::Gicv3::new(
+            Ok(Box::new(rhetsim_intc_gicv3::Gicv3::new(
                 &desc.id, num_cpus, num_spis, base,
-            ))))
+            )))
         }
-        _ => {
-            info!(target: "platform", "Unknown unit kind '{}', skipping '{}'", desc.kind, desc.id);
-            Ok(None)
-        }
+        other => Err(OmniError::InvalidConfig(format!(
+            "unsupported unit kind '{other}'"
+        ))),
     }
-}
-
-fn find_bus_for_initiator(
-    unit_id: &str,
-    buses: &HashMap<String, Arc<MemBus>>,
-    bus_descs: &[BusDesc],
-) -> Option<Arc<MemBus>> {
-    for desc in bus_descs {
-        if let BusDesc::Mem { id, initiators, .. } = desc {
-            if initiators.iter().any(|i| i == unit_id) {
-                return buses.get(id).cloned();
-            }
-        }
-    }
-    None
 }
 
 fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String> {
