@@ -1,17 +1,31 @@
-//! TcgFrontend trait — 指令集前端
+//! TcgFrontend — guest-ISA translation frontend.
 
-use crate::ir::TcgIrBlock;
-use rhetsim_core::error::OmniResult;
+use crate::host_backend::TcgHostBackend;
+use crate::ir::{CompiledBlock, TcgBlock};
 
-pub trait TcgFrontend: Send + Sync {
+/// A guest instruction-set frontend.
+///
+/// The frontend owns the guest state layout, the translation-block key and the
+/// calling convention used to execute a compiled block. It lowers guest
+/// instructions into the shared IR (currently a Cranelift `Function`).
+pub trait TcgFrontend {
+    type State;
+    type Context;
+    type Key: Copy + Eq + std::hash::Hash;
+
     fn arch_name(&self) -> &'static str;
-    fn translate(&self, pc: u64, mem: &[u8]) -> OmniResult<TcgIrBlock>;
-    fn pc_advance(&self, ir: &TcgIrBlock) -> u64;
-}
 
-pub trait CpuState: Send + Sync {
-    fn read_reg(&self, reg: u32) -> u64;
-    fn write_reg(&mut self, reg: u32, val: u64);
-    fn pc(&self) -> u64;
-    fn set_pc(&mut self, pc: u64);
+    /// Slot in the engine's direct-mapped fast TB cache.
+    fn cache_index(key: &Self::Key) -> usize;
+
+    /// Translate the block selected by `key` into host-neutral IR.
+    fn translate<B: TcgHostBackend>(
+        &mut self,
+        backend: &mut B,
+        key: Self::Key,
+        fetch: &dyn Fn(u64) -> Result<u64, (u64, u64)>,
+    ) -> Option<TcgBlock>;
+
+    /// Execute a compiled block. The frontend owns the native ABI.
+    fn execute(&self, block: &CompiledBlock, state: &mut Self::State, context: &mut Self::Context);
 }

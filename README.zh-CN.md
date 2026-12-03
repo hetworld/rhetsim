@@ -273,7 +273,7 @@ rhetsim/
 │   ├── rhetsim-runtime/     # 调度器、UnitThread、SimClock、BootSequencer
 │   ├── rhetsim-platform/    # 平台预设、DTB 构建与校验
 │   ├── rhetsim-fdt/         # FDT 树、DTS 打印与 /chosen patch
-│   ├── rhetsim-tcg/         # TCG 引擎：Cranelift RISC-V JIT、TB cache、前后端骨架
+│   ├── rhetsim-tcg/         # TCG 引擎：前后端 trait、TB cache、Cranelift RISC-V 前端
 │   └── rhetsim-compat/      # L4：QEMU CLI 解析器与 QMP Server
 ├── components/              # 硬件组件库
 │   ├── cpu/                 # ARM、RISC-V、x86 KVM、Mock

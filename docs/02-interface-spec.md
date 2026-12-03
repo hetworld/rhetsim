@@ -2357,11 +2357,11 @@ TCG IR is an internal implementation detail; it is not exposed to other crates
 Ported from QEMU TCG, but interface boundaries are completely redefined
 ```
 
-> Current implementation: the Cranelift-based RISC-V translator lives in
-> `rhetsim-tcg/src/frontends/riscv/` (`jit.rs`, `decode.rs`, `profile.rs`,
-> `fp.rs`). The generic `TcgEngine`/`TcgFrontend` interfaces below describe the
-> multi-architecture target; the RISC-V frontend predates the generic IR and
-> will be adapted as that layer lands.
+> Current implementation: `TcgEngine` owns the TB cache, tiering and dispatch
+> (`rhetsim-tcg/src/engine.rs`); the Cranelift RISC-V frontend lives in
+> `frontends/riscv/` and the host backend in `host_backends/x86_64/`. The
+> interfaces below are the shared boundary for additional frontends and
+> backends; a custom TCG IR remains planned.
 
 ### 5.1  TcgEngine — TCG Engine Main Interface
 

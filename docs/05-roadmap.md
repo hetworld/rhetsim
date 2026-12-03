@@ -262,8 +262,9 @@ path and opt-in MTTCG remain the production execution path. The custom TCG IR
 pipeline, additional frontends and the RTL bridge remain planned.
 
 **Deliverables:**
-- `rhetsim-tcg`: Cranelift-based RISC-V frontend/JIT and TB cache (migrated);
-  custom IR implementation, optimizer passes and additional frontends planned
+- `rhetsim-tcg`: frontend/backend traits, TB cache/tiering and the Cranelift
+  RISC-V frontend (migrated); custom IR, optimizer passes and additional
+  frontends planned
 - x86-64 host backend (JIT to host machine)
 - ARM frontend and further RISC-V/ARM coverage on the TCG pipeline
 - RtlBackend interface + FPGA bridge driver

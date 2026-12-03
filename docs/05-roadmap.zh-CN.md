@@ -255,8 +255,8 @@ MTTCG 是功能执行路径，不是时序模型。
 推进。
 
 **交付件：**
-- `rhetsim-tcg`：Cranelift RISC-V 前端/JIT 与 TB cache（已迁入）；自研 IR、
-  优化 pass 和更多前端仍计划中
+- `rhetsim-tcg`：前后端 trait、TB cache/分层编译与 Cranelift RISC-V 前端
+  （已迁入）；自研 IR、优化 pass 和更多前端仍计划中
 - x86-64 Host Backend（JIT 到宿主机）
 - ARM 前端及其余 RISC-V/ARM 的 TCG 管线覆盖
 - RtlBackend 接口 + FPGA bridge driver

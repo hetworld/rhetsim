@@ -1,24 +1,22 @@
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::types::*;
+use cranelift_codegen::ir::Type;
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, Signature,
     UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
-use cranelift_codegen::settings::{self, Configurable};
-use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module};
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
-use std::time::Instant;
 
 use super::decode::{decode, decode_compressed, Instruction};
 use super::fp;
 use super::profile::RiscvCpuType;
+use crate::engine::TcgEngine;
+use crate::frontend::TcgFrontend;
+use crate::host_backend::{HelperSymbol, TcgHostBackend};
+use crate::host_backends::x86_64::CraneliftJitBackend;
+use crate::ir::{CompiledBlock, TcgBlock};
 
 const EXIT_ECALL: u64 = 1;
 const EXIT_TRAP: u64 = 2;
@@ -237,97 +235,10 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
-struct TbKey {
+pub struct TbKey {
     pc: u64,
     priv_mode: u8,
     satp: u64,
-}
-
-/// Cold-visit counter or compiled block, kept in a single map so a fast-cache
-/// miss needs one lookup instead of two.
-enum BlockEntry {
-    Cold(u32),
-    Compiled(TranslationBlock),
-}
-
-/// Small FxHash-style hasher for the TB map. The keys are guest PCs and a
-/// few scalar fields; SipHash is far more expensive than the lookup warrants.
-#[derive(Default)]
-struct FxHasher {
-    hash: u64,
-}
-
-impl FxHasher {
-    const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-
-    fn add(&mut self, value: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ value).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FxHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.add(u64::from_le_bytes(*chunk));
-        }
-        if !rem.is_empty() {
-            let mut buf = [0u8; 8];
-            buf[..rem.len()].copy_from_slice(rem);
-            self.add(u64::from_le_bytes(buf));
-        }
-    }
-
-    fn write_u8(&mut self, value: u8) {
-        self.add(value as u64);
-    }
-
-    fn write_u16(&mut self, value: u16) {
-        self.add(value as u64);
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.add(value as u64);
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.add(value);
-    }
-
-    fn write_usize(&mut self, value: usize) {
-        self.add(value as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-}
-
-type BlockMap = HashMap<TbKey, BlockEntry, BuildHasherDefault<FxHasher>>;
-
-enum TbStep {
-    Hit(TranslationBlock),
-    Compile,
-    Skip,
-}
-
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-struct TranslationBlock {
-    code: JitBlockFn,
-    guest_pc: u64,
-    guest_end_pc: u64,
-    insn_count: u64,
-}
-
-/// Number of slots in the direct-mapped fast TB cache.
-const FAST_TB_CACHE_BITS: usize = 14;
-const FAST_TB_CACHE_SIZE: usize = 1 << FAST_TB_CACHE_BITS;
-
-#[derive(Clone, Copy)]
-struct FastTbEntry {
-    key: TbKey,
-    tb: TranslationBlock,
 }
 
 /// Cheap hash for the direct-mapped cache: `pc` dominates, while privilege
@@ -336,366 +247,48 @@ fn tb_cache_index(key: &TbKey) -> usize {
     let mixed = key.pc.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ key.satp.rotate_left(23)
         ^ key.priv_mode as u64;
-    ((mixed >> 32) as usize) & (FAST_TB_CACHE_SIZE - 1)
+    (mixed >> 32) as usize
 }
-
-pub struct JitEngine {
-    module: JITModule,
-    blocks: BlockMap,
-    fast_tb_cache: Vec<Option<FastTbEntry>>,
-    fast_hits: u64,
-    fast_misses: u64,
-    compile_ns: u64,
-    load_id: FuncId,
-    store_id: FuncId,
-    cbo_zero_id: FuncId,
-    /// clmul, clmulh, clmulr
-    clmul_ids: [FuncId; 3],
-    fp_begin_id: FuncId,
-    fp_end_id: FuncId,
-    fcvt_to_int_id: FuncId,
-    fcvt_from_int_id: FuncId,
-    fcvt_fmt_id: FuncId,
-    fb_ctx: FunctionBuilderContext,
-    tb_counter: u64,
-    compiles: u64,
-    executions: u64,
-    invalidations: u64,
-    fallbacks: u64,
-    /// Executions a block start must see before it is compiled. `1` keeps the
-    /// old compile-on-first-execution behavior.
-    hot_threshold: u32,
-    /// Executions that ran in the interpreter because the block was still cold.
-    tier_skips: u64,
-    compressed: bool,
-    /// MTTCG mode: guest FENCE becomes a block exit so the interpreter emits
-    /// a host store/load barrier.
-    smp: bool,
-}
-
-unsafe impl Send for JitEngine {}
-unsafe impl Sync for JitEngine {}
 
 fn memflags() -> MemFlagsData {
     MemFlagsData::new()
 }
 
-/// Tiering threshold from `RHETSIM_JIT_HOT`. The default of 64 interprets
-/// cold blocks until they are hot; set 1 for the old compile-on-first
-/// behavior (used by tests that assert compilation).
-fn hot_threshold_from_env() -> u32 {
-    std::env::var("RHETSIM_JIT_HOT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(64)
+/// RISC-V frontend: decode, lower to Cranelift IR, and run compiled blocks.
+pub struct RiscvFrontend {
+    compressed: bool,
+    /// MTTCG mode: guest FENCE becomes a block exit so the interpreter emits
+    /// a host store/load barrier.
+    smp: bool,
+    fb_ctx: FunctionBuilderContext,
+    tb_counter: u64,
 }
 
-impl Default for JitEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl JitEngine {
-    pub fn new() -> Self {
-        Self::new_for(RiscvCpuType::default())
-    }
-
-    pub fn new_for(cpu_type: RiscvCpuType) -> Self {
-        let mut flag_builder = settings::builder();
-        // Blocks average ~5 instructions, so compile time dominates; the
-        // optimizer costs far more than the generated code saves. The IR
-        // verifier and unwind info are compile-time overhead we don't need
-        // for JIT blocks, and opt_level=none makes alias analysis useless.
-        flag_builder.set("opt_level", "none").unwrap();
-        flag_builder.set("enable_verifier", "false").unwrap();
-        flag_builder.set("unwind_info", "false").unwrap();
-        flag_builder.set("enable_alias_analysis", "false").unwrap();
-        flag_builder.set("is_pic", "false").unwrap();
-        let isa_builder =
-            cranelift_codegen::isa::lookup_by_name("x86_64-unknown-linux-gnu").unwrap();
-        let isa = isa_builder
-            .finish(settings::Flags::new(flag_builder))
-            .unwrap();
-
-        let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        builder.symbol("helper_load", helper_load as *const u8);
-        builder.symbol("helper_store", helper_store as *const u8);
-        builder.symbol("helper_cbo_zero", helper_cbo_zero as *const u8);
-        builder.symbol("helper_clmul", helper_clmul as *const u8);
-        builder.symbol("helper_clmulh", helper_clmulh as *const u8);
-        builder.symbol("helper_clmulr", helper_clmulr as *const u8);
-        builder.symbol("fma", helper_fma_f64 as *const u8);
-        builder.symbol("fmaf", helper_fma_f32 as *const u8);
-        builder.symbol("helper_fp_begin", helper_fp_begin as *const u8);
-        builder.symbol("helper_fp_end", helper_fp_end as *const u8);
-        builder.symbol("helper_fcvt_to_int", helper_fcvt_to_int as *const u8);
-        builder.symbol("helper_fcvt_from_int", helper_fcvt_from_int as *const u8);
-        builder.symbol("helper_fcvt_fmt", helper_fcvt_fmt as *const u8);
-
-        let mut module = JITModule::new(builder);
-
-        let load_id = {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            sig.returns.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_load", Linkage::Import, &sig)
-                .unwrap()
-        };
-
-        let store_id = {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            sig.returns.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_store", Linkage::Import, &sig)
-                .unwrap()
-        };
-
-        let cbo_zero_id = {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            sig.returns.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_cbo_zero", Linkage::Import, &sig)
-                .unwrap()
-        };
-
-        let clmul_ids = ["helper_clmul", "helper_clmulh", "helper_clmulr"].map(|name| {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            sig.returns.push(AbiParam::new(I64));
-            module
-                .declare_function(name, Linkage::Import, &sig)
-                .unwrap()
-        });
-
-        let fp_begin_id = {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(I64));
-            sig.params.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_fp_begin", Linkage::Import, &sig)
-                .unwrap()
-        };
-        let fp_end_id = {
-            let mut sig = module.make_signature();
-            sig.params.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_fp_end", Linkage::Import, &sig)
-                .unwrap()
-        };
-        let fcvt_to_int_id = {
-            let mut sig = module.make_signature();
-            for _ in 0..4 {
-                sig.params.push(AbiParam::new(I64));
-            }
-            sig.returns.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_fcvt_to_int", Linkage::Import, &sig)
-                .unwrap()
-        };
-        let fcvt_from_int_id = {
-            let mut sig = module.make_signature();
-            for _ in 0..5 {
-                sig.params.push(AbiParam::new(I64));
-            }
-            sig.returns.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_fcvt_from_int", Linkage::Import, &sig)
-                .unwrap()
-        };
-        let fcvt_fmt_id = {
-            let mut sig = module.make_signature();
-            for _ in 0..5 {
-                sig.params.push(AbiParam::new(I64));
-            }
-            sig.returns.push(AbiParam::new(I64));
-            module
-                .declare_function("helper_fcvt_fmt", Linkage::Import, &sig)
-                .unwrap()
-        };
-
-        JitEngine {
-            module,
-            blocks: BlockMap::default(),
-            fast_tb_cache: vec![None; FAST_TB_CACHE_SIZE],
-            fast_hits: 0,
-            fast_misses: 0,
-            compile_ns: 0,
-            load_id,
-            store_id,
-            cbo_zero_id,
-            clmul_ids,
-            fp_begin_id,
-            fp_end_id,
-            fcvt_to_int_id,
-            fcvt_from_int_id,
-            fcvt_fmt_id,
-            fb_ctx: FunctionBuilderContext::new(),
-            tb_counter: 0,
-            compiles: 0,
-            executions: 0,
-            invalidations: 0,
-            fallbacks: 0,
-            hot_threshold: hot_threshold_from_env(),
-            tier_skips: 0,
+impl RiscvFrontend {
+    pub fn new(cpu_type: RiscvCpuType) -> Self {
+        Self {
             compressed: cpu_type.has_compressed(),
             smp: false,
+            fb_ctx: FunctionBuilderContext::new(),
+            tb_counter: 0,
         }
     }
 
-    /// Switch FENCE lowering to the MTTCG (host barrier) form. Invalidates
-    /// cached blocks because the lowering changes.
+    /// Switch FENCE lowering to the MTTCG (host barrier) form.
     pub fn set_mttcg(&mut self, enabled: bool) {
-        if self.smp == enabled {
-            return;
-        }
         self.smp = enabled;
-        self.invalidate_all();
     }
 
-    /// (compiled blocks, block executions, cache invalidations)
-    pub fn stats(&self) -> (u64, u64, u64) {
-        (self.compiles, self.executions, self.invalidations)
+    pub fn mttcg(&self) -> bool {
+        self.smp
     }
 
-    /// (fast-cache hits, fast-cache misses)
-    pub fn cache_stats(&self) -> (u64, u64) {
-        (self.fast_hits, self.fast_misses)
-    }
-
-    /// Total time spent in block compilation, in nanoseconds.
-    pub fn compile_time_ns(&self) -> u64 {
-        self.compile_ns
-    }
-
-    pub fn hot_threshold(&self) -> u32 {
-        self.hot_threshold
-    }
-
-    pub fn tier_skips(&self) -> u64 {
-        self.tier_skips
-    }
-
-    pub fn set_hot_threshold(&mut self, threshold: u32) {
-        self.hot_threshold = threshold;
-        // Restart tiering counters but keep already-compiled blocks.
-        self.blocks
-            .retain(|_, entry| matches!(entry, BlockEntry::Compiled(_)));
-    }
-
-    /// Number of block-compilation attempts that had to fall back to the
-    /// interpreter (for example, on an unsupported XThead instruction).
-    pub fn fallback_count(&self) -> u64 {
-        self.fallbacks
-    }
-
-    pub fn invalidate_all(&mut self) {
-        self.invalidations += 1;
-        self.blocks.clear();
-        self.fast_tb_cache.fill(None);
-    }
-
-    pub fn execute(
+    fn compile_block<B: TcgHostBackend>(
         &mut self,
-        state: &mut JitCpuState,
-        helper_ctx: &mut HelperContext,
-        priv_mode: u8,
-        satp: u64,
-        fetch_fn: &dyn Fn(u64) -> Result<u64, (u64, u64)>,
-    ) -> bool {
-        let key = TbKey {
-            pc: state.pc,
-            priv_mode,
-            satp,
-        };
-        let index = tb_cache_index(&key);
-
-        let tb = match self.fast_tb_cache[index] {
-            Some(entry) if entry.key == key => {
-                self.fast_hits += 1;
-                entry.tb
-            }
-            _ => {
-                self.fast_misses += 1;
-                // One map lookup decides hit/cold/vacant; compiling needs the
-                // map borrow to end first.
-                let step = match self.blocks.entry(key) {
-                    Entry::Occupied(mut occupied) => match occupied.get() {
-                        BlockEntry::Compiled(tb) => TbStep::Hit(*tb),
-                        BlockEntry::Cold(count) => {
-                            let next = count.saturating_add(1);
-                            if next < self.hot_threshold {
-                                occupied.insert(BlockEntry::Cold(next));
-                                TbStep::Skip
-                            } else {
-                                occupied.remove();
-                                TbStep::Compile
-                            }
-                        }
-                    },
-                    Entry::Vacant(vacant) => {
-                        if self.hot_threshold > 1 {
-                            vacant.insert(BlockEntry::Cold(1));
-                            TbStep::Skip
-                        } else {
-                            TbStep::Compile
-                        }
-                    }
-                };
-                match step {
-                    TbStep::Hit(tb) => {
-                        self.fast_tb_cache[index] = Some(FastTbEntry { key, tb });
-                        tb
-                    }
-                    TbStep::Skip => {
-                        self.tier_skips += 1;
-                        return false;
-                    }
-                    TbStep::Compile => {
-                        let started = Instant::now();
-                        let compiled = self.compile_block(state.pc, fetch_fn);
-                        self.compile_ns += started.elapsed().as_nanos() as u64;
-                        match compiled {
-                            Some(tb) => {
-                                self.compiles += 1;
-                                self.blocks.insert(key, BlockEntry::Compiled(tb));
-                                self.fast_tb_cache[index] = Some(FastTbEntry { key, tb });
-                                tb
-                            }
-                            None => {
-                                self.fallbacks += 1;
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        self.executions += 1;
-        state.insn_count = 0;
-        unsafe {
-            (tb.code)(state, helper_ctx as *mut HelperContext as *mut u8);
-        }
-        state.regs[0] = 0;
-        true
-    }
-
-    fn compile_block(
-        &mut self,
+        backend: &mut B,
         start_pc: u64,
         fetch_fn: &dyn Fn(u64) -> Result<u64, (u64, u64)>,
-    ) -> Option<TranslationBlock> {
+    ) -> Option<TcgBlock> {
         let mut insns = Vec::new();
         let mut pc = start_pc;
         let max_insns = 128;
@@ -768,36 +361,23 @@ impl JitEngine {
         sig.params.push(AbiParam::new(I64));
         sig.params.push(AbiParam::new(I64));
 
-        let func_id = self
-            .module
-            .declare_function(&func_name, Linkage::Local, &sig)
-            .unwrap();
-
         let mut func =
             Function::with_name_signature(UserFuncName::testcase(&func_name), sig.clone());
 
-        let load_ref = self.module.declare_func_in_func(self.load_id, &mut func);
-        let store_ref = self.module.declare_func_in_func(self.store_id, &mut func);
-        let cbo_zero_ref = self
-            .module
-            .declare_func_in_func(self.cbo_zero_id, &mut func);
-        let clmul_refs = self
-            .clmul_ids
-            .map(|id| self.module.declare_func_in_func(id, &mut func));
-        let fp_begin_ref = self
-            .module
-            .declare_func_in_func(self.fp_begin_id, &mut func);
-        let fp_end_ref = self.module.declare_func_in_func(self.fp_end_id, &mut func);
-        let fcvt_to_int_ref = self
-            .module
-            .declare_func_in_func(self.fcvt_to_int_id, &mut func);
-        let fcvt_from_int_ref = self
-            .module
-            .declare_func_in_func(self.fcvt_from_int_id, &mut func);
-        let fcvt_fmt_ref = self
-            .module
-            .declare_func_in_func(self.fcvt_fmt_id, &mut func);
-        let frontend_config = self.module.target_config();
+        let load_ref = backend.declare_helper(&mut func, "helper_load");
+        let store_ref = backend.declare_helper(&mut func, "helper_store");
+        let cbo_zero_ref = backend.declare_helper(&mut func, "helper_cbo_zero");
+        let clmul_refs = [
+            backend.declare_helper(&mut func, "helper_clmul"),
+            backend.declare_helper(&mut func, "helper_clmulh"),
+            backend.declare_helper(&mut func, "helper_clmulr"),
+        ];
+        let fp_begin_ref = backend.declare_helper(&mut func, "helper_fp_begin");
+        let fp_end_ref = backend.declare_helper(&mut func, "helper_fp_end");
+        let fcvt_to_int_ref = backend.declare_helper(&mut func, "helper_fcvt_to_int");
+        let fcvt_from_int_ref = backend.declare_helper(&mut func, "helper_fcvt_from_int");
+        let fcvt_fmt_ref = backend.declare_helper(&mut func, "helper_fcvt_fmt");
+        let frontend_config = backend.target_config();
 
         {
             let mut builder = FunctionBuilder::new(&mut func, &mut self.fb_ctx);
@@ -1541,19 +1121,226 @@ impl JitEngine {
             builder.finalize(frontend_config);
         }
 
-        let mut ctx = Context::for_function(func);
-        self.module.define_function(func_id, &mut ctx).unwrap();
-        self.module.finalize_definitions().unwrap();
-
-        let code_ptr = self.module.get_finalized_function(func_id);
-
-        Some(TranslationBlock {
-            code: unsafe { std::mem::transmute::<*const u8, JitBlockFn>(code_ptr) },
+        Some(TcgBlock {
+            function: func,
             guest_pc: start_pc,
             guest_end_pc: end_pc,
             insn_count,
         })
     }
+}
+
+impl TcgFrontend for RiscvFrontend {
+    type State = JitCpuState;
+    type Context = HelperContext;
+    type Key = TbKey;
+
+    fn arch_name(&self) -> &'static str {
+        "riscv"
+    }
+
+    fn cache_index(key: &TbKey) -> usize {
+        tb_cache_index(key)
+    }
+
+    fn translate<B: TcgHostBackend>(
+        &mut self,
+        backend: &mut B,
+        key: TbKey,
+        fetch: &dyn Fn(u64) -> Result<u64, (u64, u64)>,
+    ) -> Option<TcgBlock> {
+        self.compile_block(backend, key.pc, fetch)
+    }
+
+    fn execute(&self, block: &CompiledBlock, state: &mut JitCpuState, context: &mut HelperContext) {
+        let code: JitBlockFn = unsafe { std::mem::transmute::<*const u8, JitBlockFn>(block.code) };
+        state.insn_count = 0;
+        unsafe {
+            code(state, context as *mut HelperContext as *mut u8);
+        }
+        state.regs[0] = 0;
+    }
+}
+
+/// Facade preserved for the CPU component.
+pub struct JitEngine {
+    engine: TcgEngine<RiscvFrontend, CraneliftJitBackend>,
+}
+
+unsafe impl Send for JitEngine {}
+unsafe impl Sync for JitEngine {}
+
+impl Default for JitEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JitEngine {
+    pub fn new() -> Self {
+        Self::new_for(RiscvCpuType::default())
+    }
+
+    pub fn new_for(cpu_type: RiscvCpuType) -> Self {
+        let backend = CraneliftJitBackend::new(&riscv_helper_symbols());
+        let frontend = RiscvFrontend::new(cpu_type);
+        Self {
+            engine: TcgEngine::new(frontend, backend),
+        }
+    }
+
+    /// Switch FENCE lowering to the MTTCG (host barrier) form. Invalidates
+    /// cached blocks because the lowering changes.
+    pub fn set_mttcg(&mut self, enabled: bool) {
+        if self.engine.frontend().mttcg() == enabled {
+            return;
+        }
+        self.engine.frontend_mut().set_mttcg(enabled);
+        self.engine.invalidate_all();
+    }
+
+    pub fn stats(&self) -> (u64, u64, u64) {
+        self.engine.stats()
+    }
+
+    pub fn cache_stats(&self) -> (u64, u64) {
+        self.engine.cache_stats()
+    }
+
+    pub fn compile_time_ns(&self) -> u64 {
+        self.engine.compile_time_ns()
+    }
+
+    pub fn hot_threshold(&self) -> u32 {
+        self.engine.hot_threshold()
+    }
+
+    pub fn tier_skips(&self) -> u64 {
+        self.engine.tier_skips()
+    }
+
+    pub fn set_hot_threshold(&mut self, threshold: u32) {
+        self.engine.set_hot_threshold(threshold);
+    }
+
+    pub fn fallback_count(&self) -> u64 {
+        self.engine.fallback_count()
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.engine.invalidate_all();
+    }
+
+    pub fn execute(
+        &mut self,
+        state: &mut JitCpuState,
+        helper_ctx: &mut HelperContext,
+        priv_mode: u8,
+        satp: u64,
+        fetch_fn: &dyn Fn(u64) -> Result<u64, (u64, u64)>,
+    ) -> bool {
+        let key = TbKey {
+            pc: state.pc,
+            priv_mode,
+            satp,
+        };
+        self.engine.execute(state, helper_ctx, key, fetch_fn)
+    }
+}
+
+fn riscv_helper_symbols() -> Vec<HelperSymbol> {
+    use cranelift_codegen::ir::types::{F32, F64, I64};
+    const I1: &[Type] = &[];
+    const LOAD: &[Type] = &[I64, I64, I64];
+    const STORE: &[Type] = &[I64, I64, I64, I64];
+    const CBO: &[Type] = &[I64, I64];
+    const CLMUL: &[Type] = &[I64, I64];
+    const FMA64: &[Type] = &[F64, F64, F64];
+    const FMA32: &[Type] = &[F32, F32, F32];
+    const FP_BEGIN: &[Type] = &[I64, I64];
+    const FP_END: &[Type] = &[I64];
+    const FCVT: &[Type] = &[I64, I64, I64, I64];
+    const FCVT_FROM: &[Type] = &[I64, I64, I64, I64, I64];
+    vec![
+        HelperSymbol {
+            name: "helper_load",
+            params: LOAD,
+            returns: &[I64],
+            address: helper_load as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_store",
+            params: STORE,
+            returns: &[I64],
+            address: helper_store as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_cbo_zero",
+            params: CBO,
+            returns: &[I64],
+            address: helper_cbo_zero as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_clmul",
+            params: CLMUL,
+            returns: &[I64],
+            address: helper_clmul as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_clmulh",
+            params: CLMUL,
+            returns: &[I64],
+            address: helper_clmulh as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_clmulr",
+            params: CLMUL,
+            returns: &[I64],
+            address: helper_clmulr as *const u8,
+        },
+        HelperSymbol {
+            name: "fma",
+            params: FMA64,
+            returns: &[F64],
+            address: helper_fma_f64 as *const u8,
+        },
+        HelperSymbol {
+            name: "fmaf",
+            params: FMA32,
+            returns: &[F32],
+            address: helper_fma_f32 as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_fp_begin",
+            params: FP_BEGIN,
+            returns: I1,
+            address: helper_fp_begin as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_fp_end",
+            params: FP_END,
+            returns: I1,
+            address: helper_fp_end as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_fcvt_to_int",
+            params: FCVT,
+            returns: &[I64],
+            address: helper_fcvt_to_int as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_fcvt_from_int",
+            params: FCVT_FROM,
+            returns: &[I64],
+            address: helper_fcvt_from_int as *const u8,
+        },
+        HelperSymbol {
+            name: "helper_fcvt_fmt",
+            params: FCVT_FROM,
+            returns: &[I64],
+            address: helper_fcvt_fmt as *const u8,
+        },
+    ]
 }
 
 fn load_reg(
