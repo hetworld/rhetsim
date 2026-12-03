@@ -2,14 +2,14 @@
 
 use rhetsim_core::diag::trace as trace_cat;
 use rhetsim_core::error::OmniResult;
-use rhetsim_core::irq::IrqLine;
+use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
-use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use rhetsim_core::wake::WakeHook;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const THR: u64 = 0x00;
 const RBR: u64 = 0x00;
@@ -197,6 +197,23 @@ impl Unit for Uart {
 
     fn as_mem_target(&self) -> Option<&dyn MemTarget> {
         Some(self)
+    }
+
+    fn irq_source_descs(&self) -> &[IrqSourceDesc] {
+        static DESCS: OnceLock<Vec<IrqSourceDesc>> = OnceLock::new();
+        DESCS.get_or_init(|| {
+            vec![IrqSourceDesc {
+                name: "irq".to_string(),
+                kind: IrqKind::LevelSensitive,
+            }]
+        })
+    }
+
+    fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
+        if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {
+            self.set_irq_line(line);
+        }
+        Ok(())
     }
 
     fn reset(&mut self) -> OmniResult<()> {

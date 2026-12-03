@@ -7,7 +7,7 @@
 //! component dependencies.
 
 use crate::expander::Expander;
-use crate::manifest::{BootDesc, BusDesc, Manifest, UnitDesc};
+use crate::manifest::{BootDesc, BusDesc, Manifest, PcieEndpointDesc, UnitDesc};
 use crate::validator::Validator;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -15,12 +15,13 @@ use rhetsim_core::bus::{
     interconnect_bus::InterconnectBus,
     irq_bus::{IrqBus, IrqRouter},
     mem_bus::MemBus,
-    pcie_bus::PcieBus,
+    pcie_bus::{PcieBus, PcieEndpoint},
     power_bus::PowerBus,
     reset_bus::ResetBus,
     sync_bus::SyncBus,
 };
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::irq::IrqLine;
 use rhetsim_core::mem::{MemAttrs, MemTarget};
 use rhetsim_core::registry::UnitRegistry;
 use rhetsim_core::snapshot::PlatformSnapshot;
@@ -90,6 +91,10 @@ pub type UnitFactory = Box<dyn Fn(&UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>
 /// 内存目标的工厂（DRAM/SRAM/GDDR 等）。
 pub type MemoryFactory = Box<dyn Fn(&UnitDesc) -> OmniResult<Arc<dyn MemTarget>> + Send + Sync>;
 
+/// PCIe Endpoint 的工厂。
+pub type PcieEndpointFactory =
+    Box<dyn Fn(&UnitDesc, &PcieEndpointDesc) -> OmniResult<Arc<dyn PcieEndpoint>> + Send + Sync>;
+
 /// 已注册单元组件。
 pub struct RegisteredUnit {
     pub desc: ComponentDesc,
@@ -102,10 +107,17 @@ pub struct RegisteredMemory {
     pub factory: MemoryFactory,
 }
 
+/// 已注册 PCIe Endpoint 组件。
+pub struct RegisteredPcieEndpoint {
+    pub desc: ComponentDesc,
+    pub factory: PcieEndpointFactory,
+}
+
 /// 组件注册表
 pub struct ComponentRegistry {
     units: HashMap<String, RegisteredUnit>,
     memories: HashMap<String, RegisteredMemory>,
+    pcie_endpoints: HashMap<String, RegisteredPcieEndpoint>,
 }
 
 impl ComponentRegistry {
@@ -113,6 +125,7 @@ impl ComponentRegistry {
         Self {
             units: HashMap::new(),
             memories: HashMap::new(),
+            pcie_endpoints: HashMap::new(),
         }
     }
 
@@ -128,6 +141,12 @@ impl ComponentRegistry {
             .insert(desc.kind.clone(), RegisteredMemory { desc, factory });
     }
 
+    /// 注册一个 PCIe Endpoint 组件。
+    pub fn register_pcie_endpoint(&mut self, desc: ComponentDesc, factory: PcieEndpointFactory) {
+        self.pcie_endpoints
+            .insert(desc.kind.clone(), RegisteredPcieEndpoint { desc, factory });
+    }
+
     pub fn unit(&self, kind: &str) -> Option<&RegisteredUnit> {
         self.units.get(kind)
     }
@@ -136,12 +155,17 @@ impl ComponentRegistry {
         self.memories.get(kind)
     }
 
+    pub fn pcie_endpoint(&self, kind: &str) -> Option<&RegisteredPcieEndpoint> {
+        self.pcie_endpoints.get(kind)
+    }
+
     /// 按 kind 查找描述符（单元或内存）。
     pub fn describe(&self, kind: &str) -> Option<&ComponentDesc> {
         self.units
             .get(kind)
             .map(|entry| &entry.desc)
             .or_else(|| self.memories.get(kind).map(|entry| &entry.desc))
+            .or_else(|| self.pcie_endpoints.get(kind).map(|entry| &entry.desc))
     }
 
     /// 已注册的 kind 列表（已排序）。
@@ -150,9 +174,11 @@ impl ComponentRegistry {
             .units
             .keys()
             .chain(self.memories.keys())
+            .chain(self.pcie_endpoints.keys())
             .map(|kind| kind.as_str())
             .collect();
         kinds.sort_unstable();
+        kinds.dedup();
         kinds
     }
 }
@@ -300,20 +326,13 @@ impl Realizer {
             }
         }
 
-        // 3. 其余总线。IRQ 连接与 PCIe 端点需要单元句柄，留到后续阶段接线。
+        // 3. 其余总线。IRQ 总线在单元创建后接线；PCIe 端点通过注册表挂载。
         let mut irq_router = IrqRouter::new();
         for bus_desc in &expanded.buses {
             match bus_desc {
                 BusDesc::Mem { .. } => {}
-                BusDesc::Irq { id, connections } => {
-                    irq_router.add_bus(IrqBus::new(id.clone()));
-                    if !connections.is_empty() {
-                        warnings.push(format!(
-                            "irq bus '{id}': {} connection(s) not wired yet",
-                            connections.len()
-                        ));
-                    }
-                }
+                // IRQ buses are wired after the units exist (sinks/sources).
+                BusDesc::Irq { .. } => {}
                 BusDesc::Sync {
                     id,
                     participants,
@@ -347,8 +366,35 @@ impl Realizer {
                     };
                     buses.interconnect_buses.insert(id.clone(), bus);
                 }
-                BusDesc::Pcie { id, .. } => {
-                    warnings.push(format!("pcie bus '{id}' is declared but not realized yet"));
+                BusDesc::Pcie {
+                    id,
+                    root_complex,
+                    endpoints,
+                } => {
+                    let mut bus = PcieBus::new(id.clone());
+                    if !root_complex.is_empty() {
+                        warnings.push(format!(
+                            "pcie bus '{id}': root complex '{root_complex}' provider not wired yet"
+                        ));
+                    }
+                    for endpoint in endpoints {
+                        let unit = expanded.units.iter().find(|unit| unit.id == endpoint.unit);
+                        match unit.and_then(|unit| {
+                            self.registry
+                                .pcie_endpoint(&unit.kind)
+                                .map(|provider| (unit, provider))
+                        }) {
+                            Some((unit, provider)) => {
+                                let ep = (provider.factory)(unit, endpoint)?;
+                                bus.add_endpoint(ep);
+                            }
+                            None => warnings.push(format!(
+                                "pcie bus '{id}': no endpoint provider for '{}'",
+                                endpoint.unit
+                            )),
+                        }
+                    }
+                    buses.pcie_buses.insert(id.clone(), bus);
                 }
             }
         }
@@ -371,12 +417,26 @@ impl Realizer {
                     let unit = (registered.factory)(&ctx)?;
                     unit_reg.register(unit);
                 }
-                None => warnings.push(format!(
-                    "unknown unit kind '{}' for '{}'",
-                    desc.kind, desc.id
-                )),
+                None => {
+                    // Endpoint-only components are not executable units.
+                    if self.registry.pcie_endpoint(&desc.kind).is_none() {
+                        warnings.push(format!(
+                            "unknown unit kind '{}' for '{}'",
+                            desc.kind, desc.id
+                        ));
+                    }
+                }
             }
         }
+
+        // 5. IRQ 接线（需要单元存在后取得 sink/source）。
+        wire_irq_buses(
+            &expanded,
+            &unit_reg,
+            &mut buses,
+            &mut irq_router,
+            &mut warnings,
+        );
 
         let mut platform = Platform {
             name: manifest.name.clone(),
@@ -388,7 +448,7 @@ impl Realizer {
             warnings,
         };
 
-        // 5. 让每个单元完成 realize。
+        // 6. 让每个单元完成 realize。
         let ids = platform.unit_reg.all_ids();
         for id in ids {
             if let Some(unit) = platform.unit_reg.get(&id) {
@@ -409,6 +469,70 @@ impl Realizer {
         }
 
         Ok(platform)
+    }
+}
+
+/// 把 Manifest 中的 IRQ 连接接成 IrqLine。
+///
+/// `port` 缺省时取源单元声明中的第一个输出；`irq` 是目标控制器上的线号，
+/// 必须显式声明，否则无法确定映射。
+fn wire_irq_buses(
+    manifest: &Manifest,
+    unit_reg: &UnitRegistry,
+    buses: &mut BusSet,
+    irq_router: &mut IrqRouter,
+    warnings: &mut Vec<String>,
+) {
+    for bus_desc in &manifest.buses {
+        let BusDesc::Irq { id, connections } = bus_desc else {
+            continue;
+        };
+        let mut bus = IrqBus::new(id.clone());
+        for connection in connections {
+            let Some(irq) = connection.irq else {
+                warnings.push(format!(
+                    "irq bus '{id}': connection {}->{} has no `irq` line",
+                    connection.from, connection.to
+                ));
+                continue;
+            };
+            let from = UnitId::new(connection.from.clone());
+            let to = UnitId::new(connection.to.clone());
+
+            let sink = unit_reg
+                .get(&to)
+                .and_then(|unit| unit.lock().ok().and_then(|guard| guard.as_irq_sink()));
+            let Some(sink) = sink else {
+                warnings.push(format!(
+                    "irq bus '{id}': sink '{}' does not expose an IrqSink",
+                    connection.to
+                ));
+                continue;
+            };
+
+            let port = connection.port.clone().or_else(|| {
+                unit_reg.get(&from).and_then(|unit| {
+                    unit.lock().ok().and_then(|guard| {
+                        guard
+                            .irq_source_descs()
+                            .first()
+                            .map(|desc| desc.name.clone())
+                    })
+                })
+            });
+            let Some(port) = port else {
+                warnings.push(format!(
+                    "irq bus '{id}': source '{}' has no irq source port",
+                    connection.from
+                ));
+                continue;
+            };
+
+            let line = IrqLine::new(Arc::clone(&sink), irq);
+            irq_router.register_line(&from, &port, line);
+            bus.connect(from, port, sink, irq);
+        }
+        buses.irq_buses.insert(id.clone(), bus);
     }
 }
 

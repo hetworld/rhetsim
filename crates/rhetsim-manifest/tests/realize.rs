@@ -1,13 +1,15 @@
 //! Generic Realizer assembly tests: descriptors, buses, units and realize().
 
 use rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_core::bus::pcie_bus::{BarDesc, PcieEndpoint};
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::irq::{IrqKind, IrqLine, IrqSink, IrqSourceDesc};
 use rhetsim_core::mem::MemAccessSize;
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use rhetsim_cpu_mock::MockCpu;
 use rhetsim_manifest::{load_from_str, ComponentDesc, ComponentRegistry, Realizer};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn dram_factory(
     desc: &rhetsim_manifest::UnitDesc,
@@ -201,4 +203,250 @@ time_quantum_ns = 1000
     let bus = platform.buses.sync_buses.get("sync0").expect("sync0");
     assert_eq!(bus.participants.len(), 1);
     assert_eq!(bus.time_quantum_ns, 1000);
+}
+
+#[derive(Default)]
+struct SinkState {
+    raised: AtomicBool,
+    irq: AtomicU32,
+}
+
+struct SinkHandle(Arc<SinkState>);
+
+impl IrqSink for SinkHandle {
+    fn raise(&self, irq_num: u32) -> OmniResult<()> {
+        self.0.irq.store(irq_num, Ordering::SeqCst);
+        self.0.raised.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn lower(&self, _irq_num: u32) -> OmniResult<()> {
+        self.0.raised.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn irq_count(&self) -> u32 {
+        64
+    }
+}
+
+struct SinkUnit {
+    id: UnitId,
+    state: Arc<SinkState>,
+}
+
+impl Unit for SinkUnit {
+    fn id(&self) -> &UnitId {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "probe-sink"
+    }
+
+    fn caps(&self) -> UnitCaps {
+        UnitCaps::IRQ_SINK
+    }
+
+    fn as_irq_sink(&self) -> Option<Arc<dyn IrqSink>> {
+        Some(Arc::new(SinkHandle(Arc::clone(&self.state))))
+    }
+}
+
+struct SourceUnit {
+    id: UnitId,
+    line: Arc<Mutex<Option<IrqLine>>>,
+}
+
+impl Unit for SourceUnit {
+    fn id(&self) -> &UnitId {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "probe-src"
+    }
+
+    fn caps(&self) -> UnitCaps {
+        UnitCaps::IRQ_SOURCE
+    }
+
+    fn irq_source_descs(&self) -> &[IrqSourceDesc] {
+        static DESCS: OnceLock<Vec<IrqSourceDesc>> = OnceLock::new();
+        DESCS.get_or_init(|| {
+            vec![IrqSourceDesc {
+                name: "irq".to_string(),
+                kind: IrqKind::LevelSensitive,
+            }]
+        })
+    }
+
+    fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
+        if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {
+            *self.line.lock().expect("source line") = Some(line);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn realize_wires_irq_lines() {
+    let sink_state = Arc::new(SinkState::default());
+    let source_line: Arc<Mutex<Option<IrqLine>>> = Arc::new(Mutex::new(None));
+
+    let mut registry = ComponentRegistry::new();
+    let state = Arc::clone(&sink_state);
+    registry.register_unit(
+        ComponentDesc::new("probe-sink", "0.1.0", UnitCaps::IRQ_SINK),
+        Box::new(move |ctx| {
+            Ok(Box::new(SinkUnit {
+                id: UnitId::new(ctx.desc.id.clone()),
+                state: Arc::clone(&state),
+            }) as Box<dyn Unit>)
+        }),
+    );
+    let line_slot = Arc::clone(&source_line);
+    registry.register_unit(
+        ComponentDesc::new("probe-src", "0.1.0", UnitCaps::IRQ_SOURCE),
+        Box::new(move |ctx| {
+            Ok(Box::new(SourceUnit {
+                id: UnitId::new(ctx.desc.id.clone()),
+                line: Arc::clone(&line_slot),
+            }) as Box<dyn Unit>)
+        }),
+    );
+
+    let manifest = load_from_str(
+        r#"
+name = "irq-wiring"
+
+[[units]]
+id = "src0"
+kind = "probe-src"
+
+[[units]]
+id = "sink0"
+kind = "probe-sink"
+
+[[buses]]
+kind = "irq"
+id = "irq0"
+
+[[buses.connections]]
+from = "src0"
+to = "sink0"
+port = "irq"
+irq = 7
+"#,
+    )
+    .expect("parse manifest");
+
+    let platform = Realizer::new(Arc::new(registry))
+        .realize(&manifest)
+        .expect("realize");
+
+    assert!(platform.buses.irq_buses.contains_key("irq0"));
+    assert!(platform.warnings.is_empty(), "{:?}", platform.warnings);
+
+    // The source fetched its line during realize, and raising it reaches the sink.
+    let line = source_line
+        .lock()
+        .expect("source line")
+        .clone()
+        .expect("source realize fetched the line");
+    line.raise().expect("raise");
+    assert!(sink_state.raised.load(Ordering::SeqCst));
+    assert_eq!(sink_state.irq.load(Ordering::SeqCst), 7);
+
+    // The router exposes the same line for direct callers.
+    let router_line = platform
+        .irq_router
+        .get_line(&UnitId::new("src0"), "irq")
+        .expect("router line");
+    router_line.raise().expect("raise via router");
+}
+
+struct ProbeEndpoint {
+    bdf: (u8, u8, u8),
+}
+
+impl PcieEndpoint for ProbeEndpoint {
+    fn bdf(&self) -> (u8, u8, u8) {
+        self.bdf
+    }
+
+    fn bars(&self) -> &[BarDesc] {
+        &[]
+    }
+
+    fn config_read(&self, _offset: u16, _size: MemAccessSize) -> OmniResult<u32> {
+        Ok(0)
+    }
+
+    fn config_write(&self, _offset: u16, _size: MemAccessSize, _val: u32) -> OmniResult<()> {
+        Ok(())
+    }
+
+    fn dma_read_host(&self, _host_addr: u64, _buf: &mut [u8]) -> OmniResult<()> {
+        Ok(())
+    }
+
+    fn dma_write_host(&self, _host_addr: u64, _buf: &[u8]) -> OmniResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn realize_attaches_pcie_endpoints() {
+    let mut registry = registry();
+    registry.register_pcie_endpoint(
+        ComponentDesc::new("probe-ep", "0.1.0", UnitCaps::ADDRESSABLE),
+        Box::new(|_unit, endpoint| {
+            Ok(Arc::new(ProbeEndpoint {
+                bdf: (endpoint.bus, endpoint.device, endpoint.function),
+            }) as Arc<dyn PcieEndpoint>)
+        }),
+    );
+
+    let manifest = load_from_str(
+        r#"
+name = "pcie-wiring"
+
+[[units]]
+id = "rc0"
+kind = "cpu"
+
+[[units]]
+id = "ep0"
+kind = "probe-ep"
+
+[[buses]]
+kind = "pcie"
+id = "pcie0"
+root_complex = "rc0"
+
+[[buses.endpoints]]
+unit = "ep0"
+bus = 1
+device = 2
+function = 3
+"#,
+    )
+    .expect("parse manifest");
+
+    let platform = Realizer::new(Arc::new(registry))
+        .realize(&manifest)
+        .expect("realize");
+
+    let bus = platform.buses.pcie_buses.get("pcie0").expect("pcie0");
+    assert_eq!(bus.endpoints.len(), 1);
+    assert_eq!(bus.endpoints[0].bdf(), (1, 2, 3));
+    assert!(
+        platform
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("root complex 'rc0'")),
+        "{:?}",
+        platform.warnings
+    );
 }

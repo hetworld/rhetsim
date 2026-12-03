@@ -132,8 +132,16 @@ pub struct MemTargetDesc {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IrqConnectionDesc {
+    /// Source unit id.
     pub from: String,
+    /// Sink unit id (an interrupt controller).
     pub to: String,
+    /// Source port name; defaults to the source's first `irq_source_descs` entry.
+    #[serde(default)]
+    pub port: Option<String>,
+    /// Sink line number. Required to wire the connection.
+    #[serde(default)]
+    pub irq: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
