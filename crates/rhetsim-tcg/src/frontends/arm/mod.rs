@@ -9,4 +9,4 @@
 pub mod decode;
 pub mod jit;
 
-pub use jit::{ArmFrontend, ArmHelperContext, ArmJitEngine, ArmJitState};
+pub use jit::{ArmFrontend, ArmHelperContext, ArmJitEngine, ArmJitState, EXIT_BLOCK_END, EXIT_SVC};

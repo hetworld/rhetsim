@@ -804,7 +804,7 @@ fn emit_instruction(
         }
         Instruction::Nop => {}
         Instruction::Svc { .. } => {
-            emit_exit_const(builder, ctx, insn_pc.wrapping_add(4), EXIT_SVC);
+            emit_exit_const(builder, ctx, insn_pc, EXIT_SVC);
             builder.ins().jump(ctx.exit_block, &[]);
             return true;
         }

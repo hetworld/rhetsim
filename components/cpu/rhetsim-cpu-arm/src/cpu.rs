@@ -7,6 +7,7 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::MemAccessSize;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_intc_gicv3::Gicv3;
+use rhetsim_tcg::frontends::arm::{ArmHelperContext, ArmJitEngine, ArmJitState, EXIT_SVC};
 use std::sync::Arc;
 
 const SYSREG_NZCV: u16 = 0xDA10;
@@ -41,6 +42,17 @@ pub struct ArmCpu {
     backend: MemBackend,
     gic: Option<Arc<Gicv3>>,
     cpu_id: usize,
+    jit: Option<ArmJitEngine>,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn default_jit() -> Option<ArmJitEngine> {
+    Some(ArmJitEngine::new())
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn default_jit() -> Option<ArmJitEngine> {
+    None
 }
 
 impl ArmCpu {
@@ -63,6 +75,7 @@ impl ArmCpu {
             },
             gic: None,
             cpu_id: 0,
+            jit: default_jit(),
         }
     }
 
@@ -83,6 +96,7 @@ impl ArmCpu {
             backend: MemBackend::Bus { bus },
             gic: None,
             cpu_id: 0,
+            jit: default_jit(),
         }
     }
 
@@ -114,6 +128,27 @@ impl ArmCpu {
     }
     pub fn set_sp(&mut self, sp: u64) {
         self.sp = sp;
+    }
+
+    pub fn set_jit_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.jit.is_none() {
+                self.jit = default_jit();
+            }
+        } else {
+            self.jit = None;
+        }
+    }
+
+    pub fn set_jit_hot_threshold(&mut self, threshold: u32) {
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_hot_threshold(threshold);
+        }
+    }
+
+    /// (compiled blocks, block executions, invalidations) when the JIT is on.
+    pub fn jit_stats(&self) -> Option<(u64, u64, u64)> {
+        self.jit.as_ref().map(|jit| jit.stats())
     }
     pub fn pc(&self) -> u64 {
         self.pc
@@ -1023,6 +1058,54 @@ impl ArmCpu {
             }
         }
     }
+    fn jit_load(cpu_ptr: *mut u8, addr: u64, size: u64) -> u64 {
+        let cpu = unsafe { &*(cpu_ptr as *const ArmCpu) };
+        cpu.mem_read(addr, size as usize)
+    }
+
+    fn jit_store(cpu_ptr: *mut u8, addr: u64, size: u64, value: u64) {
+        let cpu = unsafe { &mut *(cpu_ptr as *mut ArmCpu) };
+        cpu.mem_write(addr, size as usize, value);
+    }
+
+    fn jit_step(&mut self) -> bool {
+        let jit = match self.jit.as_mut() {
+            Some(jit) => jit as *mut ArmJitEngine,
+            None => return false,
+        };
+        let mut state = ArmJitState {
+            regs: self.regs,
+            sp: self.sp,
+            pc: self.pc,
+            nzcv: self.nzcv as u64,
+            exit_reason: 0,
+            exit_pc: 0,
+            insn_count: 0,
+        };
+        let self_ptr = self as *mut ArmCpu as *mut u8;
+        let mut context = ArmHelperContext {
+            cpu_ptr: self_ptr,
+            load_fn: Self::jit_load,
+            store_fn: Self::jit_store,
+        };
+        let fetch = |pc: u64| -> Result<u64, (u64, u64)> {
+            let cpu = unsafe { &*(self_ptr as *const ArmCpu) };
+            Ok(cpu.mem_read(pc, 4))
+        };
+        let jit = unsafe { &mut *jit };
+        if !jit.execute(&mut state, &mut context, &fetch) {
+            return false;
+        }
+        self.regs = state.regs;
+        self.sp = state.sp;
+        self.nzcv = state.nzcv as u32;
+        self.pc = state.pc;
+        self.insn_count += state.insn_count;
+        if state.exit_reason == EXIT_SVC {
+            self.halted = true;
+        }
+        true
+    }
 }
 
 impl Unit for ArmCpu {
@@ -1047,6 +1130,9 @@ impl Unit for ArmCpu {
         self.spsr_el1 = 0;
         self.halted = false;
         self.insn_count = 0;
+        if let Some(jit) = self.jit.as_mut() {
+            jit.invalidate_all();
+        }
         Ok(())
     }
 
@@ -1059,8 +1145,17 @@ impl ExecutionBackend for ArmCpu {
     fn exec(&mut self, budget_ns: u64) -> OmniResult<u64> {
         let mut executed = 0u64;
         while executed < budget_ns && !self.halted {
-            self.step();
-            executed += 1;
+            if self.check_interrupt() {
+                executed += 1;
+                continue;
+            }
+            let before = self.insn_count;
+            let used_jit = self.jit_step();
+            if !used_jit {
+                self.step();
+            }
+            let ran = self.insn_count - before;
+            executed += ran.max(1);
         }
         Ok(executed)
     }
@@ -1101,6 +1196,9 @@ impl ExecutionBackend for ArmCpu {
         buf4.copy_from_slice(&data[264..268]);
         self.nzcv = u32::from_le_bytes(buf4);
         self.halted = data[268] != 0;
+        if let Some(jit) = self.jit.as_mut() {
+            jit.invalidate_all();
+        }
         Ok(())
     }
 
@@ -1295,5 +1393,48 @@ mod tests {
         ]);
         cpu.exec(10).unwrap();
         assert_eq!(cpu.reg(2), 0xFF);
+    }
+
+    #[test]
+    fn test_jit_movz_add() {
+        let mut cpu = cpu_with(&[
+            0xD2800140, // MOVZ X0, #10
+            0xD2800281, // MOVZ X1, #20
+            0x8B010002, // ADD X2, X0, X1
+            0xD4000001, // SVC #0
+        ]);
+        cpu.set_jit_hot_threshold(1);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(2), 30);
+        assert!(cpu.jit_stats().unwrap().0 > 0);
+    }
+
+    #[test]
+    fn test_jit_loop_countdown() {
+        let mut cpu = cpu_with(&[
+            0xD28000A0, // MOVZ X0, #5
+            0xD1000400, // SUB X0, X0, #1
+            0xB5FFFFE0, // CBNZ X0, -4
+            0xD2800021, // MOVZ X1, #1
+            0xD4000001, // SVC #0
+        ]);
+        cpu.set_jit_hot_threshold(1);
+        cpu.exec(100).unwrap();
+        assert_eq!(cpu.reg(0), 0);
+        assert_eq!(cpu.reg(1), 1);
+        assert!(cpu.jit_stats().unwrap().0 > 0);
+    }
+
+    #[test]
+    fn test_jit_falls_back_for_sdiv() {
+        let mut cpu = cpu_with(&[
+            0xD2800540, // MOVZ X0, #42
+            0xD28000E1, // MOVZ X1, #7
+            0x9AC10C02, // SDIV X2, X0, X1 (not in the JIT subset)
+            0xD4000001, // SVC #0
+        ]);
+        cpu.set_jit_hot_threshold(1);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(2), 6);
     }
 }
