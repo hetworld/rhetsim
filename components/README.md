@@ -10,12 +10,13 @@ transport they happen to use.
 | `virtio/` | Transport-independent virtio framework: split virtqueues, feature/status handling, virtio-pci transport. Device backends live in their class directories. |
 | `net/` | Network devices (virtio-net today, e1000/nvme-style additions later). |
 | `storage/` | Block devices and disk image formats (virtio-blk today, NVMe/SCSI later). |
-| `char/` | Serial/console/input/random devices. |
+| `char/` | Character devices: virtio-console and virtio-rng backends; the legacy MMIO console device also lives here. |
 | `memory/` | RAM/ROM models. |
 | `intc/` | Interrupt controllers (CLINT, PLIC, GICv3). |
 | `cache/` | Cache models. |
 | `accel/` | GPU/DPU/accelerator models. |
-| `io/` | Generic controllers that do not fit another class (DMA, mailbox). |
+| `io/` | MMIO I/O controllers and simple peripherals (UART, DMA, mailbox). |
+| `misc/` | Platform-specific test helpers (SiFive test finisher). |
 
 ## Layering
 
@@ -47,8 +48,8 @@ Rules of thumb:
   future virtio-scsi/NVMe) depend on it instead of owning the format code.
 - CPU crates may host a device only as temporary glue; reusable device
   models live in component crates with no KVM dependency.
-- Add a new category only when its second member is needed; do not create
-  empty directories.
+- Add a new category only when its architectural role is durable; do not
+  create empty directories.
 
 `rhetsim-io-pcie` and `rhetsim-io-virtio` were moved to
 `bus/rhetsim-bus-pci` and `virtio/rhetsim-virtio`, keeping their existing

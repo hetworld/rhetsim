@@ -13,6 +13,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+pub mod mmio;
+
+pub use mmio::MmioConsole;
+
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTIO_CONSOLE_F_SIZE: u64 = 1 << 0;
 const VIRTIO_CONSOLE_COLS: u16 = 80;

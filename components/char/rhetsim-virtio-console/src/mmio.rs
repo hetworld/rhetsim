@@ -1,4 +1,6 @@
-//! VirtIO MMIO console device (legacy stub) — simplified transport v2 with direct data ports.
+//! VirtIO MMIO console device (legacy stub) — simplified transport v2 with
+//! direct data ports. Used by the heterogeneous reference platforms; the
+//! virtio-pci console backend lives in the parent crate.
 //!
 //! Register map (VirtIO MMIO transport v2):
 //!   0x000  MagicValue      (R)   0x74726976
@@ -56,7 +58,7 @@ struct VirtioState {
     driver_features: u32,
 }
 
-pub struct VirtioConsole {
+pub struct MmioConsole {
     id: UnitId,
     base: u64,
     state: RwLock<VirtioState>,
@@ -64,7 +66,7 @@ pub struct VirtioConsole {
     rx_buf: RwLock<VecDeque<u8>>,
 }
 
-impl VirtioConsole {
+impl MmioConsole {
     pub fn new(id: &str, base: u64) -> Self {
         Self {
             id: UnitId::new(id),
@@ -93,7 +95,7 @@ impl VirtioConsole {
     }
 }
 
-impl Unit for VirtioConsole {
+impl Unit for MmioConsole {
     fn id(&self) -> &UnitId {
         &self.id
     }
@@ -121,7 +123,7 @@ impl Unit for VirtioConsole {
     }
 }
 
-impl MemTarget for VirtioConsole {
+impl MemTarget for MmioConsole {
     fn target_id(&self) -> u32 {
         0
     }
@@ -187,7 +189,7 @@ mod tests {
 
     #[test]
     fn test_magic_version_device_id() {
-        let dev = VirtioConsole::new("vcon0", 0);
+        let dev = MmioConsole::new("vcon0", 0);
         assert_eq!(dev.read(REG_MAGIC, MemAccessSize::U32).unwrap(), 0x74726976);
         assert_eq!(dev.read(REG_VERSION, MemAccessSize::U32).unwrap(), 2);
         assert_eq!(dev.read(REG_DEVICE_ID, MemAccessSize::U32).unwrap(), 3);
@@ -199,7 +201,7 @@ mod tests {
 
     #[test]
     fn test_tx_output() {
-        let dev = VirtioConsole::new("vcon0", 0);
+        let dev = MmioConsole::new("vcon0", 0);
         dev.write(REG_TX_DATA, MemAccessSize::U8, b'H' as u64)
             .unwrap();
         dev.write(REG_TX_DATA, MemAccessSize::U8, b'i' as u64)
@@ -209,7 +211,7 @@ mod tests {
 
     #[test]
     fn test_rx_input() {
-        let dev = VirtioConsole::new("vcon0", 0);
+        let dev = MmioConsole::new("vcon0", 0);
         dev.push_rx(b"AB");
         assert_eq!(
             dev.read(REG_RX_DATA, MemAccessSize::U8).unwrap(),
@@ -224,7 +226,7 @@ mod tests {
 
     #[test]
     fn test_status_register() {
-        let dev = VirtioConsole::new("vcon0", 0);
+        let dev = MmioConsole::new("vcon0", 0);
         assert_eq!(dev.read(REG_STATUS, MemAccessSize::U32).unwrap(), 0);
         dev.write(REG_STATUS, MemAccessSize::U32, 0x0F).unwrap();
         assert_eq!(dev.read(REG_STATUS, MemAccessSize::U32).unwrap(), 0x0F);
@@ -232,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_interrupt_ack_clears() {
-        let dev = VirtioConsole::new("vcon0", 0);
+        let dev = MmioConsole::new("vcon0", 0);
         dev.push_rx(b"X");
         assert_eq!(
             dev.read(REG_INTERRUPT_STATUS, MemAccessSize::U32).unwrap(),
@@ -247,14 +249,14 @@ mod tests {
 
     #[test]
     fn test_queue_ready() {
-        let dev = VirtioConsole::new("vcon0", 0);
+        let dev = MmioConsole::new("vcon0", 0);
         dev.write(REG_QUEUE_READY, MemAccessSize::U32, 1).unwrap();
         assert_eq!(dev.read(REG_QUEUE_READY, MemAccessSize::U32).unwrap(), 1);
     }
 
     #[test]
     fn test_reset_clears_state() {
-        let mut dev = VirtioConsole::new("vcon0", 0);
+        let mut dev = MmioConsole::new("vcon0", 0);
         dev.write(REG_STATUS, MemAccessSize::U32, 0x0F).unwrap();
         dev.write(REG_TX_DATA, MemAccessSize::U8, b'Z' as u64)
             .unwrap();

@@ -29,3 +29,4 @@ rhetsim-io-dma      = { path = "../../components/io/rhetsim-io-dma" }
 rhetsim-cpu-arm     = { path = "../../components/cpu/rhetsim-cpu-arm" }
 rhetsim-bus-pci     = { path = "../../components/bus/rhetsim-bus-pci" }
 rhetsim-virtio      = { path = "../../components/virtio/rhetsim-virtio" }
+rhetsim-virtio-console = { path = "../../components/char/rhetsim-virtio-console" }
