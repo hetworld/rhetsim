@@ -3,8 +3,9 @@
  * RhetSim heterogeneous RISC-V SoC PCIe endpoint UAPI.
  *
  * This header is shared by the guest kernel driver, its examples and the
- * user-space ABI assertions. BAR offsets and register bits mirror
- * components/accel/rhetsim-accel-riscv-soc/src/regs.rs; keep them in sync.
+ * user-space ABI assertions. It is the canonical source for the numeric UAPI
+ * constants; the device model generates its Rust constants from this header
+ * in components/accel/rhetsim-accel-riscv-soc/build.rs.
  *
  * The M1-M3 interface is frozen:
  *   - PCI IDs 1b36:5256 and BAR0 layout;
