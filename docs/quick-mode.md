@@ -188,9 +188,10 @@ unavailable.
 
 Quick mode can attach the accelerator-class PCIe endpoint (`1b36:5256`) to the
 x86 KVM machine. The endpoint contains a 4-hart RISC-V SoC; `--riscv-soc` alone
-exposes its bare-metal job interface, while `--inner-os <dir>` boots OpenSBI and
-Linux inside it from a bundle containing `fw_jump.bin`, `Image`, `inner.dtb` and
-`initramfs.cpio`.
+exposes its bare-metal job interface and loads the platform firmware image
+(`--riscv-soc-firmware` or `RHETSIM_RISCV_SOC_FIRMWARE`), while `--inner-os
+<dir>` boots OpenSBI and Linux inside it from a bundle containing
+`fw_jump.bin`, `Image`, `inner.dtb` and `initramfs.cpio`.
 
 ```bash
 rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd rootfs.cpio \
@@ -203,6 +204,7 @@ rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd rootfs.cpio \
 | Flag | Meaning |
 |---|---|
 | `--riscv-soc` | Attach the PCIe endpoint with a 4-hart RISC-V SoC |
+| `--riscv-soc-firmware <path>` | Bare-metal inner SoC firmware (default: `$RHETSIM_RISCV_SOC_FIRMWARE`) |
 | `--inner-os <dir>` | Boot the inner OpenSBI/Linux bundle (needs a bzImage payload) |
 | `--inner-uart-log <path>` | Write the inner SoC UART to a file (default: stdout) |
 | `--inner-uart-input <fifo>` | Feed host keyboard bytes to the inner UART (needs `--inner-os`) |
@@ -226,6 +228,7 @@ Manifest mode uses the corresponding `[units.config]` keys:
 
 ```toml
 riscv_soc = true
+riscv_soc_firmware = "hetero.bin"       # bare-metal firmware (or env fallback)
 riscv_soc_inner_os = "m5d"              # bundle directory
 riscv_soc_inner_uart_log = "inner.log"
 riscv_soc_inner_uart_input = "inner.in"

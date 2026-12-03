@@ -169,7 +169,8 @@ v2/v3 镜像（含压缩 cluster）必须未加密且不依赖 backing file。�
 ## 异构 RISC-V SoC endpoint
 
 快速模式可以把加速器类 PCIe endpoint（`1b36:5256`）挂到 x86 KVM 机器上。
-endpoint 内含 4-hart RISC-V SoC；只给 `--riscv-soc` 时暴露裸机作业接口，
+endpoint 内含 4-hart RISC-V SoC；只给 `--riscv-soc` 时暴露裸机作业接口并从
+`--riscv-soc-firmware` 或 `RHETSIM_RISCV_SOC_FIRMWARE` 加载平台固件镜像，
 `--inner-os <dir>` 则会从包含 `fw_jump.bin`、`Image`、`inner.dtb` 和
 `initramfs.cpio` 的 bundle 中启动内层 OpenSBI/Linux。
 
@@ -184,6 +185,7 @@ rhetsim-cli -machine x86-kvm -kernel vmlinuz -initrd rootfs.cpio \
 | 选项 | 说明 |
 |---|---|
 | `--riscv-soc` | 挂载带 4-hart RISC-V SoC 的 PCIe endpoint |
+| `--riscv-soc-firmware <path>` | 裸机内层 SoC 固件（默认 `$RHETSIM_RISCV_SOC_FIRMWARE`） |
 | `--inner-os <dir>` | 启动内层 OpenSBI/Linux bundle（需要 bzImage 负载） |
 | `--inner-uart-log <path>` | 内层 SoC UART 写入文件（默认 stdout） |
 | `--inner-uart-input <fifo>` | 把宿主键盘字节送入内层 UART（需要 `--inner-os`） |
@@ -205,6 +207,7 @@ manifest 模式使用对应的 `[units.config]` 键：
 
 ```toml
 riscv_soc = true
+riscv_soc_firmware = "hetero.bin"       # 裸机固件（或环境变量回退）
 riscv_soc_inner_os = "m5d"              # bundle 目录
 riscv_soc_inner_uart_log = "inner.log"
 riscv_soc_inner_uart_input = "inner.in"
