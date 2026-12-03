@@ -266,7 +266,8 @@ pipeline, additional frontends and the RTL bridge remain planned.
   RISC-V frontend (migrated); custom IR, optimizer passes and additional
   frontends planned
 - x86-64 host backend (JIT to host machine)
-- ARM frontend and further RISC-V/ARM coverage on the TCG pipeline
+- ARM frontend core integer subset (landed); full ARM and further RISC-V/ARM
+  coverage on the TCG pipeline planned
 - RtlBackend interface + FPGA bridge driver
 - Mixed-precision co-simulation (functional + cycle-accurate)
 

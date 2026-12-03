@@ -2358,9 +2358,10 @@ Ported from QEMU TCG, but interface boundaries are completely redefined
 ```
 
 > Current implementation: `TcgEngine` owns the TB cache, tiering and dispatch
-> (`rhetsim-tcg/src/engine.rs`); the Cranelift RISC-V frontend lives in
-> `frontends/riscv/` and the host backend in `host_backends/x86_64/`. The
-> interfaces below are the shared boundary for additional frontends and
+> (`rhetsim-tcg/src/engine.rs`); the Cranelift RISC-V and ARM frontends live in
+> `frontends/riscv/` and `frontends/arm/` (the ARM frontend currently covers
+> the core integer subset), and the host backend in `host_backends/x86_64/`.
+> The interfaces below are the shared boundary for additional frontends and
 > backends; a custom TCG IR remains planned.
 
 ### 5.1  TcgEngine — TCG Engine Main Interface

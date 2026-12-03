@@ -682,6 +682,7 @@ dependencies = [
  "rhetsim-core",
  "rhetsim-intc-gicv3",
  "rhetsim-mem-dram",
+ "rhetsim-tcg",
 ]
 
 [[package]]

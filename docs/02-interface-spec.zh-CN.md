@@ -2351,9 +2351,10 @@ TCG IR 是内部实现细节，不暴露给其他 crate
 ```
 
 > 当前实现：`TcgEngine` 负责 TB cache、分层编译和 dispatch
-> （`rhetsim-tcg/src/engine.rs`）；Cranelift RISC-V 前端位于
-> `frontends/riscv/`，宿主后端位于 `host_backends/x86_64/`。下面的接口是
-> 后续前端/后端的公共边界；自研 TCG IR 仍为计划中。
+> （`rhetsim-tcg/src/engine.rs`）；Cranelift RISC-V 与 ARM 前端分别位于
+> `frontends/riscv/` 和 `frontends/arm/`（ARM 前端目前覆盖核心整数子集），
+> 宿主后端位于 `host_backends/x86_64/`。下面的接口是后续前端/后端的公共
+> 边界；自研 TCG IR 仍为计划中。
 
 ### 8.1  TcgEngine — TCG 引擎主接口
 

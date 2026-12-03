@@ -281,7 +281,7 @@ rhetsim/
 │   ├── rhetsim-runtime/     # Scheduler, UnitThread, SimClock, BootSequencer
 │   ├── rhetsim-platform/    # Platform presets, DTB builder and validation
 │   ├── rhetsim-fdt/         # FDT tree, DTS printer and /chosen patcher
-│   ├── rhetsim-tcg/         # TCG engine: frontend/backend traits, TB cache, Cranelift RISC-V frontend
+│   ├── rhetsim-tcg/         # TCG engine: frontend/backend traits, TB cache, Cranelift RISC-V/ARM frontends
 │   └── rhetsim-compat/      # L4: QEMU CLI parser and QMP server
 ├── components/              # Hardware component library
 │   ├── cpu/                 # ARM, RISC-V, x86 KVM, Mock
