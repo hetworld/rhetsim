@@ -10,57 +10,81 @@ may reference or copy these files, or provide their own.
 
 ```text
 reference/
-├── embedded/     rv64imac / U74 / C908 reference platforms and kernel config
-├── server/       server-class platforms (RV64GC Ubuntu, aarch64 virt)
-├── hetero/       heterogeneous compositions (CPU + accelerator)
-└── topology/     layered Machine / Board / SoC compositions
+├── embedded/                  # embedded-class machines
+│   ├── riscv-virt/            # machine
+│   │   ├── machine.toml
+│   │   ├── board.toml
+│   │   └── soc/
+│   │       └── riscv-virt.{toml,dts,dtb}
+│   ├── k230/
+│   │   ├── machine.toml
+│   │   ├── board.toml
+│   │   └── soc/
+│   │       └── riscv-virt-c908-full.{toml,dts,dtb}
+│   ├── visionfive2/
+│   │   ├── machine.toml
+│   │   ├── board.toml
+│   │   └── soc/
+│   │       └── riscv-virt-u74.{toml,dts,dtb}
+│   └── linux-rv64imac.config  # shared kernel configuration
+├── server/                    # server-class machines
+│   └── riscv-virt-advanced/
+│       ├── machine.toml
+│       ├── board.toml
+│       └── soc/
+│           └── riscv-virt-advanced.{toml,dts,dtb}
+└── hetero/                    # heterogeneous machine
+    ├── machine.toml
+    ├── board.toml
+    └── soc/
+        └── arm-riscv-gpgpu.toml
 ```
 
-`embedded/` holds the flat 2-hart `riscv-virt`, `riscv-virt-u74`,
-`riscv-virt-c908`, `riscv-virt-c908-full` manifests with their DTS/DTB, plus
-`riscv-soc.toml` and the `linux-rv64imac.config` kernel configuration.
-`server/` holds `riscv-virt-advanced` (RV64GC, Ubuntu server image) and
-`aarch64-virt.toml`.
+The semantic hierarchy is **machine ⊃ board ⊃ soc**:
 
-## Layered topology
+- `machine.toml` is the physical host: it selects the board and owns the boot
+  description (firmware, kernel, initrd, DTB, bootargs).
+- `board.toml` is the motherboard: DRAM, external devices and board-side
+  address windows. It names the SoC it contains with `soc = "soc/<profile>.toml"`.
+- `soc/<profile>.toml` is the chip: CPUs, interrupt controllers and the chip
+  address map. The adjacent `.dts`/`.dtb` describe the same SoC profile.
 
-`topology/` is the authoring form for physical machines. Each machine has a
-self-contained directory:
+`riscv-virt`, `k230` and `visionfive2` are machine names; `riscv-virt-c908-full`
+and `riscv-virt-u74` are the SoC profiles they contain. A machine may contain
+multiple SoC profile files under `soc/`, but the reference boards are
+deliberately **per machine**, not shared: an embedded board is designed around
+its SoC, and a generic "socket" board hides real differences. Reusing a board
+across machines is a user-side choice.
 
-```text
-topology/<machine>/
-├── machine.toml   # the physical host: boot, DTB, selects a board
-├── board.toml     # the motherboard: DRAM, external devices, SoC socket
-└── soc.toml       # the chip: CPUs, interrupt controllers, chip address map
+## Flat manifests
+
+The flat `Manifest` is a runtime format, not an authoring format. There are no
+hand-written flat platform files in `reference/`; generate one from a machine
+when a tool needs a single file:
+
+```bash
+rhetsim-cli platforms/reference/embedded/riscv-virt/machine.toml --flatten
+rhetsim-cli platforms/reference/embedded/riscv-virt/machine.toml \
+  --flatten --manifest-out /tmp/riscv-virt.toml
 ```
 
-The semantic hierarchy is **machine ⊃ board ⊃ soc**: a machine contains a
-board, and the board contains its SoC. `machine.toml` selects `board.toml`;
-`board.toml` selects `soc.toml`. The loader merges the three layers into the
-flat `Manifest` the simulator consumes.
+The layered machine can also be passed to the simulator directly; the loader
+merges machine, board and SoC into the same flat manifest.
 
-Built-in reference boards are deliberately **per machine**, not shared: an
-embedded board is designed around its SoC, and a generic "socket" board hides
-real differences (DRAM size, external devices, address windows). Reusing a
-board across machines is a user-side choice: a user platform may point several
-machines at the same board file, but the in-tree reference set does not.
+## Migration notes
 
-The flat `embedded/*.toml` and `server/*.toml` manifests remain the
-compatibility fixtures and the runtime inputs used by existing instances.
-The layered machines must resolve to the same flat content; the topology tests
-compare them.
+The following files existed before the machine-directory layout and have no
+replacement at the same path:
 
-## Paths
-
-A machine's `[boot] dtb` is relative to its own directory, so it points into
-the class directory:
-
-```toml
-# topology/riscv-virt/machine.toml
-[boot]
-dtb = "../../embedded/riscv-virt.dtb"
-
-# topology/riscv-virt-advanced/machine.toml
-[boot]
-dtb = "../../server/riscv-virt-advanced.dtb"
-```
+- `embedded/riscv-virt.toml`, `embedded/riscv-virt-u74.toml`,
+  `embedded/riscv-virt-c908-full.toml` and `server/riscv-virt-advanced.toml`
+  were hand-written flat manifests. Their content now lives in the machine,
+  board and SoC layers; regenerate a flat form with `--flatten`.
+- `embedded/riscv-virt-c908.{toml,dts,dtb}` (the non-full C908 profile) had no
+  reference machine and was removed. `k230` uses the C908-full profile.
+- `embedded/riscv-soc.toml` was an unused single-CPU example and was removed.
+- `server/aarch64-virt.toml` was an unused standalone ARM manifest and was
+  removed.
+- `platforms/reference/.gitkeep` was removed; the directory is populated.
+- `embedded/linux-rv64imac.config` keeps its path; it is a class-level shared
+  kernel configuration, not part of a machine.

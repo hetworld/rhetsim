@@ -73,27 +73,27 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn reference_dtb(name: &str) -> PathBuf {
-        let dir = if name == "riscv-virt-advanced.dtb" {
-            "server"
-        } else {
-            "embedded"
-        };
+    fn reference_dtb(machine: &str, name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../platforms/reference")
-            .join(dir)
+            .join(machine)
+            .join("soc")
             .join(name)
     }
 
     #[test]
     fn reads_isa_from_reference_dtbs() {
-        for (name, prefix) in [
-            ("riscv-virt.dtb", "rv64imac"),
-            ("riscv-virt-u74.dtb", "rv64imafdc_"),
-            ("riscv-virt-c908.dtb", "rv64imafdc_"),
-            ("riscv-virt-advanced.dtb", "rv64imafdc_"),
+        for (machine, name, prefix) in [
+            ("embedded/riscv-virt", "riscv-virt.dtb", "rv64imac"),
+            ("embedded/visionfive2", "riscv-virt-u74.dtb", "rv64imafdc_"),
+            ("embedded/k230", "riscv-virt-c908-full.dtb", "rv64imafdc_"),
+            (
+                "server/riscv-virt-advanced",
+                "riscv-virt-advanced.dtb",
+                "rv64imafdc_",
+            ),
         ] {
-            let isa = read_cpu_isa_file(&reference_dtb(name)).expect(name);
+            let isa = read_cpu_isa_file(&reference_dtb(machine, name)).expect(name);
             assert_eq!(isa.len(), 2, "{name} should describe two CPUs");
             assert!(isa[0].starts_with(prefix), "{name}: {}", isa[0]);
             assert_eq!(isa[0], isa[1], "{name} harts should agree");
@@ -108,14 +108,14 @@ mod tests {
 
     #[test]
     fn counts_reference_dtb_cpus() {
-        for name in [
-            "riscv-virt.dtb",
-            "riscv-virt-u74.dtb",
-            "riscv-virt-c908.dtb",
-            "riscv-virt-advanced.dtb",
+        for (machine, name) in [
+            ("embedded/riscv-virt", "riscv-virt.dtb"),
+            ("embedded/visionfive2", "riscv-virt-u74.dtb"),
+            ("embedded/k230", "riscv-virt-c908-full.dtb"),
+            ("server/riscv-virt-advanced", "riscv-virt-advanced.dtb"),
         ] {
             let count = count_cpu_nodes_bytes(
-                &std::fs::read(reference_dtb(name)).expect("read reference DTB"),
+                &std::fs::read(reference_dtb(machine, name)).expect("read reference DTB"),
             )
             .expect(name);
             assert_eq!(count, 2, "{name} should describe two CPUs");

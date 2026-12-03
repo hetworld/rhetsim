@@ -5,4 +5,4 @@ name = "riscv-virt-advanced"
 board = "board.toml"
 
 [boot]
-dtb = "../../server/riscv-virt-advanced.dtb"
+dtb = "soc/riscv-virt-advanced.dtb"

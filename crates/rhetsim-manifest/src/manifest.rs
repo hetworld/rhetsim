@@ -28,7 +28,7 @@ pub struct UnitDesc {
     pub backend: BackendKind,
     #[serde(default)]
     pub timing: TimingKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub config: serde_json::Value,
     #[serde(default)]
     pub sub_units: Vec<UnitDesc>,

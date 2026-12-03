@@ -1992,19 +1992,19 @@ component still consume one `Manifest`. A layered composition is an authoring
 format that is resolved into that flat Manifest at load time.
 
 ```toml
-# topology/riscv-virt/machine.toml
+# platforms/reference/embedded/riscv-virt/machine.toml
 name = "riscv-virt"
 board = "board.toml"
 
 [boot]
-dtb = "../../embedded/riscv-virt.dtb"
+dtb = "soc/riscv-virt.dtb"
 ```
 
-- **SoC** (`soc.toml`) — chip-level units (CPU cores, CLINT, PLIC), the
-  chip-side address map and the CPU profile/ISA declaration.
+- **SoC** (`soc/<profile>.toml`) — chip-level units (CPU cores, CLINT, PLIC),
+  the chip-side address map and the CPU profile/ISA declaration.
 - **Board** (`board.toml`) — DRAM, external devices and the board-side
-  address windows. It names the SoC it contains (`soc = "soc.toml"`) and may
-  declare a board `dts`.
+  address windows. It names the SoC it contains
+  (`soc = "soc/riscv-virt.toml"`) and may declare a board `dts`.
 - **Machine** (`machine.toml`) — selects one board and owns firmware, kernel,
   initrd, DTB and bootargs.
 
@@ -2031,10 +2031,13 @@ The loader validates the merged manifest:
    board DTS when no DTB is present); the `g` and `b` aliases are expanded.
 
 Flat manifests skip rules 4–5 and keep working unchanged. Reference machines
-live in `platforms/reference/topology/<machine>/`: `riscv-virt`,
-`riscv-virt-advanced`, `k230` and `visionfive2`. Each has its own board and
-SoC; built-in boards are deliberately not shared, while reuse across machines
-remains a user-side configuration choice.
+live under `platforms/reference/embedded/` (`riscv-virt`, `k230`,
+`visionfive2`), `platforms/reference/server/` (`riscv-virt-advanced`) and
+`platforms/reference/hetero/` (`arm-riscv-gpgpu`). Each machine directory has
+its own board and `soc/` directory; built-in boards are deliberately not
+shared, while reuse across machines remains a user-side configuration choice.
+Generate the flat runtime form with
+`rhetsim-cli <machine.toml> --flatten`.
 
 ## 4  rhetsim-runtime — Runtime and Scheduling Layer
 

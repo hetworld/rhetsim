@@ -1991,18 +1991,18 @@ static SCHEMA_JSON: &str = r#"{
 `Manifest`。分层组合只是一种编写格式，在加载时解析成该扁平 Manifest。
 
 ```toml
-# topology/riscv-virt/machine.toml
+# platforms/reference/embedded/riscv-virt/machine.toml
 name = "riscv-virt"
 board = "board.toml"
 
 [boot]
-dtb = "../../embedded/riscv-virt.dtb"
+dtb = "soc/riscv-virt.dtb"
 ```
 
-- **SoC**（`soc.toml`）— 芯片级单元（CPU 核、CLINT、PLIC）、芯片侧地址映射，
-  以及 CPU 配置档/ISA 声明。
+- **SoC**（`soc/<profile>.toml`）— 芯片级单元（CPU 核、CLINT、PLIC）、芯片侧
+  地址映射，以及 CPU 配置档/ISA 声明。
 - **Board**（`board.toml`）— DRAM、外部设备和板级地址窗口；通过
-  `soc = "soc.toml"` 指定它包含的 SoC，可选声明板级 `dts`。
+  `soc = "soc/riscv-virt.toml"` 指定它包含的 SoC，可选声明板级 `dts`。
 - **Machine**（`machine.toml`）— 选择一块 board，并持有 firmware、kernel、
   initrd、DTB 和 bootargs。
 
@@ -2026,9 +2026,11 @@ complex、interconnect 地址模式）会做校验。
    board DTS）；`g`、`b` 别名会展开。
 
 扁平 Manifest 跳过第 4、5 条，保持完全兼容。参考 machine 位于
-`platforms/reference/topology/<machine>/`：`riscv-virt`、
-`riscv-virt-advanced`、`k230`、`visionfive2`。每个 machine 有自己的 board 和
-SoC；内置 board 刻意不共享，跨 machine 复用属于用户侧配置选择。
+`platforms/reference/embedded/`（`riscv-virt`、`k230`、`visionfive2`）、
+`platforms/reference/server/`（`riscv-virt-advanced`）和
+`platforms/reference/hetero/`（`arm-riscv-gpgpu`）。每个机器目录有自己的
+board 和 `soc/` 目录；内置 board 刻意不共享，跨 machine 复用属于用户侧配置
+选择。可用 `rhetsim-cli <machine.toml> --flatten` 生成扁平运行时形式。
 
 ## 7  rhetsim-runtime — 运行时与调度层
 

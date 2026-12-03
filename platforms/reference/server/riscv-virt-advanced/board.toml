@@ -1,7 +1,7 @@
 # Board layer: DRAM, external devices and the board-side address windows.
 # Each reference board is tied to its machine/SoC; it names its SoC below.
-name = "visionfive2-board"
-soc = "soc.toml"
+name = "riscv-virt-advanced-board"
+soc = "soc/riscv-virt-advanced.toml"
 
 [[units]]
 id   = "dram0"

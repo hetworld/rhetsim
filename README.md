@@ -158,10 +158,10 @@ RISC-V CPU units select a profile with `cpu_type` in the platform manifest:
 | `thead-c908` | RV64GC + B, CMO/vmem, Sstc, Sscofpmf | T-Head C908 base |
 | `thead-c908-full` | C908 + Smepmp + XThead vendor extensions | T-Head C908 full |
 
-Reference platforms for every profile live in
-`platforms/reference/embedded/riscv-virt-*.{toml,dts,dtb}`; the server-class
-`riscv-virt-advanced` lives in `platforms/reference/server/`.
-`rhetsim-rv64-advanced` advertises F/D, but the provided
+Reference machines live under `platforms/reference/embedded/` (`riscv-virt`,
+`k230`, `visionfive2`) and `platforms/reference/server/`
+(`riscv-virt-advanced`); each machine directory keeps its SoC profile under
+`soc/`. `rhetsim-rv64-advanced` advertises F/D, but the provided
 `linux-rv64imac.config` sets `CONFIG_FPU=n`; enable FPU in the kernel and use an
 lp64d userland to run floating-point code.
 
@@ -171,20 +171,21 @@ Flat manifests keep working, and a machine directory can instead compose a
 board (which contains its SoC) with a boot description:
 
 ```toml
-# topology/riscv-virt/machine.toml
+# platforms/reference/embedded/riscv-virt/machine.toml
 name = "riscv-virt"
 board = "board.toml"
 
 [boot]
-dtb = "../../embedded/riscv-virt.dtb"
+dtb = "soc/riscv-virt.dtb"
 ```
 
-`board.toml` names the SoC it contains (`soc = "soc.toml"`); the loader merges
-machine, board and SoC into the same flat manifest and validates duplicate ids,
-dangling bus references, overlapping memory maps, the SoC CPU profile and the
-DTB `riscv,isa` string. Reference machines (`riscv-virt`,
-`riscv-virt-advanced`, `k230`, `visionfive2`) live in
-`platforms/reference/topology/<machine>/`; each has its own board.
+`board.toml` names the SoC it contains (`soc = "soc/riscv-virt.toml"`); the
+loader merges machine, board and SoC into the same flat manifest and validates
+duplicate ids, dangling bus references, overlapping memory maps, the SoC CPU
+profile and the DTB `riscv,isa` string. Reference machines live in
+`platforms/reference/{embedded,server,hetero}/<machine>/`; each has its own
+board and `soc/` directory. Generate a flat manifest from a machine with
+`rhetsim-cli <machine.toml> --flatten`.
 
 **Heterogeneous RISC-V PCIe endpoint**
 

@@ -575,20 +575,14 @@ mod tests {
     use rhetsim_manifest::load_from_file;
     use std::path::PathBuf;
 
-    fn reference(name: &str) -> PathBuf {
-        let dir = if name.starts_with("riscv-virt-advanced") {
-            "server"
-        } else {
-            "embedded"
-        };
+    fn reference(path: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../platforms/reference")
-            .join(dir)
-            .join(name)
+            .join(path)
     }
 
-    fn build(name: &str) -> Fdt {
-        let manifest = load_from_file(&reference(name)).expect("load manifest");
+    fn build(path: &str) -> Fdt {
+        let manifest = load_from_file(&reference(path)).expect("load manifest");
         let bytes = DtbBuilder::new(&manifest, &RiscvProfileSource)
             .expect("builder")
             .build()
@@ -598,7 +592,7 @@ mod tests {
 
     #[test]
     fn builds_riscv_virt_tree() {
-        let fdt = build("riscv-virt.toml");
+        let fdt = build("embedded/riscv-virt/machine.toml");
         assert_eq!(
             fdt.find("/cpus/cpu@0").expect("cpu0").string("riscv,isa"),
             Some("rv64imac")
@@ -616,7 +610,8 @@ mod tests {
 
     #[test]
     fn emits_virtio_mmio_nodes() {
-        let mut manifest = load_from_file(&reference("riscv-virt-advanced.toml")).expect("load");
+        let mut manifest =
+            load_from_file(&reference("server/riscv-virt-advanced/machine.toml")).expect("load");
         manifest.units.push(UnitDesc {
             id: "virtio-blk0".to_string(),
             kind: "rhetsim-io-virtio-blk".to_string(),
@@ -664,7 +659,7 @@ mod tests {
 
     #[test]
     fn emits_syscon_reset_nodes() {
-        let fdt = build("riscv-virt-advanced.toml");
+        let fdt = build("server/riscv-virt-advanced/machine.toml");
         let test = fdt.find("/test@100000").expect("test finisher node");
         assert_eq!(
             test.property("compatible")
@@ -699,24 +694,25 @@ mod tests {
 
     #[test]
     fn builds_every_profile() {
-        for (name, prefix) in [
-            ("riscv-virt-advanced.toml", "rv64imafdc"),
-            ("riscv-virt-u74.toml", "rv64gc"),
-            ("riscv-virt-c908.toml", "rv64imafdc"),
+        for (path, prefix) in [
+            ("server/riscv-virt-advanced/machine.toml", "rv64imafdc"),
+            ("embedded/visionfive2/machine.toml", "rv64gc"),
+            ("embedded/k230/machine.toml", "rv64imafdc"),
         ] {
-            let fdt = build(name);
+            let fdt = build(path);
             let isa = fdt
                 .find("/cpus/cpu@0")
                 .expect("cpu0")
                 .string("riscv,isa")
                 .expect("isa");
-            assert!(isa.starts_with(prefix), "{name}: {isa}");
+            assert!(isa.starts_with(prefix), "{path}: {isa}");
         }
     }
 
     #[test]
     fn roundtrips_generated_tree() {
-        let manifest = load_from_file(&reference("riscv-virt.toml")).expect("load");
+        let manifest =
+            load_from_file(&reference("embedded/riscv-virt/machine.toml")).expect("load");
         let bytes = DtbBuilder::new(&manifest, &RiscvProfileSource)
             .expect("builder")
             .build()
@@ -730,7 +726,8 @@ mod tests {
 
     #[test]
     fn patches_chosen_on_generated_tree() {
-        let manifest = load_from_file(&reference("riscv-virt.toml")).expect("load");
+        let manifest =
+            load_from_file(&reference("embedded/riscv-virt/machine.toml")).expect("load");
         let mut fdt = Fdt::parse(
             &DtbBuilder::new(&manifest, &RiscvProfileSource)
                 .expect("builder")
@@ -754,7 +751,8 @@ mod tests {
     /// Reference manifest with the CPU units replaced by `sockets.len()`
     /// socket-assigned harts; CLINT/PLIC are widened to match.
     fn socketed_manifest(sockets: &[u32]) -> Manifest {
-        let mut manifest = load_from_file(&reference("riscv-virt.toml")).expect("load manifest");
+        let mut manifest =
+            load_from_file(&reference("embedded/riscv-virt/machine.toml")).expect("load manifest");
         let cpu_template = manifest
             .units
             .iter()
@@ -849,8 +847,8 @@ mod tests {
     }
 
     #[test]
-    fn flat_manifest_has_no_cpu_map() {
-        let fdt = build("riscv-virt.toml");
+    fn manifest_has_no_cpu_map() {
+        let fdt = build("embedded/riscv-virt/machine.toml");
         assert!(fdt.find("/cpus/cpu-map").is_none());
         assert!(fdt
             .find("/cpus/cpu@0")

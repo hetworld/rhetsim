@@ -152,9 +152,9 @@ RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：
 | `thead-c908` | RV64GC + B、CMO/vmem、Sstc、Sscofpmf | 玄铁 C908 基础档 |
 | `thead-c908-full` | C908 + Smepmp + XThead 厂商扩展 | 玄铁 C908 完整档 |
 
-每个档的参考平台位于
-`platforms/reference/embedded/riscv-virt-*.{toml,dts,dtb}`；server 类的
-`riscv-virt-advanced` 位于 `platforms/reference/server/`。
+参考机器位于 `platforms/reference/embedded/`（`riscv-virt`、`k230`、
+`visionfive2`）和 `platforms/reference/server/`（`riscv-virt-advanced`）；每个
+机器目录在 `soc/` 下保存对应的 SoC 配置档。
 `rhetsim-rv64-advanced` 声明了 F/D，但仓库提供的 `linux-rv64imac.config` 设置
 `CONFIG_FPU=n`；要运行浮点代码，需在内核中启用 FPU 并使用 lp64d 用户态。
 
@@ -164,19 +164,20 @@ RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：
 启动描述：
 
 ```toml
-# topology/riscv-virt/machine.toml
+# platforms/reference/embedded/riscv-virt/machine.toml
 name = "riscv-virt"
 board = "board.toml"
 
 [boot]
-dtb = "../../embedded/riscv-virt.dtb"
+dtb = "soc/riscv-virt.dtb"
 ```
 
-`board.toml` 通过 `soc = "soc.toml"` 指定它包含的 SoC；加载器把 machine、
-board、SoC 三层合并成同一个扁平 manifest，并校验重复 ID、悬空总线引用、地址
-重叠、SoC CPU 配置档以及 DTB 的 `riscv,isa`。参考组合（`riscv-virt`、`advanced`、
-`k230`、`visionfive2`）位于 `platforms/reference/topology/<machine>/`，每个
-machine 有自己的 board。
+`board.toml` 通过 `soc = "soc/riscv-virt.toml"` 指定它包含的 SoC；加载器把
+machine、board、SoC 三层合并成同一个扁平 manifest，并校验重复 ID、悬空总线
+引用、地址重叠、SoC CPU 配置档以及 DTB 的 `riscv,isa`。参考机器位于
+`platforms/reference/{embedded,server,hetero}/<machine>/`，每个机器有自己的
+board 和 `soc/` 目录。可用 `rhetsim-cli <machine.toml> --flatten` 生成扁平
+manifest。
 
 **异构 RISC-V PCIe endpoint**
 

@@ -1,0 +1,9 @@
+# Board layer: DRAM and board-side external devices.
+name = "arm-riscv-gpgpu-board"
+soc = "soc/arm-riscv-gpgpu.toml"
+
+[[units]]
+id   = "dram0"
+kind = "rhetsim-mem-dram"
+[units.config]
+size_mb = 8192

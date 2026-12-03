@@ -13,8 +13,16 @@ fn reference(name: &str) -> PathBuf {
     repo_root().join("platforms/reference").join(name)
 }
 
-fn topology(name: &str) -> PathBuf {
-    reference("topology").join(name).join("machine.toml")
+fn machine(name: &str) -> PathBuf {
+    let path = match name {
+        "riscv-virt" => "embedded/riscv-virt/machine.toml",
+        "k230" => "embedded/k230/machine.toml",
+        "visionfive2" => "embedded/visionfive2/machine.toml",
+        "riscv-virt-advanced" => "server/riscv-virt-advanced/machine.toml",
+        "arm-riscv-gpgpu" => "hetero/machine.toml",
+        other => panic!("unknown reference machine: {other}"),
+    };
+    reference(path)
 }
 
 fn unit_signature(unit: &rhetsim_manifest::UnitDesc) -> String {
@@ -58,9 +66,9 @@ fn bus_set(manifest: &Manifest) -> BTreeSet<String> {
 }
 
 #[test]
-fn all_reference_manifests_still_load() {
-    let mut paths = manifest_files(&repo_root().join("platforms/reference"));
-    paths.extend(manifest_files(&repo_root().join("tests/fixtures")));
+fn all_reference_machines_still_load() {
+    let mut paths = machine_files(&repo_root().join("platforms/reference"));
+    paths.extend(flat_manifest_files(&repo_root().join("tests/fixtures")));
     assert!(!paths.is_empty());
     for path in paths {
         load_from_file(&path).unwrap_or_else(|error| {
@@ -70,44 +78,66 @@ fn all_reference_manifests_still_load() {
 }
 
 #[test]
-fn flat_profile_manifests_use_their_profile_dtb() {
-    for class in ["embedded", "server"] {
-        for entry in std::fs::read_dir(reference(class)).expect("reference dir") {
-            let path = entry.expect("entry").path();
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("toml")
-                || !name.starts_with("riscv-virt")
-            {
-                continue;
-            }
-            let manifest =
-                load_from_file(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            let dtb = manifest
-                .boot
-                .dtb
-                .unwrap_or_else(|| panic!("{}: no boot.dtb", path.display()));
-            assert_eq!(
-                Path::new(&dtb).file_stem(),
-                path.file_stem(),
-                "{} should boot its own DTB, not {dtb}",
-                path.display()
-            );
-        }
+fn machine_dtbs_exist_under_their_soc_directory() {
+    for name in [
+        "riscv-virt",
+        "k230",
+        "visionfive2",
+        "riscv-virt-advanced",
+        "arm-riscv-gpgpu",
+    ] {
+        let path = machine(name);
+        let manifest =
+            load_from_file(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let Some(dtb) = manifest.boot.dtb else {
+            continue;
+        };
+        let dtb = path.parent().expect("machine dir").join(&dtb);
+        assert!(
+            dtb.is_file(),
+            "{}: missing DTB {}",
+            path.display(),
+            dtb.display()
+        );
+        assert!(
+            dtb.starts_with(reference(name_dir(name)).join("soc")),
+            "{name}: DTB should live under soc/, got {}",
+            dtb.display()
+        );
     }
 }
 
-fn manifest_files(dir: &Path) -> Vec<PathBuf> {
+fn name_dir(name: &str) -> &'static str {
+    match name {
+        "riscv-virt" => "embedded/riscv-virt",
+        "k230" => "embedded/k230",
+        "visionfive2" => "embedded/visionfive2",
+        "riscv-virt-advanced" => "server/riscv-virt-advanced",
+        "arm-riscv-gpgpu" => "hetero",
+        other => panic!("unknown reference machine: {other}"),
+    }
+}
+
+fn machine_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
         let path = entry.expect("dir entry").path();
         if path.is_dir() {
-            files.extend(manifest_files(&path));
+            files.extend(machine_files(&path));
+        } else if path.file_name().and_then(|name| name.to_str()) == Some("machine.toml") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+fn flat_manifest_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            files.extend(flat_manifest_files(&path));
         } else if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
-            // board.toml / soc.toml are layer fragments, not manifests;
-            // machine.toml and the flat class manifests are loadable.
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -121,43 +151,35 @@ fn manifest_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn layered_riscv_virt_matches_flat_fixture() {
-    let flat = load_from_file(&reference("embedded/riscv-virt.toml")).expect("load flat");
-    let layered = load_from_file(&topology("riscv-virt")).expect("load layered");
-
-    assert_eq!(flat.name, layered.name);
-    assert_eq!(unit_map(&flat), unit_map(&layered));
-    assert_eq!(bus_set(&flat), bus_set(&layered));
-    assert_eq!(
-        Path::new(flat.boot.dtb.as_deref().unwrap()).file_name(),
-        Path::new(layered.boot.dtb.as_deref().unwrap()).file_name()
-    );
-}
-
-#[test]
-fn layered_advanced_matches_flat_fixture() {
-    let flat = load_from_file(&reference("server/riscv-virt-advanced.toml")).expect("load flat");
-    let layered = load_from_file(&topology("riscv-virt-advanced")).expect("load layered");
-
-    assert_eq!(flat.name, layered.name);
-    assert_eq!(unit_map(&flat), unit_map(&layered));
-    assert_eq!(bus_set(&flat), bus_set(&layered));
-    assert_eq!(
-        Path::new(flat.boot.dtb.as_deref().unwrap()).file_name(),
-        Path::new(layered.boot.dtb.as_deref().unwrap()).file_name()
-    );
+fn flattened_manifests_reload() {
+    for name in [
+        "riscv-virt",
+        "k230",
+        "visionfive2",
+        "riscv-virt-advanced",
+        "arm-riscv-gpgpu",
+    ] {
+        let manifest = load_from_file(&machine(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let text = rhetsim_manifest::loader::to_toml(&manifest)
+            .unwrap_or_else(|e| panic!("{name}: flatten: {e}"));
+        let reloaded = rhetsim_manifest::loader::from_toml(&text)
+            .unwrap_or_else(|e| panic!("{name}: reload: {e}"));
+        assert_eq!(manifest.name, reloaded.name, "{name}");
+        assert_eq!(unit_map(&manifest), unit_map(&reloaded), "{name}");
+        assert_eq!(bus_set(&manifest), bus_set(&reloaded), "{name}");
+    }
 }
 
 #[test]
 fn named_soc_compositions_load() {
-    for (machine, profile) in [
+    for (name, profile) in [
         ("riscv-virt-advanced", "rhetsim-rv64-advanced"),
-        ("k230", "thead-c908"),
+        ("k230", "thead-c908-full"),
         ("visionfive2", "sifive-u74"),
     ] {
-        let (manifest, report) = load_from_file_with_report(&topology(machine))
-            .unwrap_or_else(|e| panic!("{machine}: {e}"));
-        assert!(report.is_ok(), "{machine}: {:?}", report.errors);
+        let (manifest, report) =
+            load_from_file_with_report(&machine(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(report.is_ok(), "{name}: {:?}", report.errors);
 
         let cpu_types: Vec<&str> = manifest
             .units
@@ -165,7 +187,7 @@ fn named_soc_compositions_load() {
             .filter(|unit| unit.kind == "rhetsim-cpu-riscv")
             .filter_map(|unit| unit.config.get("cpu_type").and_then(|value| value.as_str()))
             .collect();
-        assert_eq!(cpu_types, vec![profile, profile], "{machine}");
+        assert_eq!(cpu_types, vec![profile, profile], "{name}");
 
         let mem = manifest
             .buses
@@ -179,18 +201,18 @@ fn named_soc_compositions_load() {
                 _ => None,
             })
             .expect("mem bus");
-        assert_eq!(mem.0.len(), 2, "{machine}");
+        assert_eq!(mem.0.len(), 2, "{name}");
         let target_units: BTreeSet<&str> =
             mem.1.iter().map(|target| target.unit.as_str()).collect();
-        assert!(target_units.contains("dram0"), "{machine}");
-        assert!(target_units.contains("uart0"), "{machine}");
+        assert!(target_units.contains("dram0"), "{name}");
+        assert!(target_units.contains("uart0"), "{name}");
     }
 }
 
 #[test]
 fn layered_manifest_rejects_isa_mismatch() {
     let dir = temp_dir("isa-mismatch");
-    let dtb = reference("embedded/riscv-virt.dtb");
+    let dtb = reference("embedded/riscv-virt/soc/riscv-virt.dtb");
     write_layer_fixture(
         &dir,
         // The DTB advertises rv64imac, so this declaration must fail.
@@ -211,7 +233,7 @@ fn layered_manifest_rejects_isa_mismatch() {
 #[test]
 fn layered_manifest_rejects_cpu_profile_mismatch() {
     let dir = temp_dir("profile-mismatch");
-    let dtb = reference("embedded/riscv-virt.dtb");
+    let dtb = reference("embedded/riscv-virt/soc/riscv-virt.dtb");
     write_layer_fixture(&dir, "rv64imac", "sifive-u74", "rhetsim-rv64imac", &dtb);
 
     let error = load_from_file(&dir.join("machine.toml")).expect_err("profile mismatch");

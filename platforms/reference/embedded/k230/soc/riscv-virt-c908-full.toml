@@ -1,11 +1,9 @@
-name = "riscv-virt-u74"
-
-[[units]]
-id   = "dram0"
-kind = "rhetsim-mem-dram"
-[units.config]
-size_mb = 64
-base    = 0x80000000
+# K230 SoC layer: T-Head C908-full cores plus the chip-side interrupt
+# controllers. The device map matches the reference virt platform until
+# K230-specific board devices and a K230 DTS land.
+name = "k230-soc"
+isa = "rv64imafdc_zicsr_zifencei_zba_zbb_zbc_zbs_zbkc_zkt_zicbom_zicboz_zihintpause_svinval_svnapot_svpbmt_sstc_sscofpmf_xtheadba_xtheadbb_xtheadbs_xtheadcmo_xtheadcondmov_xtheadfmemidx_xtheadfmv_xtheadmac_xtheadmemidx_xtheadmempair_xtheadsync"
+cpu_profile = "thead-c908-full"
 
 [[units]]
 id   = "clint0"
@@ -23,44 +21,30 @@ num_contexts = 4
 base         = 0x0c000000
 
 [[units]]
-id   = "uart0"
-kind = "rhetsim-io-uart"
-
-[[units]]
 id   = "rv-core0"
 kind = "rhetsim-cpu-riscv"
 [units.config]
 mem_base = 0x80000000
-cpu_type = "sifive-u74"
+cpu_type = "thead-c908-full"
 
 [[units]]
 id   = "rv-core1"
 kind = "rhetsim-cpu-riscv"
 [units.config]
 mem_base = 0x80000000
-cpu_type = "sifive-u74"
+cpu_type = "thead-c908-full"
 
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
-overlap    = false
 initiators = ["rv-core0", "rv-core1"]
-
-[[buses.targets]]
-unit = "dram0"
-base = 0x80000000
 
 [[buses.targets]]
 unit = "clint0"
 base = 0x02000000
+size = 0x10000
 
 [[buses.targets]]
 unit = "plic0"
 base = 0x0c000000
-
-[[buses.targets]]
-unit = "uart0"
-base = 0x10000000
-
-[boot]
-dtb = "riscv-virt-u74.dtb"
+size = 0x4000000

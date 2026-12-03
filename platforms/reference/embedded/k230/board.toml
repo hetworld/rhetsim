@@ -1,7 +1,7 @@
 # Board layer: DRAM, external devices and the board-side address windows.
 # Each reference board is tied to its machine/SoC; it names its SoC below.
 name = "k230-board"
-soc = "soc.toml"
+soc = "soc/riscv-virt-c908-full.toml"
 
 [[units]]
 id   = "dram0"

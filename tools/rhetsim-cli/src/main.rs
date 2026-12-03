@@ -136,6 +136,8 @@ fn print_usage() {
     eprintln!("  --initrd <path>    Override initrd/initramfs path");
     eprintln!("  --initrd-addr <addr>  Override initrd load address");
     eprintln!("  --dtb <path>       Override device tree blob path");
+    eprintln!("  --flatten          Print the resolved flat manifest and exit");
+    eprintln!("  --manifest-out <path>  Write the flattened manifest instead of printing it");
     eprintln!("  --virtio-net       Attach a virtio-mmio NIC (default backend: user)");
     eprintln!(
         "  --net-backend <spec>  virtio-net backend: null, loopback, user (slirp), socket-*, tap[:NAME]"
@@ -288,6 +290,31 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    // A layered machine resolves to the flat manifest the rest of the
+    // simulator consumes. `--flatten` exposes that result for tooling and
+    // for instances that stage a single flat file.
+    if args.iter().any(|arg| arg == "--flatten")
+        || args.iter().any(|arg| arg.starts_with("--manifest-out"))
+    {
+        let text = match rhetsim_manifest::loader::to_toml(&manifest) {
+            Ok(text) => text,
+            Err(e) => {
+                error!(target: "cli", "Error flattening manifest: {e}");
+                std::process::exit(1);
+            }
+        };
+        match parse_str_all(&args, "--manifest-out").into_iter().next() {
+            Some(path) => {
+                if let Err(e) = std::fs::write(&path, text) {
+                    error!(target: "cli", "Error writing {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+            None => print!("{text}"),
+        }
+        return;
+    }
 
     info!(target: "platform", "Platform: {}", manifest.name);
     info!(target: "platform", "Units:    {}", manifest.units.len());
