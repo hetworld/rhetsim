@@ -294,6 +294,7 @@ rhetsim/
 │   ├── cache/ misc/         # cache model, SiFive test finisher
 │   └── accel/               # GPGPU, DPU, heterogeneous RISC-V SoC
 ├── platforms/                # Reference machines (embedded/server/hetero)
+├── software/                 # Guest/bare-metal software (firmware, drivers)
 ├── tools/                   # rhetsim-cli, rhetsim-dbg (GDB stub)
 ├── tests/                   # Integration tests and fixtures
 └── docs/                    # Technical documentation

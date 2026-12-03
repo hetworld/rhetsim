@@ -9,7 +9,8 @@
 //! The inner SoC is independent of the outer machine: four RV64 harts share
 //! 16 MiB of DRAM at 0x8000_0000, the shared window lives at 0x8010_0000, a
 //! doorbell page at 0x9100_0000 and a PLIC at 0x9200_0000. The firmware (see
-//! `firmware/hetero.c` and `firmware/start.S`) publishes four hart slots and
+//! `software/hetero/firmware/hetero.c` and `start.S`) publishes four hart
+//! slots and
 //! runs one job worker per hart plus the legacy mailbox ring on hart 0:
 //!
 //! - queue 0-3 descriptors live in the shared window; hart h drains queue h;
@@ -143,13 +144,13 @@ struct HartContext {
     os_mode: bool,
 }
 
-/// The bare-metal firmware built from `firmware/hetero.c`.
+/// The bare-metal firmware built from `software/hetero/firmware/hetero.c`.
 ///
 /// It runs at 0x8000_0000 with the hart ID in a0. Every hart initializes its
 /// job queue and PLIC context, publishes `shared + 0x10 + 8 * hart`, and then
 /// drains its queue; hart 0 waits for the other three slots, stores
 /// DONE_MAGIC at `shared + 0`, and also services the legacy mailbox ring.
-const FIRMWARE: &[u8] = include_bytes!("../firmware/hetero.bin");
+const FIRMWARE: &[u8] = include_bytes!("../../../../software/hetero/firmware/hetero.bin");
 
 pub(crate) struct State {
     pub(crate) config: PciConfig,
