@@ -2033,7 +2033,7 @@ The loader validates the merged manifest:
 Flat manifests skip rules 4–5 and keep working unchanged. Reference machines
 live under `platforms/reference/embedded/` (`riscv-virt`, `k230`,
 `visionfive2`), `platforms/reference/server/` (`riscv-virt-advanced`) and
-`platforms/reference/hetero/` (`arm-riscv-gpgpu`). Each machine directory has
+`platforms/reference/hetero/arm-riscv-gpgpu/`. Each machine directory has
 its own board and `soc/` directory; built-in boards are deliberately not
 shared, while reuse across machines remains a user-side configuration choice.
 Generate the flat runtime form with

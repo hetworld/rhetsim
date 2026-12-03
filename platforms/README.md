@@ -33,11 +33,12 @@ reference/
 │       ├── board.toml
 │       └── soc/
 │           └── riscv-virt-advanced.{toml,dts,dtb}
-└── hetero/                    # heterogeneous machine
-    ├── machine.toml
-    ├── board.toml
-    └── soc/
-        └── arm-riscv-gpgpu.toml
+└── hetero/                    # heterogeneous class
+    └── arm-riscv-gpgpu/       # machine
+        ├── machine.toml
+        ├── board.toml
+        └── soc/
+            └── arm-riscv-gpgpu.toml
 ```
 
 The semantic hierarchy is **machine ⊃ board ⊃ soc**:

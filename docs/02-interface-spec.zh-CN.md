@@ -2028,7 +2028,7 @@ complex、interconnect 地址模式）会做校验。
 扁平 Manifest 跳过第 4、5 条，保持完全兼容。参考 machine 位于
 `platforms/reference/embedded/`（`riscv-virt`、`k230`、`visionfive2`）、
 `platforms/reference/server/`（`riscv-virt-advanced`）和
-`platforms/reference/hetero/`（`arm-riscv-gpgpu`）。每个机器目录有自己的
+`platforms/reference/hetero/arm-riscv-gpgpu/`。每个机器目录有自己的
 board 和 `soc/` 目录；内置 board 刻意不共享，跨 machine 复用属于用户侧配置
 选择。可用 `rhetsim-cli <machine.toml> --flatten` 生成扁平运行时形式。
 

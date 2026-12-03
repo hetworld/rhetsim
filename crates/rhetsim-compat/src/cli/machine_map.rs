@@ -6,7 +6,7 @@ pub fn builtin_machines() -> HashMap<String, &'static str> {
     let mut m = HashMap::new();
     m.insert(
         "arm-riscv-gpgpu".to_string(),
-        "platforms/reference/hetero/machine.toml",
+        "platforms/reference/hetero/arm-riscv-gpgpu/machine.toml",
     );
     m
 }
