@@ -286,7 +286,6 @@ rhetsim/
 │   ├── cache/ misc/         # 缓存模型、SiFive test finisher
 │   └── accel/               # GPGPU、DPU、异构 RISC-V SoC
 ├── platforms/                # 参考机器（embedded/server/hetero）
-├── software/                 # 客户机/裸机软件（固件、驱动）
 ├── tools/                   # rhetsim-cli、rhetsim-dbg（GDB stub）
 ├── tests/                   # 集成测试与 fixtures
 └── docs/                    # 技术文档

@@ -196,6 +196,9 @@ fn print_usage() {
         "  --riscv-soc          Attach the heterogeneous PCIe endpoint with a 4-hart RISC-V SoC"
     );
     eprintln!(
+        "  --riscv-soc-firmware <path>  Bare-metal inner SoC firmware (default: $RHETSIM_RISCV_SOC_FIRMWARE)"
+    );
+    eprintln!(
         "  --inner-os <dir>     Boot OpenSBI/Linux inside the SoC (fw_jump.bin, Image, inner.dtb, initramfs.cpio)"
     );
     eprintln!("  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)");
@@ -229,6 +232,7 @@ fn print_usage() {
     eprintln!("  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)");
     eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
     eprintln!("  config.riscv_soc     Attach the heterogeneous PCIe RISC-V SoC endpoint");
+    eprintln!("  config.riscv_soc_firmware  Bare-metal endpoint firmware path");
     eprintln!("  config.riscv_soc_inner_os      Boot an OpenSBI/Linux bundle inside the SoC");
     eprintln!("  config.riscv_soc_inner_uart_log  Inner SoC UART log path (default: stdout)");
     eprintln!("  config.riscv_soc_inner_uart_input  FIFO for keyboard input to the inner UART");

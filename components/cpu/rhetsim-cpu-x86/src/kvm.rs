@@ -783,6 +783,8 @@ pub struct KvmCpu {
     viot_start_bus: u8,
     /// FIFO for host keyboard input to the inner SoC UART.
     riscv_inner_uart_input: Option<PathBuf>,
+    /// Bare-metal firmware for the inner SoC endpoint.
+    riscv_soc_firmware: Option<Arc<Vec<u8>>>,
     /// Host-side RX kick state for socket/TAP net backends.
     rx: Arc<RxKickerState>,
     /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
@@ -1108,6 +1110,7 @@ impl KvmCpu {
             iommu_wraps_virtio: false,
             viot_start_bus: 0,
             riscv_inner_uart_input: None,
+            riscv_soc_firmware: None,
             rx: Arc::new(RxKickerState::new()),
             irqchip,
             pit,
@@ -1265,6 +1268,11 @@ impl KvmCpu {
         self.riscv_inner_uart_input = path;
     }
 
+    /// Set the bare-metal firmware for the inner SoC endpoint.
+    pub fn set_riscv_soc_firmware(&mut self, firmware: Option<Arc<Vec<u8>>>) {
+        self.riscv_soc_firmware = firmware;
+    }
+
     /// Attach the heterogeneous PCIe endpoint with its four-hart RISC-V SoC.
     ///
     /// The device gets the guest-memory view so its DMA engine can copy
@@ -1341,6 +1349,7 @@ impl KvmCpu {
             RiscvSocOptions {
                 guest_mem: Some(Arc::clone(&mem)),
                 guest_size,
+                firmware: self.riscv_soc_firmware.clone(),
                 inner_os,
                 inner_uart_log,
                 inner_uart_input: self.riscv_inner_uart_input.clone(),

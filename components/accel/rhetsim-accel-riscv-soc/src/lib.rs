@@ -8,10 +8,9 @@
 //!
 //! The inner SoC is independent of the outer machine: four RV64 harts share
 //! 16 MiB of DRAM at 0x8000_0000, the shared window lives at 0x8010_0000, a
-//! doorbell page at 0x9100_0000 and a PLIC at 0x9200_0000. The firmware (see
-//! `software/hetero/firmware/hetero.c` and `start.S`) publishes four hart
-//! slots and
-//! runs one job worker per hart plus the legacy mailbox ring on hart 0:
+//! doorbell page at 0x9100_0000 and a PLIC at 0x9200_0000. The bare-metal
+//! firmware provided by the dev-platform publishes four hart slots and runs
+//! one job worker per hart plus the legacy mailbox ring on hart 0:
 //!
 //! - queue 0-3 descriptors live in the shared window; hart h drains queue h;
 //! - the host rings a queue through a BAR doorbell, which raises PLIC source
@@ -117,10 +116,13 @@ fn read_bundle_file(dir: &Path, name: &str) -> OmniResult<Vec<u8>> {
 }
 
 /// Options for the endpoint. DMA is enabled when guest memory is supplied.
-#[derive(Default)]
 pub struct RiscvSocOptions {
     pub guest_mem: Option<Arc<dyn GuestMem>>,
     pub guest_size: u64,
+    /// Bare-metal firmware image loaded at the start of inner DRAM. Required
+    /// when `inner_os` is absent; the dev-platform supplies it from its
+    /// software tree.
+    pub firmware: Option<Arc<Vec<u8>>>,
     /// Opt into the OpenSBI/Linux inner boot. `None` keeps the M5-A
     /// bare-metal dataplane.
     pub inner_os: Option<Arc<InnerOsBundle>>,
@@ -130,6 +132,31 @@ pub struct RiscvSocOptions {
     pub inner_uart_input: Option<PathBuf>,
     /// Map outer guest RAM into the inner SoC and run the M5-D service.
     pub inner_virtio: bool,
+}
+
+impl Default for RiscvSocOptions {
+    fn default() -> Self {
+        Self {
+            guest_mem: None,
+            guest_size: 0,
+            firmware: default_firmware(),
+            inner_os: None,
+            inner_uart_log: None,
+            inner_uart_input: None,
+            inner_virtio: false,
+        }
+    }
+}
+
+#[cfg(test)]
+fn default_firmware() -> Option<Arc<Vec<u8>>> {
+    // A one-instruction `j .` loop keeps the harts alive for MMIO-only tests.
+    Some(Arc::new(vec![0x6f, 0x00, 0x00, 0x00]))
+}
+
+#[cfg(not(test))]
+fn default_firmware() -> Option<Arc<Vec<u8>>> {
+    None
 }
 
 /// Per-hart runtime shared with the four inner hart threads.
@@ -143,14 +170,6 @@ struct HartContext {
     monitor: Arc<AtomicMonitor>,
     os_mode: bool,
 }
-
-/// The bare-metal firmware built from `software/hetero/firmware/hetero.c`.
-///
-/// It runs at 0x8000_0000 with the hart ID in a0. Every hart initializes its
-/// job queue and PLIC context, publishes `shared + 0x10 + 8 * hart`, and then
-/// drains its queue; hart 0 waits for the other three slots, stores
-/// DONE_MAGIC at `shared + 0`, and also services the legacy mailbox ring.
-const FIRMWARE: &[u8] = include_bytes!("../../../../software/hetero/firmware/hetero.bin");
 
 pub(crate) struct State {
     pub(crate) config: PciConfig,
@@ -212,6 +231,7 @@ impl RiscvSocDevice {
         let RiscvSocOptions {
             guest_mem,
             guest_size,
+            firmware,
             inner_os,
             inner_uart_log,
             inner_uart_input,
@@ -255,7 +275,13 @@ impl RiscvSocDevice {
         if let Some(bundle) = inner_os.as_deref() {
             load_inner_os_images(&dram, bundle)?;
         } else {
-            dram.write_bulk(0, FIRMWARE)?;
+            let firmware = firmware.ok_or_else(|| {
+                OmniError::InvalidConfig(
+                    "bare-metal RISC-V SoC endpoint requires firmware (set RHETSIM_RISCV_SOC_FIRMWARE or pass --riscv-soc-firmware)"
+                        .into(),
+                )
+            })?;
+            dram.write_bulk(0, firmware.as_slice())?;
         }
         let virtio_sram = Arc::new(Dram::with_base(
             "riscv-soc-virtio-sram",
@@ -883,6 +909,28 @@ mod tests {
         u32::from_le_bytes(bytes)
     }
 
+    fn platform_firmware() -> Option<Arc<Vec<u8>>> {
+        let path = std::env::var_os("RHETSIM_RISCV_SOC_FIRMWARE")?;
+        match std::fs::read(&path) {
+            Ok(data) => Some(Arc::new(data)),
+            Err(error) => {
+                eprintln!(
+                    "SKIP: cannot read RHETSIM_RISCV_SOC_FIRMWARE {}: {error}",
+                    path.to_string_lossy()
+                );
+                None
+            }
+        }
+    }
+
+    fn skip_without_firmware(test: &str) -> bool {
+        if platform_firmware().is_some() {
+            return false;
+        }
+        eprintln!("SKIP {test}: set RHETSIM_RISCV_SOC_FIRMWARE to the platform firmware");
+        true
+    }
+
     fn wait_until<F: FnMut() -> bool>(mut ready: F) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -896,8 +944,20 @@ mod tests {
 
     #[test]
     fn four_harts_run_and_echo_the_host_doorbell() {
+        if skip_without_firmware("four_harts_run_and_echo_the_host_doorbell") {
+            return;
+        }
         let recorder = Arc::new(Recorder::default());
-        let mut device = RiscvSocDevice::new((1, 0, 0), recorder.clone()).unwrap();
+        let firmware = platform_firmware().unwrap();
+        let mut device = RiscvSocDevice::new_with_options(
+            (1, 0, 0),
+            recorder.clone(),
+            RiscvSocOptions {
+                firmware: Some(firmware),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .unwrap();
 
         assert_eq!(device.config_read(0x00, 2) as u16, VENDOR_ID);
         assert_eq!(device.config_read(0x02, 2) as u16, DEVICE_ID);
@@ -1020,18 +1080,22 @@ mod tests {
         recorder: &Arc<Recorder>,
         guest: &Arc<MockGuest>,
         guest_size: u64,
-    ) -> RiscvSocDevice {
+    ) -> Option<RiscvSocDevice> {
+        let firmware = platform_firmware()?;
         let guest_mem: Arc<dyn GuestMem> = guest.clone();
-        RiscvSocDevice::new_with_options(
-            (1, 0, 1),
-            recorder.clone(),
-            RiscvSocOptions {
-                guest_mem: Some(guest_mem),
-                guest_size,
-                ..RiscvSocOptions::default()
-            },
+        Some(
+            RiscvSocDevice::new_with_options(
+                (1, 0, 1),
+                recorder.clone(),
+                RiscvSocOptions {
+                    guest_mem: Some(guest_mem),
+                    guest_size,
+                    firmware: Some(firmware),
+                    ..RiscvSocOptions::default()
+                },
+            )
+            .unwrap(),
         )
-        .unwrap()
     }
 
     fn write_mmio(device: &mut RiscvSocDevice, offset: u64, data: &[u8]) {
@@ -1286,7 +1350,9 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let guest = MockGuest::new(1024 * 1024);
         guest.fill(0x1000, |index| (index.wrapping_mul(7) + 3) as u8);
-        let mut device = dma_device(&recorder, &guest, guest.len() as u64);
+        let Some(mut device) = dma_device(&recorder, &guest, guest.len() as u64) else {
+            return;
+        };
 
         program_whitelist(
             &mut device,
@@ -1365,7 +1431,9 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let guest = MockGuest::new(1024 * 1024);
         guest.fill(0x1000, |index| index as u8);
-        let mut device = dma_device(&recorder, &guest, 0x5_0000);
+        let Some(mut device) = dma_device(&recorder, &guest, 0x5_0000) else {
+            return;
+        };
 
         program_whitelist(
             &mut device,
@@ -1477,7 +1545,9 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let guest = MockGuest::new(1024 * 1024);
         guest.fill(0, |index| index as u8);
-        let mut device = dma_device(&recorder, &guest, guest.len() as u64);
+        let Some(mut device) = dma_device(&recorder, &guest, guest.len() as u64) else {
+            return;
+        };
 
         program_whitelist(
             &mut device,
@@ -1520,8 +1590,20 @@ mod tests {
 
     #[test]
     fn inner_jobs_run_on_four_queues() {
+        if skip_without_firmware("inner_jobs_run_on_four_queues") {
+            return;
+        }
         let recorder = Arc::new(Recorder::default());
-        let mut device = RiscvSocDevice::new((1, 0, 5), recorder.clone()).unwrap();
+        let firmware = platform_firmware().unwrap();
+        let mut device = RiscvSocDevice::new_with_options(
+            (1, 0, 5),
+            recorder.clone(),
+            RiscvSocOptions {
+                firmware: Some(firmware),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .unwrap();
         wait_for_done(&mut device);
 
         program_msix(&mut device, 0, 0xFEE0_0000, 0x42, false);
@@ -1756,8 +1838,20 @@ mod tests {
 
     #[test]
     fn inner_jobs_validate_descriptors() {
+        if skip_without_firmware("inner_jobs_validate_descriptors") {
+            return;
+        }
         let recorder = Arc::new(Recorder::default());
-        let mut device = RiscvSocDevice::new((1, 0, 6), recorder).unwrap();
+        let firmware = platform_firmware().unwrap();
+        let mut device = RiscvSocDevice::new_with_options(
+            (1, 0, 6),
+            recorder,
+            RiscvSocOptions {
+                firmware: Some(firmware),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .unwrap();
         wait_for_done(&mut device);
 
         let safe = DMA_INNER_BASE + 0x1_0000;

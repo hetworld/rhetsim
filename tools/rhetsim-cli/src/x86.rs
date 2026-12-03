@@ -410,7 +410,18 @@ fn build_bzimage_cpu(
     if let Some(path) = crate::parse_str_opt(args, "--inner-uart-input") {
         cpu.set_riscv_inner_uart_input(Some(PathBuf::from(path)));
     }
+    let firmware_flag = crate::parse_str_opt(args, "--riscv-soc-firmware");
+    if firmware_flag.is_some() && !args.iter().any(|arg| arg == "--riscv-soc") {
+        return Err("--riscv-soc-firmware requires --riscv-soc".to_string());
+    }
     if args.iter().any(|arg| arg == "--riscv-soc") {
+        let firmware_path =
+            firmware_flag.or_else(|| std::env::var("RHETSIM_RISCV_SOC_FIRMWARE").ok());
+        if let Some(path) = firmware_path {
+            let data = std::fs::read(&path)
+                .map_err(|error| format!("read RISC-V SoC firmware '{path}': {error}"))?;
+            cpu.set_riscv_soc_firmware(Some(Arc::new(data)));
+        }
         match (inner_os, virtio_blk, virtio_inner) {
             (Some(bundle), true, true) => cpu
                 .add_riscv_soc_with_inner_os_and_virtio_inner(

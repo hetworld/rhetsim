@@ -81,6 +81,7 @@ struct RiscvSocOptions {
     inner_os: Option<String>,
     inner_uart_log: Option<String>,
     inner_uart_input: Option<String>,
+    firmware: Option<String>,
 }
 
 fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
@@ -96,16 +97,18 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
         config_str(&desc.config, &["riscv_soc_inner_uart_log"]).map(str::to_string);
     let inner_uart_input =
         config_str(&desc.config, &["riscv_soc_inner_uart_input"]).map(str::to_string);
+    let firmware = config_str(&desc.config, &["riscv_soc_firmware"]).map(str::to_string);
     if !enabled
         && (inner_os.is_some()
             || inner_uart_log.is_some()
+            || firmware.is_some()
             || virtio_blk
             || virtio_inner
             || iommu
             || vdpa)
     {
         return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa require riscv_soc = true",
+            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_firmware/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa require riscv_soc = true",
             desc.id
         ));
     }
@@ -147,6 +150,7 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
         inner_os,
         inner_uart_log,
         inner_uart_input,
+        firmware,
     })
 }
 
@@ -161,6 +165,21 @@ fn attach_riscv_soc(
     }
     if let Some(path) = &options.inner_uart_input {
         cpu.set_riscv_inner_uart_input(Some(resolve(manifest_dir, path)));
+    }
+    let firmware_path = options
+        .firmware
+        .as_deref()
+        .map(|path| resolve(manifest_dir, path))
+        .or_else(|| std::env::var_os("RHETSIM_RISCV_SOC_FIRMWARE").map(PathBuf::from));
+    if let Some(path) = firmware_path {
+        let data = std::fs::read(&path).map_err(|error| {
+            format!(
+                "x86 CPU '{}': read RISC-V SoC firmware '{}': {error}",
+                desc.id,
+                path.display()
+            )
+        })?;
+        cpu.set_riscv_soc_firmware(Some(Arc::new(data)));
     }
     if let Some(dir) = &options.inner_os {
         let dir = resolve(manifest_dir, dir);
