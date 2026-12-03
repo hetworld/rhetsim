@@ -9,14 +9,12 @@ path = "src/main.rs"
 
 [dependencies]
 rhetsim-core     = { workspace = true }
-rhetsim-manifest = { workspace = true }
-rhetsim-compat   = { workspace = true }
-tokio            = { workspace = true }
 log              = { workspace = true }
 tracing          = { workspace = true }
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+rhetsim-manifest = { workspace = true }
 rhetsim-cpu-mock   = { path = "../../components/cpu/rhetsim-cpu-mock" }
 rhetsim-cpu-riscv  = { path = "../../components/cpu/rhetsim-cpu-riscv" }
 rhetsim-mem-dram   = { path = "../../components/memory/rhetsim-mem-dram" }

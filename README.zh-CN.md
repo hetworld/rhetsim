@@ -284,10 +284,9 @@ rhetsim/
 │   ├── virtio/              # virtio 传输层
 │   ├── char/ net/ storage/  # virtio-console/rng、virtio-net/blk、磁盘镜像
 │   ├── cache/ misc/         # 缓存模型、SiFive test finisher
-│   └── accel/               # GPGPU、DPU、异构 RISC-V SoC
+│   └── accel/               # GPGPU、异构 RISC-V SoC
 ├── platforms/                # 参考机器（embedded/server/hetero）
 ├── tools/                   # rhetsim-cli、rhetsim-dbg（GDB stub）
-├── tests/                   # 集成测试与 fixtures
 └── docs/                    # 技术文档
 ```
 

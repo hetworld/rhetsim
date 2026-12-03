@@ -61,9 +61,7 @@
 - 参考平台清单（`platforms/reference/`）
 
 **状态：** 部分完成。功能级 GPGPU 单元、VRAM 与命令接口已经存在，但仍只是
-原型。PCIe GPGPU 场景仍是忽略状态的 TODO 桩
-（`tests/integration/scenario02_pcie_gpgpu.rs`），也没有 GPU 驱动/运行时或
-软件栈。
+原型。PCIe GPGPU 端到端通路尚未实现，也没有 GPU 驱动/运行时或软件栈。
 
 **能力边界：** 功能级原型（RV64I SIMT 子集、向量加/乘与 MMIO 命令分发）；
 不含周期时序、完整 GPU ISA、内存层级、PCIe 端到端通路或 GPU 软件栈。
@@ -97,7 +95,7 @@
 - `rhetsim-mem-gddr`：GDDR 内存后端 ✓（功能级，时序参数未使用）
 - `rhetsim-bus-pci`：PCIe root complex/ECAM 与 BAR/配置空间基础 ✓
 - 端到端测试：CPU 分发 kernel → GPGPU 执行 → 结果写回共享内存 ✓（MemBus 运行时测试）
-- [ ] PCIe GPGPU 端到端场景（当前为 TODO 桩）
+- [ ] PCIe GPGPU 端到端场景
 - [ ] GPU 驱动/运行时/软件栈（CUDA/OpenCL 或等价物）
 - [ ] 真实 GPU ISA、内存层级与分支发散/时序模型
 

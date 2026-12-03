@@ -2819,9 +2819,6 @@ rhetsim-intc-gicv3/
 │   ├── gicr.rs         // Redistributor × N（Leaf Unit）
 │   ├── gicc.rs         // CPU Interface（Leaf Unit）
 │   └── schema.json     // 组件 config JSON Schema
-└── tests/
-├── unit_test.rs    // 单元测试（MockBackend + MockMemTarget）
-└── integ_test.rs   // 集成测试（最小 Platform）
 ```
 
 ### 10.2  Leaf Unit 标准模式
@@ -3153,8 +3150,7 @@ rhetsim/
 │   │   ├── rhetsim-io-mailbox/     # 片上 Mailbox（双向中断）
 │   │   └── rhetsim-io-virtio/      # Virtio 总线 + 设备（blk/net/console）
 │   └── accel/
-│       ├── rhetsim-accel-gpgpu/    # GPGPU（SM + L2 + VRAM，Composite）
-│       └── rhetsim-accel-dpu/      # DPU（网络处理器，Composite）
+│       └── rhetsim-accel-gpgpu/    # GPGPU（SM + L2 + VRAM，Composite）
 │
 ├── platforms/                       # 预置 Platform Profile
 │   ├── embedded/                   # 嵌入式 SoC（RISC-V）
@@ -3162,31 +3158,9 @@ rhetsim/
 │   ├── hetero/                     # 异构加速平台
 │   └── extended/                   # 扩展版本功能接口占位（TimingBackend / RTL 协同等）
 │
-├── tools/
-│   ├── rhetsim-cli/                   # 命令行入口（注册所有组件）
-│   └── rhetsim-dbg/                   # GDB stub
-│
-└── tests/
-├── common/                     # 测试工具（MinimalPlatform / MockBackend）
-├── system/                     # 系统级测试入口（调用各子 crate 测试）
-├── integration/
-│   ├── scenario01_arm_riscv.rs    # 场景一：片上异构双核
-│   ├── scenario02_pcie_gpgpu.rs   # 场景二：PCIe GPGPU
-│   ├── scenario03_pcie_dpu.rs     # 场景三：PCIe DPU
-│   ├── scenario04_multi_gpu.rs    # 场景四：多卡互联
-│   ├── scenario05_embedded_soc.rs # 场景五：嵌入式 SoC
-│   ├── scenario06_network_proc.rs # 场景六：网络处理器
-│   ├── scenario07_smart_ssd.rs    # 场景七：SmartSSD
-│   ├── scenario08_cxl.rs          # 场景八：CXL 设备
-│   ├── scenario09_numa_server.rs  # 场景九：多路服务器 NUMA
-│   ├── scenario10_soc_numa.rs     # 场景十：大内存 SoC NUMA
-│   ├── scenario11_nested_virt.rs  # 场景十一：嵌套虚拟化
-│   ├── scenario12_trustzone.rs    # 场景十二：TrustZone / TEE
-│   ├── scenario13_cvm.rs          # 场景十三：机密虚拟化（P2）
-│   ├── scenario14_ai_server.rs    # 场景十四：AI 服务器全栈
-│   ├── scenario15_hetero_mem.rs   # 场景十五：异构内存平台
-│   └── scenario16_numa_gpu.rs     # 场景十六：NUMA + 多卡混合
-└── fixtures/                   # 测试用 Manifest JSON/TOML
+└── tools/
+    ├── rhetsim-cli/                   # 命令行入口（注册所有组件）
+    └── rhetsim-dbg/                   # GDB stub
 ```
 
 ### 11.2  Cargo.toml 约定

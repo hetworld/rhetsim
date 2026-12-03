@@ -2827,9 +2827,6 @@ rhetsim-intc-gicv3/
 │   ├── gicr.rs         // Redistributor × N (Leaf Unit)
 │   ├── gicc.rs         // CPU Interface (Leaf Unit)
 │   └── schema.json     // component config JSON Schema
-└── tests/
-    ├── unit_test.rs    // unit tests (MockBackend + MockMemTarget)
-    └── integ_test.rs   // integration tests (minimal Platform)
 ```
 
 ### 7.2  Leaf Unit Standard Pattern
@@ -3160,8 +3157,7 @@ rhetsim/
 │   │   ├── rhetsim-io-mailbox/     # on-chip Mailbox (bidirectional interrupt)
 │   │   └── rhetsim-io-virtio/      # Virtio bus + devices (blk/net/console)
 │   └── accel/
-│       ├── rhetsim-accel-gpgpu/    # GPGPU (SM + L2 + VRAM; Composite)
-│       └── rhetsim-accel-dpu/      # DPU (network processor; Composite)
+│       └── rhetsim-accel-gpgpu/    # GPGPU (SM + L2 + VRAM; Composite)
 │
 ├── platforms/                       # pre-built Platform Profiles
 │   ├── embedded/                   # embedded SoC (RISC-V)
@@ -3169,31 +3165,9 @@ rhetsim/
 │   ├── hetero/                     # heterogeneous acceleration platform
 │   └── extended/                   # extended feature interface placeholders (TimingBackend / RTL co-sim etc.)
 │
-├── tools/
-│   ├── rhetsim-cli/                   # CLI entry point (registers all components)
-│   └── rhetsim-dbg/                   # GDB stub
-│
-└── tests/
-    ├── common/                     # test utilities (MinimalPlatform / MockBackend)
-    ├── system/                     # system-level test entry (calls sub-crate tests)
-    ├── integration/
-    │   ├── scenario01_arm_riscv.rs    # Scenario 1:  on-chip heterogeneous dual-core
-    │   ├── scenario02_pcie_gpgpu.rs   # Scenario 2:  PCIe GPGPU
-    │   ├── scenario03_pcie_dpu.rs     # Scenario 3:  PCIe DPU
-    │   ├── scenario04_multi_gpu.rs    # Scenario 4:  multi-card interconnect
-    │   ├── scenario05_embedded_soc.rs # Scenario 5:  embedded SoC
-    │   ├── scenario06_network_proc.rs # Scenario 6:  network processor
-    │   ├── scenario07_smart_ssd.rs    # Scenario 7:  SmartSSD
-    │   ├── scenario08_cxl.rs          # Scenario 8:  CXL device
-    │   ├── scenario09_numa_server.rs  # Scenario 9:  multi-socket server NUMA
-    │   ├── scenario10_soc_numa.rs     # Scenario 10: large-memory SoC NUMA
-    │   ├── scenario11_nested_virt.rs  # Scenario 11: nested virtualization
-    │   ├── scenario12_trustzone.rs    # Scenario 12: TrustZone / TEE
-    │   ├── scenario13_cvm.rs          # Scenario 13: confidential virtualization (P2)
-    │   ├── scenario14_ai_server.rs    # Scenario 14: AI server full-stack
-    │   ├── scenario15_hetero_mem.rs   # Scenario 15: heterogeneous memory platform
-    │   └── scenario16_numa_gpu.rs     # Scenario 16: NUMA + multi-card mixed
-    └── fixtures/                   # test Manifest JSON/TOML files
+└── tools/
+    ├── rhetsim-cli/                   # CLI entry point (registers all components)
+    └── rhetsim-dbg/                   # GDB stub
 ```
 
 ### 8.2  Cargo.toml Conventions

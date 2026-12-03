@@ -28,7 +28,6 @@ rhetsim/components/         ← component library root
     rhetsim-cpu-riscv/
   accel/                    ← accelerator-class components
     rhetsim-accel-gpgpu/    ← GPGPU Composite Unit
-    rhetsim-accel-dpu/
   io/                       ← I/O-class components
     rhetsim-io-uart/
     rhetsim-io-pcie/
@@ -512,7 +511,7 @@ assert_eq!(buf, [0x00, 0x00, 0x00, 0x00]);
 ### 7.3  Manifest Integration Test
 
 ```rust
-// tests/integration/uart_irq_test.rs
+// crates/rhetsim-<component>/tests/uart_irq.rs
 #[test]
 fn test_uart_triggers_irq_to_gic() {
 let manifest = Manifest::from_toml(r#"
@@ -554,7 +553,7 @@ Every PR must include corresponding tests; coverage must not drop below the curr
 | Interrupt controller | rhetsim-intc-{name} | rhetsim-intc-gicv3, rhetsim-intc-plic |
 | Memory-class | rhetsim-mem-{type} | rhetsim-mem-dram, rhetsim-mem-sram |
 | IO-class | rhetsim-io-{name} | rhetsim-io-uart, rhetsim-io-pcie |
-| Accelerator-class | rhetsim-accel-{name} | rhetsim-accel-gpgpu, rhetsim-accel-dpu |
+| Accelerator-class | rhetsim-accel-{name} | rhetsim-accel-gpgpu |
 | SoC-level | rhetsim-soc-{name} | rhetsim-soc-core |
 | Network-class | rhetsim-net-{name} | rhetsim-net-hwfwd |
 | Storage-class | rhetsim-storage-{name} | rhetsim-storage-nand |

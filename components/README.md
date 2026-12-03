@@ -14,7 +14,7 @@ transport they happen to use.
 | `memory/` | RAM/ROM models. |
 | `intc/` | Interrupt controllers (CLINT, PLIC, GICv3). |
 | `cache/` | Cache models. |
-| `accel/` | GPU/DPU/accelerator models. |
+| `accel/` | GPU/accelerator models (DPU planned). |
 | `io/` | MMIO I/O controllers and simple peripherals (UART, DMA, mailbox). |
 | `misc/` | Platform-specific test helpers (SiFive test finisher). |
 

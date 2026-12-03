@@ -2025,6 +2025,9 @@ pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// Unit kinds that manifest mode can construct.
+///
+/// Keep in sync with `create_mem_target` and `create_unit`.
 const KNOWN_KINDS: &[&str] = &[
     "rhetsim-cpu-riscv",
     "rhetsim-cpu-arm",
@@ -2035,12 +2038,9 @@ const KNOWN_KINDS: &[&str] = &[
     "rhetsim-mem-gddr",
     "rhetsim-accel-gpgpu",
     "rhetsim-io-uart",
-    "rhetsim-io-dma",
-    "rhetsim-io-virtio",
     "rhetsim-intc-clint",
     "rhetsim-intc-plic",
     "rhetsim-intc-gicv3",
-    "rhetsim-io-pcie",
 ];
 
 type UnitArc = Arc<Mutex<Box<dyn Unit>>>;

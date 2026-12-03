@@ -28,7 +28,6 @@ rhetsim-cpu-arm/        ← 一个组件 = 一个 crate
 rhetsim-cpu-riscv/
 accel/                    ← 加速器类组件
 rhetsim-accel-gpgpu/    ← GPGPU Composite Unit
-rhetsim-accel-dpu/
 io/                       ← I/O 类组件
 rhetsim-io-uart/
 rhetsim-io-pcie/
@@ -512,7 +511,7 @@ assert_eq!(buf, [0x00, 0x00, 0x00, 0x00]);
 ### 7.3  Manifest 集成测试
 
 ```rust
-// tests/integration/uart_irq_test.rs
+// crates/rhetsim-<component>/tests/uart_irq.rs
 #[test]
 fn test_uart_triggers_irq_to_gic() {
 let manifest = Manifest::from_toml(r#"
@@ -554,7 +553,7 @@ assert!(gic.spi_pending(33));
 | 中断控制器 | rhetsim-intc-{name} | rhetsim-intc-gicv3、rhetsim-intc-plic |
 | 内存类 | rhetsim-mem-{type} | rhetsim-mem-dram、rhetsim-mem-sram |
 | IO 类 | rhetsim-io-{name} | rhetsim-io-uart、rhetsim-io-pcie |
-| 加速器类 | rhetsim-accel-{name} | rhetsim-accel-gpgpu、rhetsim-accel-dpu |
+| 加速器类 | rhetsim-accel-{name} | rhetsim-accel-gpgpu |
 | SoC 级 | rhetsim-soc-{name} | rhetsim-soc-core |
 | 网络类 | rhetsim-net-{name} | rhetsim-net-hwfwd |
 | 存储类 | rhetsim-storage-{name} | rhetsim-storage-nand |

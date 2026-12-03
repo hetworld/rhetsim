@@ -292,10 +292,9 @@ rhetsim/
 │   ├── virtio/              # virtio transport
 │   ├── char/ net/ storage/  # virtio-console/rng, virtio-net/blk, disk images
 │   ├── cache/ misc/         # cache model, SiFive test finisher
-│   └── accel/               # GPGPU, DPU, heterogeneous RISC-V SoC
+│   └── accel/               # GPGPU, heterogeneous RISC-V SoC
 ├── platforms/                # Reference machines (embedded/server/hetero)
 ├── tools/                   # rhetsim-cli, rhetsim-dbg (GDB stub)
-├── tests/                   # Integration tests and fixtures
 └── docs/                    # Technical documentation
 ```
 

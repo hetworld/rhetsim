@@ -68,7 +68,9 @@ fn bus_set(manifest: &Manifest) -> BTreeSet<String> {
 #[test]
 fn all_reference_machines_still_load() {
     let mut paths = machine_files(&repo_root().join("platforms/reference"));
-    paths.extend(flat_manifest_files(&repo_root().join("tests/fixtures")));
+    paths.extend(flat_manifest_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"),
+    ));
     assert!(!paths.is_empty());
     for path in paths {
         load_from_file(&path).unwrap_or_else(|error| {

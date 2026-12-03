@@ -18,11 +18,10 @@
 
 > **Status note (2026-12-01):** The scenarios in this handbook are design
 > examples, not a claim that every scenario is implemented. See
-> [`05-roadmap.md`](./05-roadmap.md) for the current status. The files under
-> `tests/integration/scenario*` are largely TODO stubs; verified behavior lives
-> in the unit and runtime tests named in the roadmap. The GPGPU in particular is
-> a functional SIMT prototype without PCIe end-to-end integration or a GPU
-> software stack.
+> [`05-roadmap.md`](./05-roadmap.md) for the current status. Verified behavior
+> lives in the unit and runtime tests named in the roadmap. The GPGPU in
+> particular is a functional SIMT prototype without PCIe end-to-end integration
+> or a GPU software stack.
 
 ## 1  How to Use This Handbook
 

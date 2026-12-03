@@ -62,9 +62,8 @@ This document tracks the project-level implementation roadmap. Each Phase is a s
 - Reference platform manifests (`platforms/reference/`)
 
 **Status:** Partial. The functional GPGPU unit, VRAM and command interface exist,
-but this is a prototype. The PCIe GPGPU scenario is still an ignored TODO stub
-(`tests/integration/scenario02_pcie_gpgpu.rs`), and there is no GPU
-driver/runtime or software stack.
+but this is a prototype. There is no PCIe end-to-end GPU path yet, and there
+is no GPU driver/runtime or software stack.
 
 **Capability boundary:** Functional prototype (RV64I SIMT subset, vector add/mul
 and MMIO command dispatch); no cycle timing, full GPU ISA, memory hierarchy,
@@ -99,7 +98,7 @@ PCIe end-to-end path or GPU software stack.
 - `rhetsim-mem-gddr`: GDDR memory backing for VRAM ✓ (functional, timing parameters unused)
 - `rhetsim-bus-pci`: PCIe root complex/ECAM and BAR/config-space basics ✓
 - End-to-end test: CPU dispatches kernel → GPGPU executes → results in shared memory ✓ (MemBus runtime test)
-- [ ] PCIe GPGPU end-to-end scenario (currently a TODO stub)
+- [ ] PCIe GPGPU end-to-end scenario
 - [ ] GPU driver/runtime/software stack (CUDA/OpenCL or equivalent)
 - [ ] Real GPU ISA, memory hierarchy and divergence/timing model
 

@@ -76,8 +76,7 @@ fn schedule_two_mock_cpus() {
 
 #[test]
 fn load_minimal_toml_fixture() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/minimal.toml");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal.toml");
 
     let manifest = rhetsim_manifest::load_from_file(&path).expect("load minimal.toml");
     assert_eq!(manifest.name, "minimal-test");
