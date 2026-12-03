@@ -286,9 +286,12 @@ rhetsim/
 │   ├── cache/ misc/         # 缓存模型、SiFive test finisher
 │   └── accel/               # GPGPU、异构 RISC-V SoC
 ├── platforms/                # 参考机器（embedded/server/hetero）
-├── tools/                   # rhetsim-cli、rhetsim-dbg（GDB stub）
+├── tools/                   # 产品入口：rhetsim-cli、rhetsim-dbg（GDB stub）
 └── docs/                    # 技术文档
 ```
+
+这里的 `tools/` 是模拟器产品入口；dev-platform 仓库的 `tools/` 则是可选的
+维护工具。
 
 ## 参与贡献
 

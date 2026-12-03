@@ -294,9 +294,12 @@ rhetsim/
 │   ├── cache/ misc/         # cache model, SiFive test finisher
 │   └── accel/               # GPGPU, heterogeneous RISC-V SoC
 ├── platforms/                # Reference machines (embedded/server/hetero)
-├── tools/                   # rhetsim-cli, rhetsim-dbg (GDB stub)
+├── tools/                   # product entry points: rhetsim-cli, rhetsim-dbg (GDB stub)
 └── docs/                    # Technical documentation
 ```
+
+Here `tools/` holds the simulator's product entry points; the dev-platform
+repository's `tools/` is optional maintainer tooling instead.
 
 ## Contributing
 
