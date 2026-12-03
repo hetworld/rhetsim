@@ -47,3 +47,12 @@ size = 0x10000
 unit = "plic0"
 base = 0x0c000000
 size = 0x4000000
+
+[[buses]]
+kind = "irq"
+id = "plic-irq"
+[[buses.connections]]
+from = "uart0"
+to = "plic0"
+port = "irq"
+irq = 10

@@ -47,9 +47,9 @@ pub struct Plic {
     base: u64,
     num_sources: usize,
     num_contexts: usize,
-    state: RwLock<PlicState>,
+    state: Arc<RwLock<PlicState>>,
     smp_claim: AtomicBool,
-    wake_hook: Mutex<Option<WakeHook>>,
+    wake_hook: Arc<Mutex<Option<WakeHook>>>,
 }
 
 impl Plic {
@@ -65,16 +65,16 @@ impl Plic {
             base,
             num_sources,
             num_contexts,
-            state: RwLock::new(PlicState {
+            state: Arc::new(RwLock::new(PlicState {
                 priority: vec![0u32; num_sources + 1],
                 pending: vec![0u32; words],
                 enable: vec![vec![0u32; words]; num_contexts],
                 threshold: vec![0u32; num_contexts],
                 claimed: vec![vec![0u32; words]; num_contexts],
                 owner: vec![0u32; num_sources + 1],
-            }),
+            })),
             smp_claim: AtomicBool::new(false),
-            wake_hook: Mutex::new(None),
+            wake_hook: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -205,6 +205,10 @@ impl Unit for Plic {
 
     fn as_mem_target(&self) -> Option<&dyn MemTarget> {
         Some(self)
+    }
+
+    fn as_irq_sink(&self) -> Option<Arc<dyn IrqSink>> {
+        Some(Arc::new(self.sink_handle()))
     }
 
     fn reset(&mut self) -> OmniResult<()> {
@@ -384,7 +388,50 @@ impl MemTarget for Plic {
     }
 }
 
+impl Plic {
+    fn sink_handle(&self) -> PlicSink {
+        PlicSink {
+            state: Arc::clone(&self.state),
+            num_sources: self.num_sources,
+            wake_hook: Arc::clone(&self.wake_hook),
+        }
+    }
+}
+
 impl IrqSink for Plic {
+    fn raise(&self, irq_num: u32) -> OmniResult<()> {
+        self.sink_handle().raise(irq_num)
+    }
+
+    fn lower(&self, irq_num: u32) -> OmniResult<()> {
+        self.sink_handle().lower(irq_num)
+    }
+
+    fn irq_count(&self) -> u32 {
+        self.num_sources as u32
+    }
+}
+
+/// 与 PLIC 共享状态的 sink 句柄，可由 Realizer 挂到 IRQ 总线上。
+struct PlicSink {
+    state: Arc<RwLock<PlicState>>,
+    num_sources: usize,
+    wake_hook: Arc<Mutex<Option<WakeHook>>>,
+}
+
+impl PlicSink {
+    fn notify_wake(&self) {
+        let hook = {
+            let slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clone()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+impl IrqSink for PlicSink {
     fn raise(&self, irq_num: u32) -> OmniResult<()> {
         if irq_num == 0 || irq_num as usize > self.num_sources {
             return Err(OmniError::IrqNotFound(format!(
@@ -656,5 +703,16 @@ mod tests {
         plic.write(4, MemAccessSize::U32, 1).unwrap();
         assert!(count.load(Ordering::Relaxed) >= 2);
         plic.set_wake_hook(None);
+    }
+    #[test]
+    fn sink_handle_shares_pending_state() {
+        let plic = Plic::new("plic0", 64, 2, 0x0C00_0000);
+        let sink = Unit::as_irq_sink(&plic).expect("sink");
+        sink.raise(10).unwrap();
+        let pending = plic.read(PENDING_BASE, MemAccessSize::U32).unwrap();
+        assert_eq!(pending & (1 << 10), 1 << 10);
+        sink.lower(10).unwrap();
+        let pending = plic.read(PENDING_BASE, MemAccessSize::U32).unwrap();
+        assert_eq!(pending & (1 << 10), 0);
     }
 }

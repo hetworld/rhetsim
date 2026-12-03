@@ -450,3 +450,53 @@ function = 3
         platform.warnings
     );
 }
+
+#[test]
+fn realize_reference_machine_wires_uart_to_plic() {
+    let mut registry = ComponentRegistry::new();
+    registry.register_memory(
+        ComponentDesc::new("rhetsim-mem-dram", "0.1.0", UnitCaps::ADDRESSABLE),
+        Box::new(dram_factory),
+    );
+    registry.register_unit(
+        ComponentDesc::new("rhetsim-io-uart", "0.1.0", UnitCaps::ADDRESSABLE),
+        Box::new(|ctx| Ok(Box::new(rhetsim_io_uart::Uart::new(&ctx.desc.id)) as Box<dyn Unit>)),
+    );
+    registry.register_unit(
+        ComponentDesc::new("rhetsim-intc-plic", "0.1.0", UnitCaps::ADDRESSABLE),
+        Box::new(|ctx| {
+            let config = &ctx.desc.config;
+            let num_sources = config
+                .get("num_sources")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(64) as usize;
+            let num_contexts = config
+                .get("num_contexts")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(2) as usize;
+            let base = config
+                .get("base")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0x0c00_0000);
+            Ok(Box::new(rhetsim_intc_plic::Plic::new(
+                &ctx.desc.id,
+                num_sources,
+                num_contexts,
+                base,
+            )) as Box<dyn Unit>)
+        }),
+    );
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../platforms/reference/embedded/riscv-virt/machine.toml");
+    let manifest = rhetsim_manifest::load_from_file(&path).expect("load machine");
+    let platform = Realizer::new(Arc::new(registry))
+        .realize(&manifest)
+        .expect("realize");
+
+    let line = platform
+        .irq_router
+        .get_line(&UnitId::new("uart0"), "irq")
+        .expect("uart0 irq line");
+    line.raise().expect("raise through the PLIC sink");
+}

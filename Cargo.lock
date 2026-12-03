@@ -789,6 +789,8 @@ dependencies = [
  "rhetsim-core",
  "rhetsim-cpu-mock",
  "rhetsim-fdt",
+ "rhetsim-intc-plic",
+ "rhetsim-io-uart",
  "rhetsim-mem-dram",
  "serde",
  "serde_json",
