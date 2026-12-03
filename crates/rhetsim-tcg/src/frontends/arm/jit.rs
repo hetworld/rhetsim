@@ -1187,10 +1187,11 @@ fn cond_value(builder: &mut FunctionBuilder, ctx: &EmitCtx, cond: Cond) -> Value
     let z = builder.ins().icmp_imm_s(IntCC::NotEqual, z, 0);
     let c = builder.ins().icmp_imm_s(IntCC::NotEqual, c, 0);
     let v = builder.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
-    let ne = builder.ins().bnot(z);
-    let cc = builder.ins().bnot(c);
-    let pl = builder.ins().bnot(n);
-    let vc = builder.ins().bnot(v);
+    // Conditions are I8 booleans; bitwise NOT would leave 0xFE for false.
+    let ne = builder.ins().bxor_imm_s(z, 1);
+    let cc = builder.ins().bxor_imm_s(c, 1);
+    let pl = builder.ins().bxor_imm_s(n, 1);
+    let vc = builder.ins().bxor_imm_s(v, 1);
     match cond {
         Cond::Eq => z,
         Cond::Ne => ne,
@@ -1203,13 +1204,17 @@ fn cond_value(builder: &mut FunctionBuilder, ctx: &EmitCtx, cond: Cond) -> Value
         Cond::Hi => builder.ins().band(c, ne),
         Cond::Ls => builder.ins().bor(cc, z),
         Cond::Ge => builder.ins().icmp(IntCC::Equal, n, v),
-        Cond::Lt => builder.ins().icmp(IntCC::NotEqual, n, v),
+        Cond::Lt => {
+            let ge = builder.ins().icmp(IntCC::Equal, n, v);
+            builder.ins().bxor_imm_s(ge, 1)
+        }
         Cond::Gt => {
             let ge = builder.ins().icmp(IntCC::Equal, n, v);
             builder.ins().band(ne, ge)
         }
         Cond::Le => {
-            let lt = builder.ins().icmp(IntCC::NotEqual, n, v);
+            let ge = builder.ins().icmp(IntCC::Equal, n, v);
+            let lt = builder.ins().bxor_imm_s(ge, 1);
             builder.ins().bor(z, lt)
         }
         Cond::Al | Cond::Nv => builder.ins().iconst(I8, 1),
@@ -1366,6 +1371,20 @@ mod tests {
         ]);
         assert_eq!(state.regs[1], 0);
         assert_eq!(state.regs[2], 1);
+    }
+
+    #[test]
+    fn b_ne_not_taken() {
+        let state = run(&[
+            0xD2800080, // MOVZ X0, #4
+            0xF1001001, // SUBS X1, X0, #4 (Z=1)
+            0x54000041, // B.NE +8 (not taken)
+            0xD2800C62, // MOVZ X2, #99
+            0xD2800023, // MOVZ X3, #1
+            0xD4000001,
+        ]);
+        assert_eq!(state.regs[2], 99);
+        assert_eq!(state.regs[3], 1);
     }
 
     #[test]

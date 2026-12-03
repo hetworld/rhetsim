@@ -9,4 +9,5 @@ rhetsim-tcg = { workspace = true }
 rhetsim-intc-gicv3 = { path = "../../intc/rhetsim-intc-gicv3" }
 
 [dev-dependencies]
+rhetsim-core = { workspace = true }
 rhetsim-mem-dram = { path = "../../memory/rhetsim-mem-dram" }

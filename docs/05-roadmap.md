@@ -267,7 +267,8 @@ pipeline, additional frontends and the RTL bridge remain planned.
   frontends planned
 - x86-64 host backend (JIT to host machine)
 - ARM frontend core integer subset (landed and wired into `rhetsim-cpu-arm`
-  with interpreter fallback); full ARM and further RISC-V/ARM coverage planned
+  with interpreter fallback), including a bare-metal interpreter/JIT boot
+  parity test; full ARM and further RISC-V/ARM coverage planned
 - RtlBackend interface + FPGA bridge driver
 - Mixed-precision co-simulation (functional + cycle-accurate)
 

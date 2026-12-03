@@ -152,6 +152,12 @@ impl ArmCpu {
     pub fn reg(&self, idx: usize) -> u64 {
         self.regs[idx]
     }
+    pub fn nzcv(&self) -> u32 {
+        self.nzcv
+    }
+    pub fn read_memory(&self, addr: u64, size: usize) -> u64 {
+        self.mem_read(addr, size)
+    }
     pub fn is_halted(&self) -> bool {
         self.halted
     }
