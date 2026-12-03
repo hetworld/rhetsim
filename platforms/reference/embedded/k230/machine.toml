@@ -5,4 +5,4 @@ name = "k230"
 board = "board.toml"
 
 [boot]
-dtb = "soc/riscv-virt-c908-full.dtb"
+dtb = "soc/c908-full.dtb"

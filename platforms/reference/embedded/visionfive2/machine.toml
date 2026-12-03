@@ -5,4 +5,4 @@ name = "visionfive2"
 board = "board.toml"
 
 [boot]
-dtb = "soc/riscv-virt-u74.dtb"
+dtb = "soc/u74.dtb"

@@ -4,7 +4,7 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 	compatible = "riscv-virtio";
-	model = "rhetsim,riscv-virt-u74";
+	model = "rhetsim,u74";
 
 	chosen {
 		bootargs = "earlycon=sbi console=ttyS0 printk.time=1";
