@@ -599,6 +599,8 @@ dependencies = [
  "rhetsim-intc-plic",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
+ "rhetsim-virtio",
+ "rhetsim-virtio-net",
 ]
 
 [[package]]

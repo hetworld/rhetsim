@@ -23,7 +23,14 @@
 
 #define HETERO_UAPI_VERSION	2
 
-#define HETERO_PCI_VENDOR_ID	0x1b36
+/*
+ * Linux derives a VF's vendor ID from its PF (virtfn->vendor = PF vendor),
+ * so the PF uses the virtio vendor ID to let the in-tree virtio-pci driver
+ * bind to the virtio-net VFs (VF Device ID 0x1041). The PF's own device ID
+ * (0x5256) is outside the modern virtio-pci range, so virtio-pci does not
+ * claim the PF; hetero_pci matches vendor/device explicitly.
+ */
+#define HETERO_PCI_VENDOR_ID	0x1af4
 #define HETERO_PCI_DEVICE_ID	0x5256
 
 /* BAR0 layout. */

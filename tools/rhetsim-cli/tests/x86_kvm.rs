@@ -554,7 +554,7 @@ fn manifest_mode_enumerates_riscv_soc() {
     let dir =
         std::env::temp_dir().join(format!("rhetsim-cli-x86-riscv-soc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    let image = synthetic_bzimage(&pci_enum_payload(0x5256_1b36), 0x20_0000);
+    let image = synthetic_bzimage(&pci_enum_payload(0x5256_1af4), 0x20_0000);
     std::fs::write(dir.join("fake.bzImage"), image).expect("write bzImage");
     std::fs::write(
         dir.join("platform.toml"),

@@ -204,11 +204,21 @@ impl VirtioPci {
         self.config.set_multifunction();
     }
 
+    /// Reset device state after a PCI function-level reset (FLR).
+    ///
+    /// Queues, negotiated features and the ISR return to their power-on
+    /// state; configuration space (including the MSI-X table in BAR0) is
+    /// kept for the driver to reprogram.
+    pub fn reset_vf(&mut self) {
+        self.reset_device();
+    }
+
     fn reset_device(&mut self) {
         self.clear_intx();
         for queue in &mut self.queues {
             *queue = Queue::new();
         }
+        self.common.status = 0;
         self.common.driver_features = 0;
         self.isr = 0;
         self.backend.reset();

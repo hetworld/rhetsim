@@ -64,6 +64,23 @@ pub trait PciFunction: Send {
 
     /// Write a VF's configuration space (a PF-owned view).
     fn sriov_vf_config_write(&mut self, _index: usize, _offset: usize, _size: usize, _value: u32) {}
+
+    /// BAR0 aperture `(base, size)` of VF `index`, when its VF BAR is
+    /// assigned and the VF is visible. The host bridge routes accesses in
+    /// this range to [`Self::sriov_vf_mmio_read`]/[`Self::sriov_vf_mmio_write`].
+    fn sriov_vf_bar0(&self, _index: usize) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// MMIO access to a VF's BAR0, with the offset relative to its aperture.
+    fn sriov_vf_mmio_read(&mut self, _index: usize, _offset: u64, _data: &mut [u8]) -> bool {
+        false
+    }
+
+    /// MMIO access to a VF's BAR0, with the offset relative to its aperture.
+    fn sriov_vf_mmio_write(&mut self, _index: usize, _offset: u64, _data: &[u8]) -> bool {
+        false
+    }
 }
 
 /// SR-IOV state for one PF.
@@ -123,6 +140,12 @@ impl SriovState {
         if index >= self.enabled_vfs(data) as usize {
             return None;
         }
+        self.vf_bdf_for(index)
+    }
+
+    /// BDF computed from the SR-IOV offset/stride layout, without requiring
+    /// VF Enable (used to build per-VF device models at construction time).
+    fn vf_bdf_for(&self, index: usize) -> Option<(u8, u8, u8)> {
         let rid = (u16::from(self.pf_bdf.0) << 8)
             | (u16::from(self.pf_bdf.1) << 3)
             | u16::from(self.pf_bdf.2);
@@ -494,6 +517,35 @@ impl PciConfig {
     /// BDF of a visible VF.
     pub fn sriov_vf_bdf(&self, index: usize) -> Option<(u8, u8, u8)> {
         self.sriov.as_ref()?.vf_bdf(&self.data, index)
+    }
+
+    /// BDF of VF `index` from the enabled SR-IOV layout, even while VF
+    /// Enable is still clear.
+    pub fn sriov_vf_layout_bdf(&self, index: usize) -> Option<(u8, u8, u8)> {
+        let sriov = self.sriov.as_ref()?;
+        if index >= sriov.initial_vfs as usize {
+            return None;
+        }
+        sriov.vf_bdf_for(index)
+    }
+
+    /// BAR0 aperture `(base, size)` assigned to a visible VF.
+    ///
+    /// The guest sizes the PF's VF BAR resource once (a `vf_bar0_size` window
+    /// per VF) and assigns the base; each VF's aperture starts at
+    /// `base + index * vf_bar0_size`. `None` until VF Enable is set and the
+    /// guest has assigned the base.
+    pub fn sriov_vf_bar0_aperture(&self, index: usize) -> Option<(u64, u64)> {
+        let sriov = self.sriov.as_ref()?;
+        if index >= sriov.enabled_vfs(&self.data) as usize || sriov.vf_bar0_probing {
+            return None;
+        }
+        let base = sriov.vf_bar0_base(&self.data);
+        if base == 0 {
+            return None;
+        }
+        let size = u64::from(sriov.vf_bar0_size);
+        Some((base + index as u64 * size, size))
     }
 
     /// Read a VF's type-0 config space.
@@ -913,6 +965,18 @@ impl PciHost {
                 }
             }
         }
+        for port in &mut self.root_ports {
+            for endpoint in port.functions.iter_mut().flatten() {
+                for index in 0..MAX_VFS {
+                    let aperture = endpoint.sriov_vf_bar0(index);
+                    if let Some((base, size)) = aperture {
+                        if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
+                            return endpoint.sriov_vf_mmio_read(index, addr - base, data);
+                        }
+                    }
+                }
+            }
+        }
         false
     }
 
@@ -925,6 +989,18 @@ impl PciHost {
                 if let Some((base, size)) = endpoint.bar0() {
                     if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
                         return endpoint.mmio_write(addr - base, data);
+                    }
+                }
+            }
+        }
+        for port in &mut self.root_ports {
+            for endpoint in port.functions.iter_mut().flatten() {
+                for index in 0..MAX_VFS {
+                    let aperture = endpoint.sriov_vf_bar0(index);
+                    if let Some((base, size)) = aperture {
+                        if base != 0 && addr >= base && addr + data.len() as u64 <= base + size {
+                            return endpoint.sriov_vf_mmio_write(index, addr - base, data);
+                        }
                     }
                 }
             }

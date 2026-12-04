@@ -33,6 +33,8 @@ use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::{Plic, PlicContextLine};
 use rhetsim_io_uart::Uart;
 use rhetsim_mem_dram::Dram;
+use rhetsim_virtio::VirtioPci;
+use rhetsim_virtio_net::{NetBackendKind, NullKicker, RxKicker, VirtioNet};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -118,6 +120,33 @@ fn read_bundle_file(dir: &Path, name: &str) -> OmniResult<Vec<u8>> {
     })
 }
 
+/// Virtio-net packet backend for the SR-IOV VF data plane.
+///
+/// When set (and outer guest memory is available), each VF is a modern
+/// virtio-pci network function with its own backend, so the in-tree
+/// virtio-pci/virtio-net drivers bind to it.
+pub struct VfNetConfig {
+    pub kind: NetBackendKind,
+    pub kicker: Arc<dyn RxKicker>,
+}
+
+impl VfNetConfig {
+    pub fn new(kind: NetBackendKind, kicker: Arc<dyn RxKicker>) -> Self {
+        Self { kind, kicker }
+    }
+
+    /// A configuration whose VFs accept no traffic (model tests).
+    pub fn null() -> Self {
+        Self::new(NetBackendKind::Null, Arc::new(NullKicker))
+    }
+}
+
+impl Default for VfNetConfig {
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
 /// Options for the endpoint. DMA is enabled when guest memory is supplied.
 pub struct RiscvSocOptions {
     pub guest_mem: Option<Arc<dyn GuestMem>>,
@@ -137,6 +166,9 @@ pub struct RiscvSocOptions {
     pub inner_virtio: bool,
     /// Number of SR-IOV VFs advertised by the PF (0–4, default 1).
     pub sriov_vfs: u16,
+    /// Virtio-net VF data plane. `None` keeps the generic SR-IOV VF
+    /// personality (config space only).
+    pub vf_net: Option<VfNetConfig>,
 }
 
 impl Default for RiscvSocOptions {
@@ -150,6 +182,7 @@ impl Default for RiscvSocOptions {
             inner_uart_input: None,
             inner_virtio: false,
             sriov_vfs: 1,
+            vf_net: None,
         }
     }
 }
@@ -197,6 +230,8 @@ pub(crate) struct State {
     pub(crate) vf_checker: Arc<MemChecker>,
     /// Device id each VF index is currently attached to, if any.
     pub(crate) vf_attached: [Option<u32>; MAX_VFS],
+    /// Per-VF virtio-net functions (D3); `None` for generic VFs.
+    pub(crate) vf_virtio: [Option<VirtioPci>; MAX_VFS],
 }
 
 /// A PCIe endpoint that embeds the four-hart RISC-V SoC.
@@ -258,11 +293,39 @@ impl RiscvSocDevice {
             inner_uart_input,
             inner_virtio,
             sriov_vfs,
+            vf_net,
         } = options;
+        // VFs become modern virtio-net functions when a backend and outer
+        // guest memory are available; otherwise they keep the generic
+        // config-space-only personality.
+        let vf_virtio_active = vf_net.is_some() && guest_mem.is_some();
+        let vf_device_id = if vf_virtio_active {
+            VIRTIO_NET_VF_DEVICE_ID
+        } else {
+            VF_DEVICE_ID
+        };
         if sriov_vfs > 0 {
             // Function 1 is the virtio-blk function, so place VF0 at
             // function 2 and stride by two.
-            config.enable_sriov_with_layout(bdf, sriov_vfs, VF_DEVICE_ID, VF_BAR0_SIZE, 2, 2)?;
+            config.enable_sriov_with_layout(bdf, sriov_vfs, vf_device_id, VF_BAR0_SIZE, 2, 2)?;
+        }
+        let mut vf_virtio: [Option<VirtioPci>; MAX_VFS] = std::array::from_fn(|_| None);
+        if let (Some(vf_net), Some(mem)) = (vf_net.as_ref(), guest_mem.as_ref()) {
+            for (index, slot) in vf_virtio.iter_mut().enumerate() {
+                let Some(vf_bdf) = config.sriov_vf_layout_bdf(index) else {
+                    break;
+                };
+                // Locally administered MAC, one per VF.
+                let mac = [0x52, 0x54, 0x00, 0x01, 0x00, (index + 1) as u8];
+                let net =
+                    VirtioNet::with_kind(mac, vf_net.kind.clone(), Arc::clone(&vf_net.kicker))?;
+                *slot = Some(VirtioPci::new(
+                    vf_bdf,
+                    Box::new(net),
+                    Arc::clone(mem),
+                    Arc::clone(&msi),
+                ));
+            }
         }
         let os_mode = inner_os.is_some();
         let aperture_guest = if inner_virtio {
@@ -302,6 +365,7 @@ impl RiscvSocDevice {
             vf_iommu: Iommu::with_checker(checker),
             vf_checker,
             vf_attached: [None; MAX_VFS],
+            vf_virtio,
         }));
         let dram = Arc::new(Dram::with_base(
             "riscv-soc-dram",
@@ -936,6 +1000,9 @@ fn reset_vf_locked(state: &mut State, vf: usize) -> Option<u32> {
     if vf >= MAX_VFS {
         return None;
     }
+    if let Some(Some(virtio)) = state.vf_virtio.get_mut(vf) {
+        virtio.reset_vf();
+    }
     let device = state.vf_attached[vf]
         .take()
         .or_else(|| state.config.sriov_vf_bdf(vf).map(bdf_device_id));
@@ -993,19 +1060,71 @@ impl PciFunction for RiscvSocDevice {
     }
 
     fn sriov_vf_config_read(&mut self, index: usize, offset: usize, size: usize) -> u32 {
-        self.state.lock().map_or(0xffff_ffff, |state| {
-            state.config.sriov_vf_config_read(index, offset, size)
-        })
+        let Ok(mut state) = self.state.lock() else {
+            return 0xffff_ffff;
+        };
+        if let Some(Some(virtio)) = state.vf_virtio.get_mut(index) {
+            return virtio.config_read(offset, size);
+        }
+        state.config.sriov_vf_config_read(index, offset, size)
     }
 
     fn sriov_vf_config_write(&mut self, index: usize, offset: usize, size: usize, value: u32) {
-        let flr = self.state.lock().is_ok_and(|mut state| {
-            state
+        let mut flr = false;
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(Some(virtio)) = state.vf_virtio.get_mut(index) {
+                virtio.config_write(offset, size, value);
+                // The VF's PCIe capability is at 0xa0; a write of bit 15 to
+                // the Device Control register (0xa8) is an FLR. The bit is
+                // self-clearing.
+                if offset <= 0xa9 && offset + size > 0xa8 {
+                    let control = virtio.config_read(0xa8, 2);
+                    if control & 0x8000 != 0 {
+                        virtio.config_write(0xa8, 2, control & !0x8000);
+                        flr = true;
+                    }
+                }
+            } else if state
                 .config
                 .sriov_vf_config_write(index, offset, size, value)
-        });
+            {
+                flr = true;
+            }
+        }
         if flr {
             let _ = self.reset_vf(index);
+        }
+    }
+
+    fn sriov_vf_bar0(&self, index: usize) -> Option<(u64, u64)> {
+        self.state.lock().ok()?.config.sriov_vf_bar0_aperture(index)
+    }
+
+    fn sriov_vf_mmio_read(&mut self, index: usize, offset: u64, data: &mut [u8]) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        match state.vf_virtio.get_mut(index) {
+            Some(Some(virtio)) => virtio.mmio_read(offset, data),
+            _ => false,
+        }
+    }
+
+    fn sriov_vf_mmio_write(&mut self, index: usize, offset: u64, data: &[u8]) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        match state.vf_virtio.get_mut(index) {
+            Some(Some(virtio)) => virtio.mmio_write(offset, data),
+            _ => false,
+        }
+    }
+
+    fn poll_rx(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            for virtio in state.vf_virtio.iter_mut().flatten() {
+                virtio.poll_rx();
+            }
         }
     }
 
@@ -1270,6 +1389,7 @@ fn hart_loop(context: Arc<HartContext>, hart: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhetsim_bus_pci::PciHost;
     use rhetsim_core::irq::MsiDesc;
     use rhetsim_core::time::{ClockDomain, Timeline};
     use std::time::{Duration, Instant};
@@ -1443,6 +1563,71 @@ mod tests {
         write_mmio(&mut device, MBOX_CMD_OFFSET, &MBOX_OP_RESET.to_le_bytes());
         assert_eq!(read_u32(&mut device, MBOX_STATUS_OFFSET), MBOX_STATUS_ACK);
         assert_eq!(device.sriov_vf_config_read(0, 0x04, 2), 0);
+    }
+
+    #[test]
+    fn virtio_net_vfs_expose_virtio_config_and_route_mmio() {
+        let mut host = PciHost::new();
+        let bdf = host.next_bdf().expect("root port");
+        let recorder = Arc::new(Recorder::default());
+        let guest = MockGuest::new(0x10000);
+        let guest_mem: Arc<dyn GuestMem> = guest.clone();
+        let mut device = RiscvSocDevice::new_with_options(
+            bdf,
+            recorder,
+            RiscvSocOptions {
+                guest_mem: Some(guest_mem),
+                guest_size: 0x10000,
+                sriov_vfs: 1,
+                vf_net: Some(VfNetConfig::null()),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .expect("device");
+        device.config_write(0x110, 2, 1); // NumVFs
+        device.config_write(0x108, 2, 1); // VF Enable
+        assert_eq!(device.sriov_vf_bdf(0), Some((bdf.0, 0, 2)));
+
+        // The VF delegates to its virtio-net configuration: 1af4:1041,
+        // subsystem device 0x41 (type 1), MSI-X and PCIe capabilities.
+        assert_eq!(device.sriov_vf_config_read(0, 0x00, 4), 0x1041_1af4);
+        assert_eq!(device.sriov_vf_config_read(0, 0x2c, 4), 0x0041_1af4);
+        assert_eq!(device.sriov_vf_config_read(0, 0x34, 1), 0x40);
+        assert_eq!(device.sriov_vf_config_read(0, 0x40, 1), 0x11); // MSI-X
+        assert_eq!(device.sriov_vf_config_read(0, 0xa0, 1), 0x10); // PCIe
+
+        // Program the VF BAR aperture as the guest resource allocator does.
+        let base = 0xE200_0000u32;
+        device.config_write(0x124, 4, base);
+        assert_eq!(
+            device.sriov_vf_bar0(0),
+            Some((u64::from(base), u64::from(VF_BAR0_SIZE)))
+        );
+
+        // Virtio common config through the VF aperture.
+        let mut queues = [0u8; 2];
+        assert!(device.sriov_vf_mmio_read(0, 0x12, &mut queues));
+        assert_eq!(u16::from_le_bytes(queues), 2);
+        assert!(device.sriov_vf_mmio_write(0, 0x14, &[1]));
+        let mut status = [0u8; 1];
+        assert!(device.sriov_vf_mmio_read(0, 0x14, &mut status));
+        assert_eq!(status[0], 1);
+
+        // FLR at the VF's PCIe Device Control (0xa8) resets device state and
+        // self-clears the bit.
+        device.sriov_vf_config_write(0, 0xa8, 2, 0x8000);
+        assert_eq!(device.sriov_vf_config_read(0, 0xa8, 2) & 0x8000, 0);
+        assert!(device.sriov_vf_mmio_read(0, 0x14, &mut status));
+        assert_eq!(status[0], 0);
+
+        // The host bridge routes the VF aperture to the virtio model.
+        host.add_device(Box::new(device)).expect("add device");
+        let mut value = [0u8; 2];
+        assert!(host.mmio_read(u64::from(base) + 0x12, &mut value));
+        assert_eq!(u16::from_le_bytes(value), 2);
+        assert!(host.mmio_write(u64::from(base) + 0x14, &[2]));
+        assert!(host.mmio_read(u64::from(base) + 0x14, &mut status));
+        assert_eq!(status[0], 2);
     }
 
     #[test]

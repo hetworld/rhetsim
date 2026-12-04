@@ -109,6 +109,10 @@ pub(crate) const MBOX_PAYLOAD_SHIFT: u32 = HETERO_MBOX_PAYLOAD_SHIFT as u32;
 
 /// VF device ID advertised by the SoC PF's SR-IOV capability.
 pub const VF_DEVICE_ID: u16 = 0x5257;
+/// VF device ID of the virtio-net personality: modern virtio-pci with device
+/// type 1 (`0x1040 + 1`). Linux's virtio-pci derives the virtio device ID as
+/// `device - 0x1040` and matches the VF through the PF vendor.
+pub const VIRTIO_NET_VF_DEVICE_ID: u16 = 0x1041;
 /// VF BAR0 aperture size (one per VF).
 pub const VF_BAR0_SIZE: u32 = 0x1_0000;
 

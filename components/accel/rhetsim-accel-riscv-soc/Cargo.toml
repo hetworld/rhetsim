@@ -13,3 +13,5 @@ rhetsim-intc-clint = { path = "../../intc/rhetsim-intc-clint" }
 rhetsim-intc-plic = { path = "../../intc/rhetsim-intc-plic" }
 rhetsim-io-uart = { path = "../../io/rhetsim-io-uart" }
 rhetsim-mem-dram = { path = "../../memory/rhetsim-mem-dram" }
+rhetsim-virtio = { path = "../../virtio/rhetsim-virtio" }
+rhetsim-virtio-net = { path = "../../net/rhetsim-virtio-net" }

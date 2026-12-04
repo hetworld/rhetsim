@@ -29,7 +29,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use rhetsim_accel_riscv_soc::{
-    InnerOsBundle, RiscvSocDevice, RiscvSocOptions, VirtioChainDesc, VirtioService,
+    InnerOsBundle, RiscvSocDevice, RiscvSocOptions, VfNetConfig, VirtioChainDesc, VirtioService,
 };
 use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};
 use rhetsim_core::backend::execution::ExecutionBackend;
@@ -786,6 +786,8 @@ pub struct KvmCpu {
     riscv_inner_uart_input: Option<PathBuf>,
     /// Bare-metal firmware for the inner SoC endpoint.
     riscv_soc_firmware: Option<Arc<Vec<u8>>>,
+    /// Optional virtio-net backend for the SoC's SR-IOV VFs.
+    riscv_soc_vf_net: Option<NetBackendKind>,
     /// Optional E2 timeline; forwarded to the inner SoC for time bridging.
     timeline: Option<TimelineHandle>,
     /// Host-side RX kick state for socket/TAP net backends.
@@ -1114,6 +1116,7 @@ impl KvmCpu {
             viot_start_bus: 0,
             riscv_inner_uart_input: None,
             riscv_soc_firmware: None,
+            riscv_soc_vf_net: None,
             timeline: None,
             rx: Arc::new(RxKickerState::new()),
             irqchip,
@@ -1277,6 +1280,15 @@ impl KvmCpu {
         self.riscv_soc_firmware = firmware;
     }
 
+    /// Select the virtio-net backend for the SoC's SR-IOV VFs.
+    ///
+    /// `None` (the default) keeps the generic config-space-only VF
+    /// personality; `Some(kind)` makes every VF a modern virtio-net
+    /// function that the in-tree virtio-pci/virtio-net drivers bind to.
+    pub fn set_riscv_soc_vf_net(&mut self, kind: Option<NetBackendKind>) {
+        self.riscv_soc_vf_net = kind;
+    }
+
     /// Attach the heterogeneous PCIe endpoint with its four-hart RISC-V SoC.
     ///
     /// The device gets the guest-memory view so its DMA engine can copy
@@ -1349,6 +1361,13 @@ impl KvmCpu {
         let msi: Arc<dyn MsiSender> = Arc::new(KvmMsiSender {
             vm: Arc::clone(&self.vm),
         });
+        let vf_net = self.riscv_soc_vf_net.clone().map(|kind| {
+            if kind.needs_kick() {
+                install_stop_signal();
+            }
+            let kicker = Arc::clone(&self.rx) as Arc<dyn RxKicker>;
+            VfNetConfig::new(kind, kicker)
+        });
         let mut bus = self.pci.lock().map_err(|_| PciHost::lock_error())?;
         let bdf = bus.next_bdf().ok_or_else(|| {
             OmniError::InvalidConfig("no free PCIe root port for the RISC-V SoC".into())
@@ -1365,6 +1384,7 @@ impl KvmCpu {
                 inner_uart_input: self.riscv_inner_uart_input.clone(),
                 inner_virtio: virtio_inner,
                 sriov_vfs: 1,
+                vf_net,
             },
         )?;
         soc.attach_timeline(self.timeline.clone());

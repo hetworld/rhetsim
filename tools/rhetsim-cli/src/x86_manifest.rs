@@ -82,6 +82,7 @@ struct RiscvSocOptions {
     inner_uart_log: Option<String>,
     inner_uart_input: Option<String>,
     firmware: Option<String>,
+    vf_net: Option<rhetsim_cpu_x86::NetBackendKind>,
 }
 
 fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
@@ -98,6 +99,16 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
     let inner_uart_input =
         config_str(&desc.config, &["riscv_soc_inner_uart_input"]).map(str::to_string);
     let firmware = config_str(&desc.config, &["riscv_soc_firmware"]).map(str::to_string);
+    let vf_net = config_str(&desc.config, &["riscv_soc_vf_net"])
+        .map(|value| {
+            rhetsim_cpu_x86::NetBackendKind::parse(value).ok_or_else(|| {
+                format!(
+                    "x86 CPU '{}': invalid riscv_soc_vf_net '{value}' (null, loopback, user/slirp, tap, socket-*)",
+                    desc.id
+                )
+            })
+        })
+        .transpose()?;
     if !enabled
         && (inner_os.is_some()
             || inner_uart_log.is_some()
@@ -105,10 +116,11 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
             || virtio_blk
             || virtio_inner
             || iommu
-            || vdpa)
+            || vdpa
+            || vf_net.is_some())
     {
         return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_firmware/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa require riscv_soc = true",
+            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_firmware/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa/riscv_soc_vf_net require riscv_soc = true",
             desc.id
         ));
     }
@@ -151,6 +163,7 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
         inner_uart_log,
         inner_uart_input,
         firmware,
+        vf_net,
     })
 }
 
@@ -163,6 +176,7 @@ fn attach_riscv_soc(
     if !options.enabled {
         return Ok(());
     }
+    cpu.set_riscv_soc_vf_net(options.vf_net.clone());
     if let Some(path) = &options.inner_uart_input {
         cpu.set_riscv_inner_uart_input(Some(resolve(manifest_dir, path)));
     }
