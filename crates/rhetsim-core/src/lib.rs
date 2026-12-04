@@ -10,6 +10,7 @@ pub mod coherence;
 pub mod dataflow;
 pub mod diag;
 pub mod error;
+pub mod iommu;
 pub mod irq;
 pub mod mem;
 pub mod memory_model;
@@ -29,6 +30,7 @@ pub mod prelude {
     pub use crate::checker::{Checker, CheckerMode, MemChecker, Violation};
     pub use crate::dataflow::{DataDesc, DataEndpoint, DataOp};
     pub use crate::error::{OmniError, OmniResult};
+    pub use crate::iommu::{DeviceId, DomainId, Iommu, IommuAccess, IommuPerms, IrqRemapTable};
     pub use crate::irq::{IrqLine, IrqLineSource, IrqSink, IrqSource, MsiSender};
     pub use crate::mem::{MemAccess, MemAccessSize, MemAttrs, MemSpace, MemTarget, MemoryTiming};
     pub use crate::memory_model::{FenceKind, MemoryModel};
