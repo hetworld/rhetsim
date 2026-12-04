@@ -2,8 +2,10 @@
 //! softmax. ABI v0.1: docs/memory/plans/npu-abi.md.
 
 pub mod desc;
+pub mod timing;
 
 use crate::desc::{completion, dtype, opcode, Descriptor, ABI_VERSION, DESCRIPTOR_SIZE, FLAG_RELU};
+use crate::timing::{NpuTiming, TimingBreakdown};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
@@ -38,6 +40,31 @@ pub const REG_ERROR: u64 = 0x02C;
 /// Doorbell.
 pub const REG_DOORBELL: u64 = 0x030;
 
+/// Last operation metrics (read-only, low/high words).
+pub const REG_LAST_COMPUTE_LO: u64 = 0x040;
+pub const REG_LAST_COMPUTE_HI: u64 = 0x044;
+pub const REG_LAST_MEMORY_LO: u64 = 0x048;
+pub const REG_LAST_MEMORY_HI: u64 = 0x04C;
+pub const REG_LAST_DURATION_LO: u64 = 0x050;
+pub const REG_LAST_DURATION_HI: u64 = 0x054;
+pub const REG_LAST_MACS_LO: u64 = 0x058;
+pub const REG_LAST_MACS_HI: u64 = 0x05C;
+pub const REG_LAST_BYTES_LO: u64 = 0x060;
+pub const REG_LAST_BYTES_HI: u64 = 0x064;
+/// Cumulative metrics.
+pub const REG_TOTAL_COMPUTE_LO: u64 = 0x068;
+pub const REG_TOTAL_COMPUTE_HI: u64 = 0x06C;
+pub const REG_TOTAL_MEMORY_LO: u64 = 0x070;
+pub const REG_TOTAL_MEMORY_HI: u64 = 0x074;
+pub const REG_TOTAL_DURATION_LO: u64 = 0x078;
+pub const REG_TOTAL_DURATION_HI: u64 = 0x07C;
+pub const REG_TOTAL_MACS_LO: u64 = 0x080;
+pub const REG_TOTAL_MACS_HI: u64 = 0x084;
+pub const REG_TOTAL_BYTES_LO: u64 = 0x088;
+pub const REG_TOTAL_BYTES_HI: u64 = 0x08C;
+pub const REG_DESCRIPTOR_COUNT_LO: u64 = 0x090;
+pub const REG_DESCRIPTOR_COUNT_HI: u64 = 0x094;
+
 /// MMIO window size.
 pub const MMIO_SIZE: u64 = 0x1000;
 
@@ -57,6 +84,25 @@ pub const STATUS_ERROR: u32 = 2;
 
 const CAPS: u32 = (1 << 0) | (1 << 2) | (64 << 8);
 
+/// Counters reported by the NPU performance model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NpuMetrics {
+    /// Last operation breakdown.
+    pub last: TimingBreakdown,
+    /// Cumulative compute time.
+    pub total_compute_ns: u64,
+    /// Cumulative memory time.
+    pub total_memory_ns: u64,
+    /// Cumulative modeled duration.
+    pub total_duration_ns: u64,
+    /// Cumulative MAC operations.
+    pub total_macs: u64,
+    /// Cumulative bytes moved.
+    pub total_bytes: u64,
+    /// Processed descriptors.
+    pub descriptors: u64,
+}
+
 #[derive(Debug, Clone)]
 struct NpuState {
     control: u32,
@@ -68,6 +114,7 @@ struct NpuState {
     irq_status: u32,
     irq_enable: u32,
     error: u32,
+    metrics: NpuMetrics,
 }
 
 impl Default for NpuState {
@@ -82,6 +129,7 @@ impl Default for NpuState {
             irq_status: 0,
             irq_enable: 0,
             error: 0,
+            metrics: NpuMetrics::default(),
         }
     }
 }
@@ -93,29 +141,54 @@ pub struct Npu {
     bus: RwLock<Option<Arc<MemBus>>>,
     state: RwLock<NpuState>,
     irq_line: Option<IrqLine>,
+    timing: Option<NpuTiming>,
 }
 
 impl Npu {
     /// Create an NPU at `base`; the DMA bus is injected by `realize`.
     pub fn new(id: &str, base: u64) -> Self {
-        Self {
-            id: UnitId::new(id),
-            base,
-            bus: RwLock::new(None),
-            state: RwLock::new(NpuState::default()),
-            irq_line: None,
-        }
+        Self::with_parts(id, base, None, None)
+    }
+
+    /// Create an NPU with an analytical timing model.
+    pub fn with_timing(id: &str, base: u64, timing: NpuTiming) -> Self {
+        Self::with_parts(id, base, None, Some(timing))
     }
 
     /// Create an NPU with a pre-attached DMA bus (unit tests).
     pub fn with_bus(id: &str, base: u64, bus: Arc<MemBus>) -> Self {
+        Self::with_parts(id, base, Some(bus), None)
+    }
+
+    /// Create an NPU with a pre-attached DMA bus and an analytical model.
+    pub fn with_bus_and_timing(id: &str, base: u64, bus: Arc<MemBus>, timing: NpuTiming) -> Self {
+        Self::with_parts(id, base, Some(bus), Some(timing))
+    }
+
+    fn with_parts(
+        id: &str,
+        base: u64,
+        bus: Option<Arc<MemBus>>,
+        timing: Option<NpuTiming>,
+    ) -> Self {
         Self {
             id: UnitId::new(id),
             base,
-            bus: RwLock::new(Some(bus)),
+            bus: RwLock::new(bus),
             state: RwLock::new(NpuState::default()),
             irq_line: None,
+            timing,
         }
+    }
+
+    /// The analytical timing model, if configured.
+    pub fn timing(&self) -> Option<NpuTiming> {
+        self.timing
+    }
+
+    /// Current performance counters.
+    pub fn metrics(&self) -> NpuMetrics {
+        self.state.read().expect("npu state").metrics
     }
 
     /// Attach the DMA bus after the unit has been mapped (boot path).
@@ -178,7 +251,7 @@ impl Npu {
         }
 
         let mut error = None;
-        for _ in 0..pending {
+        for queued in 0..pending {
             let index = head % queue_size;
             let desc_addr = queue_base + u64::from(index) * DESCRIPTOR_SIZE as u64;
             let mut bytes = [0u8; DESCRIPTOR_SIZE];
@@ -195,7 +268,9 @@ impl Npu {
 
             let descriptor = Descriptor::decode(&bytes).unwrap_or_default();
             let status = self.execute(&descriptor);
-            if status != completion::DONE && error.is_none() {
+            if status == completion::DONE {
+                self.record_metrics(&descriptor, queued);
+            } else if error.is_none() {
                 error = Some(status);
             }
             if let Err(code) = self.write_u32(desc_addr + 0x3C, status) {
@@ -248,6 +323,40 @@ impl Npu {
             opcode::SOFTMAX => self.execute_softmax(descriptor),
             _ => completion::INVALID_OPCODE,
         }
+    }
+
+    /// Account one completed compute descriptor in the timing model.
+    ///
+    /// Only successfully completed GEMM/softmax descriptors count: NOP/SYNC
+    /// carry no modeled work and failed descriptors did not execute.
+    fn record_metrics(&self, descriptor: &Descriptor, queued: u32) {
+        let Some(timing) = self.timing else {
+            return;
+        };
+        let breakdown = match descriptor.opcode {
+            opcode::GEMM_INT8 => {
+                timing.gemm_queued(descriptor.m, descriptor.n, descriptor.k, queued)
+            }
+            opcode::SOFTMAX => timing.softmax_queued(descriptor.n, queued),
+            _ => return,
+        };
+        let mut state = self.state.write().expect("npu state");
+        state.metrics.last = breakdown;
+        state.metrics.total_compute_ns = state
+            .metrics
+            .total_compute_ns
+            .saturating_add(breakdown.compute_ns);
+        state.metrics.total_memory_ns = state
+            .metrics
+            .total_memory_ns
+            .saturating_add(breakdown.memory_ns);
+        state.metrics.total_duration_ns = state
+            .metrics
+            .total_duration_ns
+            .saturating_add(breakdown.duration_ns);
+        state.metrics.total_macs = state.metrics.total_macs.saturating_add(breakdown.macs);
+        state.metrics.total_bytes = state.metrics.total_bytes.saturating_add(breakdown.bytes);
+        state.metrics.descriptors = state.metrics.descriptors.saturating_add(1);
     }
 
     fn execute_gemm_int8(&self, descriptor: &Descriptor) -> u32 {
@@ -468,6 +577,28 @@ impl MemTarget for Npu {
             REG_IRQ_STATUS => state.irq_status,
             REG_IRQ_ENABLE => state.irq_enable,
             REG_ERROR => state.error,
+            REG_LAST_COMPUTE_LO => state.metrics.last.compute_ns as u32,
+            REG_LAST_COMPUTE_HI => (state.metrics.last.compute_ns >> 32) as u32,
+            REG_LAST_MEMORY_LO => state.metrics.last.memory_ns as u32,
+            REG_LAST_MEMORY_HI => (state.metrics.last.memory_ns >> 32) as u32,
+            REG_LAST_DURATION_LO => state.metrics.last.duration_ns as u32,
+            REG_LAST_DURATION_HI => (state.metrics.last.duration_ns >> 32) as u32,
+            REG_LAST_MACS_LO => state.metrics.last.macs as u32,
+            REG_LAST_MACS_HI => (state.metrics.last.macs >> 32) as u32,
+            REG_LAST_BYTES_LO => state.metrics.last.bytes as u32,
+            REG_LAST_BYTES_HI => (state.metrics.last.bytes >> 32) as u32,
+            REG_TOTAL_COMPUTE_LO => state.metrics.total_compute_ns as u32,
+            REG_TOTAL_COMPUTE_HI => (state.metrics.total_compute_ns >> 32) as u32,
+            REG_TOTAL_MEMORY_LO => state.metrics.total_memory_ns as u32,
+            REG_TOTAL_MEMORY_HI => (state.metrics.total_memory_ns >> 32) as u32,
+            REG_TOTAL_DURATION_LO => state.metrics.total_duration_ns as u32,
+            REG_TOTAL_DURATION_HI => (state.metrics.total_duration_ns >> 32) as u32,
+            REG_TOTAL_MACS_LO => state.metrics.total_macs as u32,
+            REG_TOTAL_MACS_HI => (state.metrics.total_macs >> 32) as u32,
+            REG_TOTAL_BYTES_LO => state.metrics.total_bytes as u32,
+            REG_TOTAL_BYTES_HI => (state.metrics.total_bytes >> 32) as u32,
+            REG_DESCRIPTOR_COUNT_LO => state.metrics.descriptors as u32,
+            REG_DESCRIPTOR_COUNT_HI => (state.metrics.descriptors >> 32) as u32,
             _ => 0,
         };
         Ok(u64::from(value))
