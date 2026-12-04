@@ -416,7 +416,9 @@ impl PciConfig {
         self.data[base + 0x14..base + 0x16].copy_from_slice(&1u16.to_le_bytes()); // VF Offset
         self.data[base + 0x16..base + 0x18].copy_from_slice(&1u16.to_le_bytes()); // VF Stride
         self.data[base + 0x1a..base + 0x1c].copy_from_slice(&vf_device_id.to_le_bytes());
-        // System Page Size: 4 KiB (migration is not supported).
+        // System Page Size is writable; Supported Page Size must advertise at
+        // least 4 KiB or Linux's sriov_init() fails with -EIO.
+        self.data[base + 0x1c..base + 0x20].copy_from_slice(&0x1000u32.to_le_bytes());
         self.data[base + 0x20..base + 0x24].copy_from_slice(&0x1000u32.to_le_bytes());
         // Advertise FLR support in the PCIe Device Capabilities when the
         // standard PCIe capability is present at 0x50.
