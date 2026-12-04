@@ -1,6 +1,7 @@
 //! Unit trait / UnitId / UnitCaps / RealizeCtx — 核心组合接口
 
 use crate::backend::execution::ExecutionBackend;
+use crate::backend::timing::TimingModel;
 use crate::backend::transaction::TransactionEngine;
 use crate::dataflow::DataEndpoint;
 use crate::error::OmniResult;
@@ -63,6 +64,8 @@ bitflags! {
         const SNAPSHOTTABLE = 1 << 6;
         /// 支持事务/完成接口（实现 TransactionEngine）
         const TRANSACTIONAL = 1 << 7;
+        /// 参与 SyncBus 时序推进（实现 TimingModel）
+        const TIMED = 1 << 8;
     }
 }
 
@@ -189,6 +192,10 @@ pub trait Unit: Send + Sync {
     }
     /// 以事务引擎视图访问此 Unit
     fn as_transaction_engine(&self) -> Option<&dyn TransactionEngine> {
+        None
+    }
+    /// 以时序模型视图访问此 Unit（参与 SyncBus 事件推进）
+    fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
         None
     }
 

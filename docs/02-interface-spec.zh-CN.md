@@ -90,7 +90,10 @@ Fault(FaultKind),
 
 ### 4.2  TimingModel — 时序模型
 
-与 ExecutionBackend 正交。描述 Unit 如何参与全局时间推进，是 SyncBus 协调混合精度仿真的基础。
+与 ExecutionBackend 正交。Unit 通过 `Unit::timing_model()` 暴露可选的
+TimingModel。SyncBus 按 Unit id 绑定参与者，推进到最小的 `next_event_ns`，
+并在该时间通知所有已绑定模型。只有存在非 Untimed 参与者时，Scheduler 才进入
+事件驱动模式；否则保持原量子循环。
 
 ```rust
 // rhetsim-core/src/backend/timing.rs
@@ -103,9 +106,9 @@ pub enum TimingKind {
 /// 适用：功能仿真 CPU、UART、简单外设
 Untimed,
 
-/// 事务级时序；exec() 处理一批事务后上报消耗时间
+/// 事务级时序；事件推进模型
 /// 适用：Cache、DDR、NPU 性能模型
-LooseTiming,
+Loose,
 
 /// 周期精确；每个时钟周期都必须与 SyncBus 同步
 /// 适用：RTL on FPGA，是 SyncBus 的节拍器
@@ -113,23 +116,13 @@ CycleAccurate,
 }
 
 pub trait TimingModel: Send + Sync {
-fn timing_kind(&self) -> TimingKind;
-
-/// 当前仿真时间（纳秒）
-fn now_ns(&self) -> u64;
-
-/// SyncBus 调用：请推进到 target_ns
-/// Untimed: 直接更新内部时钟
-/// LooseTiming: 处理积压事务，更新时钟，返回实际到达时间
-/// CycleAccurate: 驱动 FPGA 执行到对应周期数
-fn advance_to(&mut self, target_ns: u64) -> OmniResult<u64>;
-
-/// 下一个需要 SyncBus 关注的事件时间
-/// None 表示无待处理事件
+/// 下一个事件的绝对时间；None 表示无待处理事件
 fn next_event_ns(&self) -> Option<u64>;
 
-/// 时钟频率（Hz），CycleAccurate 必须实现
-fn clock_hz(&self) -> Option<u64> { None }
+/// SyncBus 推进到 now_ns 时调用
+fn advance(&mut self, now_ns: u64) -> OmniResult<()>;
+
+fn timing_kind(&self) -> TimingKind;
 }
 ```
 
@@ -394,6 +387,8 @@ const DEBUGGABLE  = 0x20;
 const SNAPSHOTTABLE = 0x40;
 /// 支持事务/完成接口
 const TRANSACTIONAL = 0x80;
+/// 参与 SyncBus 时序推进（实现 TimingModel）
+const TIMED         = 0x100;
 }
 }
 

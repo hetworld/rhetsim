@@ -62,6 +62,11 @@ impl UnitRegistry {
         self.find_by_caps(UnitCaps::EXECUTABLE)
     }
 
+    /// 返回所有 Unit（包括非可执行的内存/外设，用于时序总线绑定）
+    pub fn all_units(&self) -> Vec<Arc<Mutex<Box<dyn Unit>>>> {
+        self.units.values().cloned().collect()
+    }
+
     /// 返回所有 Unit ID
     pub fn all_ids(&self) -> Vec<UnitId> {
         self.units.keys().cloned().collect()

@@ -90,7 +90,11 @@ pub enum StepResult {
 
 ### 1.2  TimingModel — Timing Model
 
-Orthogonal to ExecutionBackend. Describes how a Unit participates in global time advancement; it is the foundation for SyncBus to coordinate mixed-fidelity simulation.
+Orthogonal to ExecutionBackend. A Unit exposes an optional TimingModel through
+`Unit::timing_model()`. SyncBus binds participants by Unit id, advances to the
+minimum `next_event_ns`, and notifies every bound model at that time. The
+Scheduler enters this event-driven mode only when at least one non-Untimed
+participant exists; otherwise it keeps the existing quantum loop.
 
 ```rust
 // rhetsim-core/src/backend/timing.rs
@@ -99,37 +103,27 @@ Orthogonal to ExecutionBackend. Describes how a Unit participates in global time
 ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TimingKind {
-    /// Does not care about time; requests are handled immediately when exec() is called
-    /// Suitable for: functional simulation CPUs, UARTs, simple peripherals
+    /// Does not care about time; requests are handled immediately when exec() is called.
+    /// Suitable for: functional simulation CPUs, UARTs, simple peripherals.
     Untimed,
 
-    /// Transaction-level timing; exec() processes a batch of transactions and reports time consumed
-    /// Suitable for: Cache, DDR, NPU performance models
-    LooseTiming,
+    /// Transaction-level timing; events advance the model.
+    /// Suitable for: Cache, DDR, NPU performance models.
+    Loose,
 
-    /// Cycle-accurate; must synchronize with SyncBus every clock cycle
-    /// Suitable for: RTL on FPGA — acts as the SyncBus timekeeper
+    /// Cycle-accurate; must synchronize with SyncBus every clock cycle.
+    /// Suitable for: RTL on FPGA — acts as the SyncBus timekeeper.
     CycleAccurate,
 }
 
 pub trait TimingModel: Send + Sync {
-    fn timing_kind(&self) -> TimingKind;
-
-    /// Current simulation time (nanoseconds)
-    fn now_ns(&self) -> u64;
-
-    /// Called by SyncBus: please advance to target_ns
-    /// Untimed: directly update internal clock
-    /// LooseTiming: process backlogged transactions, update clock, return actual time reached
-    /// CycleAccurate: drive FPGA to the corresponding cycle count
-    fn advance_to(&mut self, target_ns: u64) -> OmniResult<u64>;
-
-    /// Time of the next event that SyncBus should attend to
-    /// None means no pending events
+    /// Absolute time of the next event; None means no pending event.
     fn next_event_ns(&self) -> Option<u64>;
 
-    /// Clock frequency (Hz); CycleAccurate must implement this
-    fn clock_hz(&self) -> Option<u64> { None }
+    /// Called by SyncBus when virtual time reaches `now_ns`.
+    fn advance(&mut self, now_ns: u64) -> OmniResult<()>;
+
+    fn timing_kind(&self) -> TimingKind;
 }
 ```
 
@@ -396,6 +390,8 @@ bitflags::bitflags! {
         const SNAPSHOTTABLE = 0x40;
         /// Supports the transaction/completion interface
         const TRANSACTIONAL = 0x80;
+        /// Participates in SyncBus timing advancement (implements TimingModel)
+        const TIMED         = 0x100;
     }
 }
 

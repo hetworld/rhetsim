@@ -4,10 +4,13 @@
 
 use crate::error::OmniResult;
 
-/// 时序模型接口 — 由 SyncBus 协调混合精度仿真
+/// 时序模型接口 — 由 SyncBus 协调混合精度仿真。
+///
+/// `next_event_ns` 返回绝对仿真时间；`None` 表示当前没有待处理事件。
+/// L0 功能模型应返回 `None`（`TimingKind::Untimed`）。
 pub trait TimingModel: Send + Sync {
-    /// Unit 在仿真时间 `now_ns` 时请求推进到哪个时间点
-    fn next_event_ns(&self) -> u64;
+    /// Unit 请求推进到的下一个绝对时间点。
+    fn next_event_ns(&self) -> Option<u64>;
 
     /// 通知 Unit 时间已推进到 `now_ns`
     fn advance(&mut self, now_ns: u64) -> OmniResult<()>;

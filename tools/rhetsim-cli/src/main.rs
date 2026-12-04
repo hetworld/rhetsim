@@ -12,6 +12,7 @@ use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
@@ -401,13 +402,14 @@ fn main() {
     let max_reboots = parse_opt(&args, "--max-reboots", 0);
     let mut reboots = 0u64;
     loop {
-        let exec_units = match build_platform(&manifest, manifest_dir) {
+        let built = match build_platform(&manifest, manifest_dir) {
             Ok(r) => r,
             Err(e) => {
                 error!(target: "cli", "Error building platform: {e}");
                 std::process::exit(1);
             }
         };
+        let exec_units = built.exec_units;
 
         if exec_units.is_empty() {
             info!(target: "sched", "No executable units found. Nothing to simulate.");
@@ -415,8 +417,13 @@ fn main() {
         }
 
         let mut scheduler = Scheduler::new(quantum);
-        for (id, kind, unit_arc) in &exec_units {
+        for unit_arc in &built.units {
             scheduler.add_unit(Arc::clone(unit_arc));
+        }
+        for bus in built.sync_buses {
+            scheduler.attach_sync_bus(bus);
+        }
+        for (id, kind, _) in &exec_units {
             info!(target: "sched", "  [exec] {id} ({kind})");
         }
 
@@ -2098,10 +2105,13 @@ fn component_registry() -> ComponentRegistry {
 
 type UnitArc = Arc<Mutex<Box<dyn Unit>>>;
 
-fn build_platform(
-    manifest: &Manifest,
-    manifest_dir: &Path,
-) -> Result<Vec<(String, String, UnitArc)>, String> {
+struct BuiltPlatform {
+    units: Vec<UnitArc>,
+    exec_units: Vec<(String, String, UnitArc)>,
+    sync_buses: Vec<SyncBus>,
+}
+
+fn build_platform(manifest: &Manifest, manifest_dir: &Path) -> Result<BuiltPlatform, String> {
     let realizer = Realizer::new(Arc::new(component_registry()));
     let platform = realizer
         .realize_with_dir(manifest, manifest_dir)
@@ -2114,6 +2124,7 @@ fn build_platform(
         info!(target: "platform", "fidelity {id}: {}", level.name());
     }
 
+    let units = platform.unit_reg.all_units();
     let mut exec_units = Vec::new();
     for unit in platform.unit_reg.executable_units() {
         let guard = unit
@@ -2124,7 +2135,12 @@ fn build_platform(
         drop(guard);
         exec_units.push((id, kind, Arc::clone(&unit)));
     }
-    Ok(exec_units)
+    let sync_buses = platform.buses.sync_buses.into_values().collect();
+    Ok(BuiltPlatform {
+        units,
+        exec_units,
+        sync_buses,
+    })
 }
 
 fn create_mem_target(desc: &UnitDesc) -> OmniResult<Arc<dyn MemTarget>> {
