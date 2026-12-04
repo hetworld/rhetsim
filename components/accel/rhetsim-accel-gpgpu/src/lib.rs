@@ -5,6 +5,7 @@ pub mod sm;
 pub mod vram_ctrl;
 
 use crate::cmd_proc::GpgpuCtrl;
+pub use crate::cmd_proc::GpgpuTiming;
 use crate::vram_ctrl::GpgpuVram;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::transaction::{
@@ -29,6 +30,22 @@ impl Gpgpu {
             ctrl,
             vram,
         }
+    }
+
+    /// Create a GPGPU with an analytical timing model.
+    pub fn with_timing(id: &str, vram_size: usize, timing: GpgpuTiming) -> Self {
+        let vram = Arc::new(GpgpuVram::new(vram_size));
+        let ctrl = Arc::new(GpgpuCtrl::with_timing(Arc::clone(&vram), Some(timing)));
+        Self {
+            id: UnitId::new(id),
+            ctrl,
+            vram,
+        }
+    }
+
+    /// The analytical timing model, if configured.
+    pub fn timing(&self) -> Option<GpgpuTiming> {
+        self.ctrl.timing()
     }
 
     pub fn ctrl(&self) -> &GpgpuCtrl {
@@ -145,7 +162,7 @@ pub fn register() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rhetsim_core::mem::{MemAccessSize, MemTarget};
+    use rhetsim_core::mem::{MemAccessSize, MemTarget, MemoryTiming};
 
     #[test]
     fn test_gpgpu_vram_read_write() {
@@ -327,6 +344,58 @@ mod tests {
                 gpu.vram().read_u32(0x8000 + (gtid as u64) * 4).unwrap(),
                 gtid
             );
+        }
+    }
+
+    #[test]
+    fn test_gpgpu_analytical_timing_model() {
+        let kernel: [u32; 7] = [
+            0x02C580B3, // MUL  x1, x11, x12
+            0x00A080B3, // ADD  x1, x1, x10
+            0x00209113, // SLLI x2, x1, 2
+            0x000082B7, // LUI  x5, 0x8
+            0x002282B3, // ADD  x5, x5, x2
+            0x0012A023, // SW   x1, 0(x5)
+            0x00000073, // ECALL
+        ];
+
+        let slow_timing = GpgpuTiming {
+            clock_hz: 1_000_000_000,
+            sm_count: 2,
+            ipc_per_sm: 1,
+            memory: MemoryTiming::new(100, 10, 4),
+            overlap: true,
+        };
+        let fast_timing = GpgpuTiming {
+            memory: MemoryTiming::new(10, 100, 4),
+            ..slow_timing
+        };
+        let slow = Gpgpu::with_timing("gpu0", 0x10000, slow_timing);
+        let fast = Gpgpu::with_timing("gpu0", 0x10000, fast_timing);
+
+        for gpu in [&slow, &fast] {
+            for (i, &insn) in kernel.iter().enumerate() {
+                gpu.vram()
+                    .write_u32((i * 4) as u64, insn)
+                    .expect("load kernel");
+            }
+        }
+
+        let slow_completion = slow
+            .submit_kernel(0, [2, 1, 1], [4, 1, 1])
+            .expect("slow kernel");
+        let fast_completion = fast
+            .submit_kernel(0, [2, 1, 1], [4, 1, 1])
+            .expect("fast kernel");
+
+        assert_eq!(slow_completion.work_units, fast_completion.work_units);
+        assert!(slow_completion.duration_ns > fast_completion.duration_ns);
+        assert!(slow_completion.duration_ns >= slow_timing.memory.latency_ns);
+
+        for gtid in 0u32..8 {
+            let offset = 0x8000 + (gtid as u64) * 4;
+            assert_eq!(slow.vram().read_u32(offset).expect("slow result"), gtid);
+            assert_eq!(fast.vram().read_u32(offset).expect("fast result"), gtid);
         }
     }
 

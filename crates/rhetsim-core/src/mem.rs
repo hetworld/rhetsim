@@ -19,6 +19,56 @@ pub enum MemAccessSize {
     U128 = 16,
 }
 
+/// Analytical memory timing parameters.
+///
+/// `bandwidth_gbps` is in GB/s; in this model 1 GB/s equals 1 byte/ns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryTiming {
+    /// Fixed access latency in nanoseconds.
+    pub latency_ns: u64,
+    /// Peak bandwidth in GB/s.
+    pub bandwidth_gbps: u64,
+    /// Number of requests serviced concurrently.
+    pub queue_depth: u32,
+}
+
+impl Default for MemoryTiming {
+    fn default() -> Self {
+        Self {
+            latency_ns: 80,
+            bandwidth_gbps: 25,
+            queue_depth: 16,
+        }
+    }
+}
+
+impl MemoryTiming {
+    /// Create timing parameters.
+    pub fn new(latency_ns: u64, bandwidth_gbps: u64, queue_depth: u32) -> Self {
+        Self {
+            latency_ns,
+            bandwidth_gbps,
+            queue_depth,
+        }
+    }
+
+    /// Modeled service time for `bytes` with `queued` outstanding requests.
+    ///
+    /// The model adds one latency per queue-depth wave plus the transfer time.
+    /// It is an analytical approximation, not a calibrated DRAM model.
+    pub fn service_ns(&self, bytes: u64, queued: u32) -> u64 {
+        let waves = u64::from(queued.checked_div(self.queue_depth).unwrap_or(0)) + 1;
+        let latency = self.latency_ns.saturating_mul(waves);
+        let transfer = bytes.checked_div(self.bandwidth_gbps).unwrap_or(0);
+        latency.saturating_add(transfer)
+    }
+
+    /// Peak bandwidth in bytes per nanosecond.
+    pub fn bandwidth_bytes_per_ns(&self) -> u64 {
+        self.bandwidth_gbps
+    }
+}
+
 /// 内存访问描述
 #[derive(Debug, Clone, Copy)]
 pub struct MemAccess {

@@ -6,7 +6,7 @@ use rhetsim_core::backend::transaction::{
     Completion, CompletionQueue, Request, RequestOp, TransactionEngine, TransactionId,
 };
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::mem::{MemAccessSize, MemTarget, MemoryTiming};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -30,6 +30,62 @@ pub const OP_VECTOR_ADD: u32 = 1;
 pub const OP_VECTOR_MUL: u32 = 2;
 pub const OP_KERNEL: u32 = 3;
 
+/// Analytical GPGPU timing parameters.
+///
+/// This is a deliberately simple throughput model: compute time comes from
+/// warp-level issue slots, memory time from [`MemoryTiming`], and the two are
+/// overlapped with `max`. It is not a calibrated microarchitectural model.
+#[derive(Debug, Clone, Copy)]
+pub struct GpgpuTiming {
+    /// Core clock in Hz.
+    pub clock_hz: u64,
+    /// Number of streaming multiprocessors.
+    pub sm_count: u32,
+    /// Warp instructions issued per SM per cycle.
+    pub ipc_per_sm: u32,
+    /// Attached memory timing.
+    pub memory: MemoryTiming,
+    /// Whether compute and memory time overlap (L2 loose) or serialize (L3).
+    pub overlap: bool,
+}
+
+impl Default for GpgpuTiming {
+    fn default() -> Self {
+        Self {
+            clock_hz: 1_000_000_000,
+            sm_count: DEFAULT_NUM_SMS as u32,
+            ipc_per_sm: 1,
+            memory: MemoryTiming::default(),
+            overlap: true,
+        }
+    }
+}
+
+impl GpgpuTiming {
+    /// Modeled kernel duration from warp steps and touched bytes.
+    pub fn model_ns(&self, steps: u64, bytes: u64, queued: u32) -> u64 {
+        let issue_width = u64::from(self.sm_count).saturating_mul(u64::from(self.ipc_per_sm));
+        let compute_ns = if self.clock_hz == 0 || issue_width == 0 {
+            0
+        } else {
+            ((u128::from(steps) * 1_000_000_000)
+                / (u128::from(self.clock_hz) * u128::from(issue_width))) as u64
+        };
+        let memory_ns = self.memory.service_ns(bytes, queued);
+        if self.overlap {
+            compute_ns.max(memory_ns)
+        } else {
+            compute_ns.saturating_add(memory_ns)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KernelStats {
+    steps: u64,
+    bytes: u64,
+}
+
 pub struct GpgpuCtrl {
     status: AtomicU32,
     pending: AtomicU32,
@@ -43,10 +99,16 @@ pub struct GpgpuCtrl {
     block_dim: AtomicU32,
     vram: Arc<GpgpuVram>,
     queue: CompletionQueue,
+    timing: Option<GpgpuTiming>,
 }
 
 impl GpgpuCtrl {
     pub fn new(vram: Arc<GpgpuVram>) -> Self {
+        Self::with_timing(vram, None)
+    }
+
+    /// Create a controller with an optional analytical timing model.
+    pub fn with_timing(vram: Arc<GpgpuVram>, timing: Option<GpgpuTiming>) -> Self {
         Self {
             status: AtomicU32::new(STATUS_IDLE),
             pending: AtomicU32::new(0),
@@ -60,11 +122,17 @@ impl GpgpuCtrl {
             block_dim: AtomicU32::new(0),
             vram,
             queue: CompletionQueue::new(),
+            timing,
         }
     }
 
     pub fn has_pending(&self) -> bool {
         self.pending.load(Ordering::Acquire) != 0
+    }
+
+    /// The analytical timing model, if configured.
+    pub fn timing(&self) -> Option<GpgpuTiming> {
+        self.timing
     }
 
     pub fn process_command(&self) -> OmniResult<u64> {
@@ -108,14 +176,21 @@ impl GpgpuCtrl {
             RequestOp::Kernel {
                 entry, grid, block, ..
             } => {
-                let steps = self.exec_kernel(entry, grid[0], block[0]);
-                // L0 placeholder: one SIMT step costs one simulated ns. L1+
-                // performance models replace this duration.
-                Completion::ok(id, request, steps, steps, 0)
+                let stats = self.exec_kernel(entry, grid[0], block[0]);
+                let duration = self
+                    .timing
+                    .map(|timing| timing.model_ns(stats.steps, stats.bytes, 0))
+                    // L0 placeholder: one SIMT step costs one simulated ns.
+                    .unwrap_or(stats.steps);
+                Completion::ok(id, request, duration, stats.steps, 0)
             }
             RequestOp::Accel { opcode, args } => {
                 let len = self.exec_accel(opcode, args);
-                Completion::ok(id, request, len, len, 0)
+                let duration = self
+                    .timing
+                    .map(|timing| timing.model_ns(len, len.saturating_mul(12), 0))
+                    .unwrap_or(len);
+                Completion::ok(id, request, duration, len, 0)
             }
             _ => {
                 self.status.store(STATUS_DONE, Ordering::Release);
@@ -158,7 +233,7 @@ impl GpgpuCtrl {
         len as u64
     }
 
-    fn exec_kernel(&self, kern_addr: u64, grid_dim: u32, block_dim: u32) -> u64 {
+    fn exec_kernel(&self, kern_addr: u64, grid_dim: u32, block_dim: u32) -> KernelStats {
         let warp_size = DEFAULT_WARP_SIZE;
         let num_sms = DEFAULT_NUM_SMS;
 
@@ -194,7 +269,12 @@ impl GpgpuCtrl {
                 break;
             }
         }
-        total_steps
+
+        let bytes = sms.iter().map(StreamingMultiprocessor::mem_bytes).sum();
+        KernelStats {
+            steps: total_steps,
+            bytes,
+        }
     }
 }
 

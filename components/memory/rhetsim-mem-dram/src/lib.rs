@@ -1,12 +1,15 @@
 //! DRAM memory component — Vec<u8> backed, implements Unit + MemTarget.
 
+use rhetsim_core::backend::transaction::{
+    Completion, CompletionQueue, Request, RequestOp, TransactionEngine, TransactionId,
+};
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::{
-    access_mask, apply_atomic_op, AtomicOp, DirectMemory, MemAccessSize, MemTarget,
+    access_mask, apply_atomic_op, AtomicOp, DirectMemory, MemAccessSize, MemTarget, MemoryTiming,
 };
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 fn decode(data: &[u8], off: usize, size: MemAccessSize) -> u64 {
     match size {
@@ -211,6 +214,8 @@ pub struct Dram {
     data: RwLock<Vec<u8>>,
     /// Set once when MTTCG fast mode enables lock-free access.
     raw: OnceLock<DirectMemory>,
+    /// Optional analytical timing parameters (L1/L2 modeling).
+    timing: Option<MemoryTiming>,
 }
 
 impl Dram {
@@ -220,6 +225,7 @@ impl Dram {
             base: 0,
             data: RwLock::new(vec![0u8; size]),
             raw: OnceLock::new(),
+            timing: None,
         }
     }
 
@@ -229,7 +235,29 @@ impl Dram {
             base,
             data: RwLock::new(vec![0u8; size]),
             raw: OnceLock::new(),
+            timing: None,
         }
+    }
+
+    /// Create a DRAM with analytical timing parameters.
+    pub fn with_timing(id: &str, size: usize, base: u64, timing: MemoryTiming) -> Self {
+        Self {
+            id: UnitId::new(id),
+            base,
+            data: RwLock::new(vec![0u8; size]),
+            raw: OnceLock::new(),
+            timing: Some(timing),
+        }
+    }
+
+    /// The configured timing parameters, if any.
+    pub fn timing(&self) -> Option<MemoryTiming> {
+        self.timing
+    }
+
+    /// Modeled service time for a burst, if timing is configured.
+    pub fn service_ns(&self, bytes: u64, queued: u32) -> Option<u64> {
+        self.timing.map(|timing| timing.service_ns(bytes, queued))
     }
 
     pub fn host_info(&self) -> (*mut u8, u64, u64) {
@@ -475,6 +503,86 @@ impl MemTarget for Dram {
 
 pub fn register() {}
 
+/// Transaction adapter that attaches analytical DRAM timing to a memory target.
+///
+/// Functional data still moves through the target's fast path; the completion
+/// carries the modeled service time separately from the byte count.
+pub struct DramTransaction {
+    target: Arc<dyn MemTarget>,
+    timing: MemoryTiming,
+    queue: CompletionQueue,
+}
+
+impl DramTransaction {
+    /// Create a timing adapter over `target`.
+    pub fn new(target: Arc<dyn MemTarget>, timing: MemoryTiming) -> Self {
+        Self {
+            target,
+            timing,
+            queue: CompletionQueue::new(),
+        }
+    }
+
+    fn offset_of(&self, addr: u64) -> OmniResult<u64> {
+        let base = self.target.base();
+        if addr < base {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(addr - base)
+    }
+
+    fn execute(&self, id: TransactionId, request: Request) -> OmniResult<Completion> {
+        match request.op {
+            RequestOp::MemRead {
+                addr,
+                size,
+                initiator: _,
+            } => {
+                let offset = self.offset_of(addr)?;
+                let value = self.target.read(offset, size)?;
+                let bytes = size as u64;
+                let queued = self.queue.pending() as u32;
+                let duration = self.timing.service_ns(bytes, queued);
+                Ok(Completion::ok(id, request, duration, bytes, value))
+            }
+            RequestOp::MemWrite {
+                addr,
+                size,
+                value,
+                initiator: _,
+            } => {
+                let offset = self.offset_of(addr)?;
+                self.target.write(offset, size, value)?;
+                let bytes = size as u64;
+                let queued = self.queue.pending() as u32;
+                let duration = self.timing.service_ns(bytes, queued);
+                Ok(Completion::ok(id, request, duration, bytes, 0))
+            }
+            _ => Err(OmniError::NotSupported("dram transaction op")),
+        }
+    }
+}
+
+impl TransactionEngine for DramTransaction {
+    fn submit(&self, request: Request) -> OmniResult<Completion> {
+        self.queue
+            .complete_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId> {
+        self.queue
+            .queue_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn poll_completion(&self) -> Option<Completion> {
+        self.queue.pop()
+    }
+
+    fn pending(&self) -> usize {
+        self.queue.pending()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +692,71 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_memory_timing_service_model() {
+        let timing = MemoryTiming::new(80, 25, 16);
+        assert_eq!(timing.service_ns(0, 0), 80);
+        assert_eq!(timing.service_ns(25, 0), 81);
+        assert_eq!(timing.service_ns(0, 15), 80);
+        assert_eq!(timing.service_ns(0, 16), 160);
+        assert_eq!(timing.service_ns(0, 32), 240);
+        assert_eq!(timing.bandwidth_bytes_per_ns(), 25);
+    }
+
+    #[test]
+    fn test_dram_transaction_reports_latency_and_queueing() {
+        let dram = Arc::new(Dram::with_base("dram", 0x1000, 0x1000));
+        let engine = DramTransaction::new(
+            Arc::clone(&dram) as Arc<dyn MemTarget>,
+            MemoryTiming::new(100, 10, 4),
+        );
+
+        let write = engine
+            .submit(
+                Request::new(RequestOp::MemWrite {
+                    addr: 0x1000,
+                    size: MemAccessSize::U32,
+                    value: 0xDEAD_BEEF,
+                    initiator: 0,
+                })
+                .at(1000),
+            )
+            .expect("timed write");
+        assert!(write.is_ok());
+        assert_eq!(write.duration_ns, 100);
+        assert_eq!(write.time_ns, 1100);
+        assert_eq!(write.work_units, 4);
+
+        let read = engine
+            .submit(
+                Request::new(RequestOp::MemRead {
+                    addr: 0x1000,
+                    size: MemAccessSize::U32,
+                    initiator: 0,
+                })
+                .at(2000),
+            )
+            .expect("timed read");
+        assert_eq!(read.value, 0xDEAD_BEEF);
+        assert_eq!(read.duration_ns, 100);
+
+        for value in 0u64..5 {
+            engine
+                .submit_async(Request::new(RequestOp::MemWrite {
+                    addr: 0x1000,
+                    size: MemAccessSize::U32,
+                    value,
+                    initiator: 0,
+                }))
+                .expect("queued write");
+        }
+        let mut durations = Vec::new();
+        while let Some(completion) = engine.poll_completion() {
+            durations.push(completion.duration_ns);
+        }
+        assert_eq!(durations, vec![100, 100, 100, 100, 200]);
+    }
+
     #[test]
     fn test_mttcg_raw_access_and_atomics() {
         use std::sync::Arc;

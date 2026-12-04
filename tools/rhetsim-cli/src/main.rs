@@ -10,12 +10,13 @@ mod x86_manifest;
 
 use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
+use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
-use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
+use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget, MemoryTiming};
 use rhetsim_core::unit::{Unit, UnitCaps};
 use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
 use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
@@ -2067,11 +2068,19 @@ fn component_registry() -> ComponentRegistry {
     let version = env!("CARGO_PKG_VERSION");
     let mut registry = ComponentRegistry::new();
 
+    let timed_fidelity = [
+        FidelityLevel::Functional,
+        FidelityLevel::Analytical,
+        FidelityLevel::Loose,
+        FidelityLevel::Approximate,
+    ];
     for kind in ["rhetsim-mem-dram", "rhetsim-mem-sram", "rhetsim-mem-gddr"] {
-        registry.register_memory(
-            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE),
-            Box::new(create_mem_target),
-        );
+        let desc = if kind == "rhetsim-mem-dram" {
+            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE).with_fidelity(&timed_fidelity)
+        } else {
+            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE)
+        };
+        registry.register_memory(desc, Box::new(create_mem_target));
     }
 
     for kind in [
@@ -2081,10 +2090,12 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-cpu-mock",
         "rhetsim-accel-gpgpu",
     ] {
-        registry.register_unit(
-            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE),
-            Box::new(create_unit),
-        );
+        let desc = if kind == "rhetsim-accel-gpgpu" {
+            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE).with_fidelity(&timed_fidelity)
+        } else {
+            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE)
+        };
+        registry.register_unit(desc, Box::new(create_unit));
     }
 
     for kind in [
@@ -2162,9 +2173,20 @@ fn create_mem_target(ctx: &UnitBuildCtx<'_>) -> OmniResult<Arc<dyn MemTarget>> {
                 cfg_usize(&desc.config, "size_mb", 64) * 1024 * 1024,
             );
             let base = cfg_u64(&desc.config, "base", 0);
-            Ok(Arc::new(rhetsim_mem_dram::Dram::with_base(
-                &desc.id, size, base,
-            )))
+            if ctx.fidelity != FidelityLevel::Functional {
+                let timing = MemoryTiming::new(
+                    cfg_u64(&desc.config, "latency_ns", 80),
+                    cfg_u64(&desc.config, "bandwidth_gbps", 25),
+                    cfg_u64(&desc.config, "queue_depth", 16) as u32,
+                );
+                Ok(Arc::new(rhetsim_mem_dram::Dram::with_timing(
+                    &desc.id, size, base, timing,
+                )))
+            } else {
+                Ok(Arc::new(rhetsim_mem_dram::Dram::with_base(
+                    &desc.id, size, base,
+                )))
+            }
         }
         "rhetsim-mem-sram" => {
             let size = cfg_usize(&desc.config, "size", 4096);
@@ -2235,9 +2257,26 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         "rhetsim-cpu-mock" => Ok(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id))),
         "rhetsim-accel-gpgpu" => {
             let vram_size = cfg_usize(&desc.config, "vram_size", 64 * 1024);
-            Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::new(
-                &desc.id, vram_size,
-            )))
+            if ctx.fidelity != FidelityLevel::Functional {
+                let timing = rhetsim_accel_gpgpu::GpgpuTiming {
+                    clock_hz: cfg_u64(&desc.config, "clock_hz", 1_000_000_000),
+                    sm_count: cfg_u64(&desc.config, "sm_count", 2) as u32,
+                    ipc_per_sm: cfg_u64(&desc.config, "ipc_per_sm", 1) as u32,
+                    memory: MemoryTiming::new(
+                        cfg_u64(&desc.config, "latency_ns", 80),
+                        cfg_u64(&desc.config, "bandwidth_gbps", 25),
+                        cfg_u64(&desc.config, "queue_depth", 16) as u32,
+                    ),
+                    overlap: ctx.fidelity != FidelityLevel::Approximate,
+                };
+                Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::with_timing(
+                    &desc.id, vram_size, timing,
+                )))
+            } else {
+                Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::new(
+                    &desc.id, vram_size,
+                )))
+            }
         }
         "rhetsim-io-uart" => Ok(Box::new(rhetsim_io_uart::Uart::new(&desc.id))),
         "rhetsim-intc-clint" => {

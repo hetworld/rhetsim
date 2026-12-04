@@ -26,7 +26,7 @@ pub mod prelude {
     pub use crate::dataflow::{DataDesc, DataEndpoint, DataOp};
     pub use crate::error::{OmniError, OmniResult};
     pub use crate::irq::{IrqLine, IrqLineSource, IrqSink, IrqSource, MsiSender};
-    pub use crate::mem::{MemAccess, MemAccessSize, MemAttrs, MemSpace, MemTarget};
+    pub use crate::mem::{MemAccess, MemAccessSize, MemAttrs, MemSpace, MemTarget, MemoryTiming};
     pub use crate::registry::UnitRegistry;
     pub use crate::snapshot::{PlatformSnapshot, UnitSnapshot};
     pub use crate::unit::{BootStep, RealizeCtx, Unit, UnitCaps, UnitId};

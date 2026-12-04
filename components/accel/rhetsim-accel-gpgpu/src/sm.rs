@@ -12,6 +12,8 @@ pub struct SimtHart {
     regs: [u64; 32],
     pc: u64,
     halted: bool,
+    /// Bytes touched by load/store instructions (analytical model input).
+    mem_bytes: u64,
 }
 
 impl SimtHart {
@@ -20,6 +22,7 @@ impl SimtHart {
             regs: [0; 32],
             pc,
             halted: false,
+            mem_bytes: 0,
         };
         hart.regs[10] = thread_id as u64;
         hart.regs[11] = block_id as u64;
@@ -30,6 +33,10 @@ impl SimtHart {
 
     pub fn is_halted(&self) -> bool {
         self.halted
+    }
+
+    pub fn mem_bytes(&self) -> u64 {
+        self.mem_bytes
     }
 
     fn set_rd(&mut self, rd: u8, val: u64) {
@@ -76,6 +83,15 @@ impl StreamingMultiprocessor {
 
     pub fn is_done(&self) -> bool {
         self.warps.is_empty() || self.warps.iter().all(|w| w.is_complete())
+    }
+
+    /// Total bytes touched by load/store instructions across all threads.
+    pub fn mem_bytes(&self) -> u64 {
+        self.warps
+            .iter()
+            .flat_map(|warp| warp.threads.iter())
+            .map(SimtHart::mem_bytes)
+            .sum()
     }
 
     pub fn step(&mut self) -> u64 {
@@ -200,6 +216,13 @@ impl StreamingMultiprocessor {
                     6 => Self::vram_read(vram, addr, 4),
                     _ => 0,
                 };
+                hart.mem_bytes = hart.mem_bytes.saturating_add(match funct3 {
+                    0 | 4 => 1,
+                    1 | 5 => 2,
+                    2 | 6 => 4,
+                    3 => 8,
+                    _ => 0,
+                });
                 hart.set_rd(rd, val);
                 hart.pc += 4;
             }
@@ -218,6 +241,13 @@ impl StreamingMultiprocessor {
                     3 => Self::vram_write(vram, addr, 8, val),
                     _ => {}
                 }
+                hart.mem_bytes = hart.mem_bytes.saturating_add(match funct3 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    3 => 8,
+                    _ => 0,
+                });
                 hart.pc += 4;
             }
             Instruction::OpImm {
