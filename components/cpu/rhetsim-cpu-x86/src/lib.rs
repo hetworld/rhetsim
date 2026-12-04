@@ -22,7 +22,7 @@ pub use kvm::{
     LONG_MODE_PAGE_TABLES_SIZE,
 };
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
-pub use rhetsim_accel_riscv_soc::InnerOsBundle;
+pub use rhetsim_accel_dpu::InnerOsBundle;
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 pub use rhetsim_virtio_net::NetBackendKind;
 

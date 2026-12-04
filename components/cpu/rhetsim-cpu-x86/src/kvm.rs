@@ -28,7 +28,7 @@ use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
-use rhetsim_accel_riscv_soc::{
+use rhetsim_accel_dpu::{
     InnerOsBundle, RiscvSocDevice, RiscvSocOptions, VfNetConfig, VirtioChainDesc, VirtioService,
 };
 use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};

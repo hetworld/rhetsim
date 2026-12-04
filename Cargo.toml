@@ -32,7 +32,7 @@ members = [
     "components/misc/rhetsim-misc-sifive-test",
     "components/accel/rhetsim-accel-gpgpu",
     "components/accel/rhetsim-accel-npu",
-    "components/accel/rhetsim-accel-riscv-soc",
+    "components/accel/rhetsim-accel-dpu",
     "tools/rhetsim-cli",
     "tools/rhetsim-dbg",
 ]

@@ -14,7 +14,7 @@
 //! Set `RHETSIM_DPU_BENCH_DIR` to choose the report directory; otherwise it
 //! goes to `$CARGO_TARGET_TMPDIR/dpu-benchmark` (or the system temp dir).
 
-use rhetsim_accel_riscv_soc::{
+use rhetsim_accel_dpu::{
     RiscvSocDevice, RiscvSocOptions, VfNetConfig, DMA_INNER_BASE, DMA_OP_COPY_H2D,
 };
 use rhetsim_bus_pci::PciFunction;

@@ -8,7 +8,7 @@
 //! The same report feeds the P1 evidence gate together with the N4 NPU and D4
 //! DPU benchmark reports.
 
-use rhetsim_accel_riscv_soc::{RiscvSocDevice, RiscvSocOptions, DMA_INNER_BASE, DMA_OP_COPY_H2D};
+use rhetsim_accel_dpu::{RiscvSocDevice, RiscvSocOptions, DMA_INNER_BASE, DMA_OP_COPY_H2D};
 use rhetsim_bus_pci::PciFunction;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::bus::sync_bus::SyncBus;

@@ -9,7 +9,7 @@ kvm = ["dep:kvm-ioctls", "dep:kvm-bindings"]
 
 [dependencies]
 rhetsim-core = { workspace = true }
-rhetsim-accel-riscv-soc = { path = "../../accel/rhetsim-accel-riscv-soc" }
+rhetsim-accel-dpu = { path = "../../accel/rhetsim-accel-dpu" }
 rhetsim-bus-pci = { path = "../../bus/rhetsim-bus-pci" }
 rhetsim-virtio = { path = "../../virtio/rhetsim-virtio" }
 rhetsim-virtio-net = { path = "../../net/rhetsim-virtio-net" }

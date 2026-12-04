@@ -1,5 +1,5 @@
 [package]
-name = "rhetsim-accel-riscv-soc"
+name = "rhetsim-accel-dpu"
 version = "0.1.0"
 edition = "2021"
 

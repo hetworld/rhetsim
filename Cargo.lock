@@ -571,23 +571,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhetsim-accel-gpgpu"
-version = "0.1.0"
-dependencies = [
- "rhetsim-core",
- "rhetsim-cpu-riscv",
-]
-
-[[package]]
-name = "rhetsim-accel-npu"
-version = "0.1.0"
-dependencies = [
- "rhetsim-core",
- "rhetsim-mem-dram",
-]
-
-[[package]]
-name = "rhetsim-accel-riscv-soc"
+name = "rhetsim-accel-dpu"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -601,6 +585,22 @@ dependencies = [
  "rhetsim-mem-dram",
  "rhetsim-virtio",
  "rhetsim-virtio-net",
+]
+
+[[package]]
+name = "rhetsim-accel-gpgpu"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "rhetsim-cpu-riscv",
+]
+
+[[package]]
+name = "rhetsim-accel-npu"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "rhetsim-mem-dram",
 ]
 
 [[package]]
@@ -706,7 +706,7 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
- "rhetsim-accel-riscv-soc",
+ "rhetsim-accel-dpu",
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-mem-dram",
@@ -842,9 +842,9 @@ name = "rhetsim-runtime"
 version = "0.1.0"
 dependencies = [
  "log",
+ "rhetsim-accel-dpu",
  "rhetsim-accel-gpgpu",
  "rhetsim-accel-npu",
- "rhetsim-accel-riscv-soc",
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-cpu-arm",
