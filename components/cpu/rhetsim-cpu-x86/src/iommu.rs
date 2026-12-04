@@ -1,10 +1,10 @@
 //! virtio-iommu device model and IOVA translation for the M5-E tasks.
 
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::iommu::{DeviceId, DomainId, Iommu, IommuAccess, IommuPerms};
 use rhetsim_core::mem::GuestMem;
 use rhetsim_virtio::{VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const VIRTIO_F_ACCESS_PLATFORM: u64 = 1 << 33;
 const VIRTIO_IOMMU_F_INPUT_RANGE: u64 = 1 << 0;
@@ -29,126 +29,84 @@ pub(crate) fn viot_endpoint(bdf: (u8, u8, u8), range_start_bus: u8) -> u32 {
     (bus_offset << 8) | devfn
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Mapping {
-    domain: u32,
-    virt_start: u64,
-    virt_end: u64, // exclusive
-    phys_start: u64,
-}
-
 pub struct IovaMap {
-    mappings: Mutex<Vec<Mapping>>,
-    /// Endpoint ID (from the VIOT table) to the domain the guest attached it
-    /// to. Each device behind the IOMMU uses its own endpoint.
-    endpoints: Mutex<HashMap<u32, u32>>,
+    iommu: Iommu,
 }
 
 impl IovaMap {
     pub fn new() -> Self {
         Self {
-            mappings: Mutex::new(Vec::new()),
-            endpoints: Mutex::new(HashMap::new()),
+            iommu: Iommu::new(),
         }
+    }
+
+    /// The underlying E3 IOMMU (domains, mappings, interrupt remaps).
+    #[allow(dead_code)] // reserved for per-VF domains and interrupt remap wiring
+    pub fn iommu(&self) -> &Iommu {
+        &self.iommu
     }
 
     fn attach(&self, endpoint: u32, domain: u32) {
-        if let Ok(mut endpoints) = self.endpoints.lock() {
-            endpoints.insert(endpoint, domain);
-        }
+        self.iommu.attach(DeviceId(endpoint), DomainId(domain));
     }
 
     fn detach(&self, endpoint: u32) {
-        if let Ok(mut endpoints) = self.endpoints.lock() {
-            endpoints.remove(&endpoint);
-        }
+        self.iommu.detach(DeviceId(endpoint));
     }
 
     fn add(&self, domain: u32, virt_start: u64, virt_end: u64, phys_start: u64) {
-        if virt_end <= virt_start {
-            return;
-        }
-        if let Ok(mut mappings) = self.mappings.lock() {
-            mappings.push(Mapping {
-                domain,
-                virt_start,
-                virt_end,
-                phys_start,
-            });
-        }
+        let _ = self.iommu.map(
+            DomainId(domain),
+            virt_start,
+            virt_end,
+            phys_start,
+            IommuPerms::rw(),
+        );
     }
 
     fn remove(&self, domain: u32, virt_start: u64, virt_end: u64) {
-        if let Ok(mut mappings) = self.mappings.lock() {
-            let old = std::mem::take(&mut *mappings);
-            for mapping in old {
-                if mapping.domain != domain
-                    || mapping.virt_end <= virt_start
-                    || mapping.virt_start >= virt_end
-                {
-                    mappings.push(mapping);
-                    continue;
-                }
-                // Keep the parts of the mapping outside the unmapped range.
-                if mapping.virt_start < virt_start {
-                    mappings.push(Mapping {
-                        domain,
-                        virt_start: mapping.virt_start,
-                        virt_end: virt_start,
-                        phys_start: mapping.phys_start,
-                    });
-                }
-                if mapping.virt_end > virt_end {
-                    mappings.push(Mapping {
-                        domain,
-                        virt_start: virt_end,
-                        virt_end: mapping.virt_end,
-                        phys_start: mapping.phys_start + (virt_end - mapping.virt_start),
-                    });
-                }
-            }
-        }
+        self.iommu.unmap(DomainId(domain), virt_start, virt_end);
     }
 
     pub fn clear(&self) {
-        if let Ok(mut mappings) = self.mappings.lock() {
-            mappings.clear();
-        }
-        if let Ok(mut endpoints) = self.endpoints.lock() {
-            endpoints.clear();
-        }
+        self.iommu.clear_all();
     }
 
     /// Translate an IOVA for the domain the endpoint is attached to.
+    #[allow(dead_code)] // read compatibility wrapper used by tests and callers
     pub fn translate_endpoint(&self, endpoint: u32, addr: u64, len: u64) -> Option<u64> {
-        let domain = *self.endpoints.lock().ok()?.get(&endpoint)?;
-        self.translate_domain(domain, addr, len)
+        self.translate_endpoint_access(endpoint, addr, len, IommuAccess::Read)
+    }
+
+    /// Translate an IOVA for an endpoint with an explicit access direction.
+    pub fn translate_endpoint_access(
+        &self,
+        endpoint: u32,
+        addr: u64,
+        len: u64,
+        access: IommuAccess,
+    ) -> Option<u64> {
+        self.iommu
+            .translate(DeviceId(endpoint), addr, len, access)
+            .ok()
     }
 
     /// Translate an IOVA in a specific domain.
+    #[allow(dead_code)] // compatibility helper for virtualization tests
     pub fn translate_domain(&self, domain: u32, addr: u64, len: u64) -> Option<u64> {
-        let end = addr.checked_add(len)?;
-        let mappings = self.mappings.lock().ok()?;
-        mappings.iter().find_map(|mapping| {
-            if mapping.domain == domain && addr >= mapping.virt_start && end <= mapping.virt_end {
-                Some(mapping.phys_start + (addr - mapping.virt_start))
-            } else {
-                None
-            }
-        })
+        self.iommu
+            .translate_domain(DomainId(domain), addr, len, IommuAccess::Read)
+            .ok()
     }
 
     /// Translate an IOVA without a domain filter (single-device users).
     pub fn translate(&self, addr: u64, len: u64) -> Option<u64> {
-        let end = addr.checked_add(len)?;
-        let mappings = self.mappings.lock().ok()?;
-        mappings.iter().find_map(|mapping| {
-            if addr >= mapping.virt_start && end <= mapping.virt_end {
-                Some(mapping.phys_start + (addr - mapping.virt_start))
-            } else {
-                None
-            }
-        })
+        self.translate_access(addr, len, IommuAccess::Read)
+    }
+
+    /// Translate without a domain filter with an explicit access direction.
+    pub fn translate_access(&self, addr: u64, len: u64, access: IommuAccess) -> Option<u64> {
+        self.iommu.translate_any(addr, len, access).ok()
     }
 }
 
@@ -176,10 +134,12 @@ impl IovaGuestMem {
         }
     }
 
-    fn translate(&self, addr: u64, len: u64) -> Option<u64> {
+    fn translate(&self, addr: u64, len: u64, access: IommuAccess) -> Option<u64> {
         let translated = match self.endpoint {
-            Some(endpoint) => self.map.translate_endpoint(endpoint, addr, len),
-            None => self.map.translate(addr, len),
+            Some(endpoint) => self
+                .map
+                .translate_endpoint_access(endpoint, addr, len, access),
+            None => self.map.translate_access(addr, len, access),
         };
         if translated.is_none() && iommu_debug() {
             eprintln!(
@@ -194,14 +154,14 @@ impl IovaGuestMem {
 impl GuestMem for IovaGuestMem {
     fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
         let gpa = self
-            .translate(addr, len as u64)
+            .translate(addr, len as u64, IommuAccess::Read)
             .ok_or(OmniError::AddressNotMapped(addr))?;
         self.mem.read_guest(gpa, len)
     }
 
     fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
         let gpa = self
-            .translate(addr, data.len() as u64)
+            .translate(addr, data.len() as u64, IommuAccess::Write)
             .ok_or(OmniError::AddressNotMapped(addr))?;
         self.mem.write_guest(gpa, data)
     }
@@ -362,6 +322,7 @@ impl VirtioBackend for VirtioIommu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     struct TestMem(Vec<u8>);
 
