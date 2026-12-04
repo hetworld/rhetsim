@@ -12,6 +12,7 @@ pub mod diag;
 pub mod error;
 pub mod irq;
 pub mod mem;
+pub mod memory_model;
 pub mod network;
 pub mod registry;
 pub mod security;
@@ -29,6 +30,7 @@ pub mod prelude {
     pub use crate::error::{OmniError, OmniResult};
     pub use crate::irq::{IrqLine, IrqLineSource, IrqSink, IrqSource, MsiSender};
     pub use crate::mem::{MemAccess, MemAccessSize, MemAttrs, MemSpace, MemTarget, MemoryTiming};
+    pub use crate::memory_model::{FenceKind, MemoryModel};
     pub use crate::registry::UnitRegistry;
     pub use crate::snapshot::{PlatformSnapshot, UnitSnapshot};
     pub use crate::unit::{BootStep, RealizeCtx, Unit, UnitCaps, UnitId};

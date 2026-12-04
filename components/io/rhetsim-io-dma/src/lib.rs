@@ -18,6 +18,7 @@ use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::IrqLine;
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::memory_model::FenceKind;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::{Arc, RwLock};
 
@@ -138,6 +139,9 @@ impl DmaEngine {
             s.irq_en
         };
 
+        // The DMA writes must be visible to the IRQ handler before the line is
+        // raised; this is the contract point for weakly ordered targets.
+        self.bus.fence(FenceKind::Full);
         if irq_en & 1 != 0 {
             if let Some(ref line) = self.irq_line {
                 let _ = line.raise();
@@ -387,6 +391,51 @@ mod tests {
             assert_eq!(bus.read(0x200 + i, MemAccessSize::U8, 0).unwrap(), 0x40 + i);
             assert_eq!(bus.read(0x300 + i, MemAccessSize::U8, 0).unwrap(), 0x40 + i);
         }
+    }
+
+    #[test]
+    fn test_irq_observes_completed_dma_write() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct VisibilitySink {
+            bus: Arc<MemBus>,
+            observed: AtomicU64,
+        }
+
+        impl rhetsim_core::irq::IrqSink for VisibilitySink {
+            fn raise(&self, _irq_num: u32) -> OmniResult<()> {
+                self.observed.store(
+                    self.bus.read(0x100, MemAccessSize::U8, 0).unwrap(),
+                    Ordering::SeqCst,
+                );
+                Ok(())
+            }
+
+            fn lower(&self, _irq_num: u32) -> OmniResult<()> {
+                Ok(())
+            }
+
+            fn irq_count(&self) -> u32 {
+                1
+            }
+        }
+
+        let bus = make_bus_with_dram(0, 0x1000);
+        bus.write(0, MemAccessSize::U8, 0x5A, 0).unwrap();
+        let sink = Arc::new(VisibilitySink {
+            bus: Arc::clone(&bus),
+            observed: AtomicU64::new(0),
+        });
+
+        let mut dma = DmaEngine::new("dma0", 0xF000_0000, bus);
+        dma.attach_irq(IrqLine::new(sink.clone(), 3));
+        dma.write(0x1C, MemAccessSize::U32, 1).unwrap();
+        dma.write(0x00, MemAccessSize::U64, 0).unwrap();
+        dma.write(0x08, MemAccessSize::U64, 0x100).unwrap();
+        dma.write(0x10, MemAccessSize::U32, 1).unwrap();
+        dma.write(0x14, MemAccessSize::U32, 1).unwrap();
+
+        assert_eq!(sink.observed.load(Ordering::SeqCst), 0x5A);
     }
 
     #[test]

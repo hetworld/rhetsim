@@ -3,6 +3,7 @@
 use crate::checker::{Checker, Violation};
 use crate::error::{OmniError, OmniResult};
 use crate::mem::{AtomicOp, MemAccessKind, MemAccessSize, MemAttrs, MemTarget};
+use crate::memory_model::{FenceKind, MemoryModel};
 use crate::security::{MemSecurity, SecurityWorld};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -50,6 +51,7 @@ pub struct MemBus {
     overlap_policy: OverlapPolicy,
     checker: RwLock<Option<Arc<dyn Checker>>>,
     checker_enabled: AtomicBool,
+    memory_model: RwLock<MemoryModel>,
 }
 
 impl MemBus {
@@ -61,8 +63,33 @@ impl MemBus {
             overlap_policy: OverlapPolicy::Strict,
             checker: RwLock::new(None),
             checker_enabled: AtomicBool::new(false),
+            memory_model: RwLock::new(MemoryModel::default()),
         }
     }
+
+    /// Set the memory-consistency model used by this bus.
+    pub fn set_memory_model(&self, model: MemoryModel) {
+        *self
+            .memory_model
+            .write()
+            .expect("mem bus memory model lock poisoned") = model;
+    }
+
+    /// Current memory-consistency model.
+    pub fn memory_model(&self) -> MemoryModel {
+        *self
+            .memory_model
+            .read()
+            .expect("mem bus memory model lock poisoned")
+    }
+
+    /// Order prior accesses before subsequent device-visible events.
+    ///
+    /// The bus currently executes accesses synchronously through the host, so
+    /// this is a semantic contract point rather than a queued operation. DMA
+    /// and IRQ paths call it before signaling completion; future lagged models
+    /// can implement the actual drain here.
+    pub fn fence(&self, _kind: FenceKind) {}
 
     /// Attach an access checker. Replaces any previous checker.
     pub fn set_checker(&self, checker: Arc<dyn Checker>) {
