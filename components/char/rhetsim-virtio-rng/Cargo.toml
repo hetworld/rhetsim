@@ -1,0 +1,8 @@
+[package]
+name = "rhetsim-virtio-rng"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rhetsim-core = { workspace = true }
+rhetsim-virtio = { path = "../../virtio/rhetsim-virtio" }

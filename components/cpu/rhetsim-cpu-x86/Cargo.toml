@@ -3,5 +3,48 @@ name = "rhetsim-cpu-x86"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+kvm = ["dep:kvm-ioctls", "dep:kvm-bindings"]
+
 [dependencies]
 rhetsim-core = { workspace = true }
+rhetsim-accel-riscv-soc = { path = "../../accel/rhetsim-accel-riscv-soc" }
+rhetsim-bus-pci = { path = "../../bus/rhetsim-bus-pci" }
+rhetsim-virtio = { path = "../../virtio/rhetsim-virtio" }
+rhetsim-virtio-net = { path = "../../net/rhetsim-virtio-net" }
+rhetsim-virtio-blk = { path = "../../storage/rhetsim-virtio-blk" }
+rhetsim-mem-dram = { path = "../../memory/rhetsim-mem-dram" }
+rhetsim-virtio-console = { path = "../../char/rhetsim-virtio-console" }
+rhetsim-virtio-rng = { path = "../../char/rhetsim-virtio-rng" }
+kvm-ioctls = { workspace = true, optional = true }
+kvm-bindings = { workspace = true, optional = true }
+libc = { workspace = true }
+
+[[test]]
+name = "kvm_smoke"
+required-features = ["kvm"]
+
+[[test]]
+name = "protected_mmio"
+required-features = ["kvm"]
+
+[[test]]
+name = "long_mode_irq"
+required-features = ["kvm"]
+
+[[test]]
+name = "pit_timer"
+required-features = ["kvm"]
+
+[[test]]
+name = "bzimage_boot"
+required-features = ["kvm"]
+
+[[test]]
+name = "uart_irq"
+required-features = ["kvm"]
+
+[[test]]
+name = "poweroff"
+required-features = ["kvm"]

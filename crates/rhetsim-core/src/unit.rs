@@ -1,6 +1,8 @@
 //! Unit trait / UnitId / UnitCaps / RealizeCtx — 核心组合接口
 
 use crate::backend::execution::ExecutionBackend;
+use crate::backend::timing::TimingModel;
+use crate::backend::transaction::TransactionEngine;
 use crate::dataflow::DataEndpoint;
 use crate::error::OmniResult;
 use crate::irq::{IrqSink, IrqSourceDesc};
@@ -60,6 +62,10 @@ bitflags! {
         const DEBUGGABLE    = 1 << 5;
         /// 支持快照
         const SNAPSHOTTABLE = 1 << 6;
+        /// 支持事务/完成接口（实现 TransactionEngine）
+        const TRANSACTIONAL = 1 << 7;
+        /// 参与 SyncBus 时序推进（实现 TimingModel）
+        const TIMED = 1 << 8;
     }
 }
 
@@ -160,6 +166,13 @@ pub trait Unit: Send + Sync {
         Ok(())
     }
 
+    /// 上一次运行是否由 guest 请求复位（而不是关机/停止）。
+    ///
+    /// 平台执行器据此决定是重建机器继续运行，还是正常结束。
+    fn reset_requested(&self) -> bool {
+        false
+    }
+
     // ── 接口向下转型 ────────────────────────────────────────
     /// 以内存目标视图访问此 Unit
     fn as_mem_target(&self) -> Option<&dyn MemTarget> {
@@ -175,6 +188,14 @@ pub trait Unit: Send + Sync {
     }
     /// 以执行后端视图访问此 Unit
     fn execution_backend(&mut self) -> Option<&mut dyn ExecutionBackend> {
+        None
+    }
+    /// 以事务引擎视图访问此 Unit
+    fn as_transaction_engine(&self) -> Option<&dyn TransactionEngine> {
+        None
+    }
+    /// 以时序模型视图访问此 Unit（参与 SyncBus 事件推进）
+    fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
         None
     }
 

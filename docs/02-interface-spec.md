@@ -90,7 +90,11 @@ pub enum StepResult {
 
 ### 1.2  TimingModel — Timing Model
 
-Orthogonal to ExecutionBackend. Describes how a Unit participates in global time advancement; it is the foundation for SyncBus to coordinate mixed-fidelity simulation.
+Orthogonal to ExecutionBackend. A Unit exposes an optional TimingModel through
+`Unit::timing_model()`. SyncBus binds participants by Unit id, advances to the
+minimum `next_event_ns`, and notifies every bound model at that time. The
+Scheduler enters this event-driven mode only when at least one non-Untimed
+participant exists; otherwise it keeps the existing quantum loop.
 
 ```rust
 // rhetsim-core/src/backend/timing.rs
@@ -99,41 +103,88 @@ Orthogonal to ExecutionBackend. Describes how a Unit participates in global time
 ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TimingKind {
-    /// Does not care about time; requests are handled immediately when exec() is called
-    /// Suitable for: functional simulation CPUs, UARTs, simple peripherals
+    /// Does not care about time; requests are handled immediately when exec() is called.
+    /// Suitable for: functional simulation CPUs, UARTs, simple peripherals.
     Untimed,
 
-    /// Transaction-level timing; exec() processes a batch of transactions and reports time consumed
-    /// Suitable for: Cache, DDR, NPU performance models
-    LooseTiming,
+    /// Transaction-level timing; events advance the model.
+    /// Suitable for: Cache, DDR, NPU performance models.
+    Loose,
 
-    /// Cycle-accurate; must synchronize with SyncBus every clock cycle
-    /// Suitable for: RTL on FPGA — acts as the SyncBus timekeeper
+    /// Cycle-accurate; must synchronize with SyncBus every clock cycle.
+    /// Suitable for: RTL on FPGA — acts as the SyncBus timekeeper.
     CycleAccurate,
 }
 
 pub trait TimingModel: Send + Sync {
-    fn timing_kind(&self) -> TimingKind;
-
-    /// Current simulation time (nanoseconds)
-    fn now_ns(&self) -> u64;
-
-    /// Called by SyncBus: please advance to target_ns
-    /// Untimed: directly update internal clock
-    /// LooseTiming: process backlogged transactions, update clock, return actual time reached
-    /// CycleAccurate: drive FPGA to the corresponding cycle count
-    fn advance_to(&mut self, target_ns: u64) -> OmniResult<u64>;
-
-    /// Time of the next event that SyncBus should attend to
-    /// None means no pending events
+    /// Absolute time of the next event; None means no pending event.
     fn next_event_ns(&self) -> Option<u64>;
 
-    /// Clock frequency (Hz); CycleAccurate must implement this
-    fn clock_hz(&self) -> Option<u64> { None }
+    /// Called by SyncBus when virtual time reaches `now_ns`.
+    fn advance(&mut self, now_ns: u64) -> OmniResult<()>;
+
+    fn timing_kind(&self) -> TimingKind;
 }
 ```
 
-### 1.3  MemTarget / MemSpace — Memory Subsystem
+### 1.3  Transaction / Completion — Transaction and Completion Interface
+
+Unified submit/completion semantics for memory, DMA, interrupt delivery and
+accelerator kernels. L0 components keep their synchronous fast paths; a
+completion reports status, modeled time and functional work units separately,
+so a SIMT step count is never silently treated as nanoseconds.
+
+```rust
+// rhetsim-core/src/backend/transaction.rs
+```
+
+```rust
+pub type TransactionId = u64;
+
+pub enum RequestOp {
+    MemRead  { addr: u64, size: MemAccessSize, initiator: u32 },
+    MemWrite { addr: u64, size: MemAccessSize, value: u64, initiator: u32 },
+    DmaCopy  { src: u64, dst: u64, len: u64 },
+    Irq      { level: bool },
+    Accel    { opcode: u32, args: [u64; 4] },
+    Kernel   { entry: u64, grid: [u32; 3], block: [u32; 3], args: u64 },
+}
+
+pub struct Request {
+    pub op: RequestOp,
+    pub submit_time_ns: u64,
+}
+
+pub struct Completion {
+    pub id: TransactionId,
+    pub status: CompletionStatus,   // Ok | Error(TransactionError)
+    pub submit_time_ns: u64,
+    pub time_ns: u64,               // submit_time_ns + duration_ns
+    pub duration_ns: u64,           // modeled service time
+    pub work_units: u64,            // bytes / elements / SIMT steps
+    pub value: u64,                 // read data / result / correlation
+}
+
+pub trait TransactionEngine: Send + Sync {
+    /// Synchronous fast path: execute now and return the completion.
+    fn submit(&self, request: Request) -> OmniResult<Completion>;
+
+    /// Queue the same work for asynchronous polling (L0 may complete early).
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId>;
+    fn poll_completion(&self) -> Option<Completion>;
+    fn pending(&self) -> usize;
+}
+```
+
+Reference L0 adapters: `MemTransaction` (over `MemBus`) and `IrqTransaction`
+(over `IrqLine`). `DmaEngine` and `Gpgpu` implement `TransactionEngine`;
+`Unit::as_transaction_engine()` exposes the interface generically.
+
+> L0 compatibility: functional engines use a placeholder of one work unit per
+> simulated nanosecond so existing scheduler statistics stay stable. L1+ models
+> replace `duration_ns` without changing this interface.
+
+### 1.4  MemTarget / MemSpace — Memory Subsystem
 
 ```rust
 // rhetsim-core/src/mem.rs
@@ -247,7 +298,7 @@ pub trait AddressTranslator: Send + Sync {
 }
 ```
 
-### 1.4  IrqLine / IrqSink / IrqSource — Interrupt Subsystem
+### 1.5  IrqLine / IrqSink / IrqSource — Interrupt Subsystem
 
 ```rust
 // rhetsim-core/src/irq.rs
@@ -297,7 +348,7 @@ pub trait MsiSender: Send + Sync {
 }
 ```
 
-### 1.5  Unit Trait — Core Composition Interface
+### 1.6  Unit Trait — Core Composition Interface
 
 The unified abstraction for all hardware entities. ARM CPUs, NPUs, DPUs, and UARTs are fully equal at the framework level through this trait.
 
@@ -337,6 +388,10 @@ bitflags::bitflags! {
         const DEBUGGABLE    = 0x20;
         /// Supports snapshots
         const SNAPSHOTTABLE = 0x40;
+        /// Supports the transaction/completion interface
+        const TRANSACTIONAL = 0x80;
+        /// Participates in SyncBus timing advancement (implements TimingModel)
+        const TIMED         = 0x100;
     }
 }
 
@@ -364,6 +419,9 @@ pub trait Unit: Send + Sync {
 
     fn timing_model(&mut self)
         -> Option<&mut dyn TimingModel> { None }
+
+    fn as_transaction_engine(&self)
+        -> Option<&dyn TransactionEngine> { None }
 
     fn as_mem_target(&self)
         -> Option<&dyn MemTarget> { None }
@@ -421,7 +479,7 @@ pub struct IrqSourceDesc {
 pub enum IrqKind { LevelSensitive, EdgeTriggered, Msi }
 ```
 
-### 1.6  Dataflow Interface — High-Bandwidth Data Streams
+### 1.7  Dataflow Interface — High-Bandwidth Data Streams
 
 Used for large data transfers between accelerators (NPU/DPU) and memory; kept separate from MemBus to avoid MMIO path overhead.
 
@@ -462,7 +520,7 @@ pub enum DataOp {
 }
 ```
 
-### 1.7  UnitRegistry — Global Unit Registry
+### 1.8  UnitRegistry — Global Unit Registry
 
 ```rust
 // rhetsim-core/src/registry.rs
@@ -496,7 +554,7 @@ impl UnitRegistry {
 }
 ```
 
-### 1.8  Security Execution Interface (Reserved in P0, Implemented in P2)
+### 1.9  Security Execution Interface (Reserved in P0, Implemented in P2)
 
 To support TrustZone (Scenario 12) and confidential virtualization (Scenario 13, P2), security-related interfaces are reserved in rhetsim-core. In P0 the interfaces exist but produce no actual isolation (no-ops); P2 implements real security domain checks.
 
@@ -587,7 +645,7 @@ impl MemBus {
 }
 ```
 
-### 1.9  CoherenceDomain — Cache Coherence Domain (P2 Interface Placeholder)
+### 1.10  CoherenceDomain — Cache Coherence Domain (P2 Interface Placeholder)
 
 To support CXL.cache (Scenario 8, P2), cache coherence domain interfaces are reserved. CXL.cache allows devices to cache Host memory and requires coherence protocol (snoop/invalidate) support. Before P2, only the interface is defined; it is not connected to MemBus.
 
@@ -625,7 +683,7 @@ pub struct CoherenceDomain {
 }
 ```
 
-### 1.10  AddressTranslator Stage-2 Extension (P1)
+### 1.11  AddressTranslator Stage-2 Extension (P1)
 
 To support nested virtualization (Scenario 11), AddressTranslator is extended with a Stage-2 address translation interface (IPA → PA). Stage-2 is controlled by the Hypervisor (EL2) to isolate the physical address spaces of different VMs.
 
@@ -1561,6 +1619,14 @@ pub struct ManifestMeta {
 }
 ```
 
+The `fidelity` field accepts a user-facing preset (`fast` -> functional,
+`balanced` -> loose, `accurate` -> approximate) or an explicit level
+(`functional`, `analytical`, `loose`, `approximate`, `cycle_accurate`). `None`
+uses the component default; requesting a level the component does not support
+fails with the supported set. `Platform` reports both the requested
+preset/level and the resolved actual level. The CLI
+`--fidelity fast|balanced|accurate` overrides every unit in manifest mode.
+
 ### 3.2  UnitDesc — Unit Declaration
 
 ```
@@ -1579,6 +1645,10 @@ pub struct UnitDesc {
     pub backend: BackendKind,
     #[serde(default)]
     pub timing:  TimingKind,
+    /// Requested fidelity: a preset (fast/balanced/accurate) or an explicit
+    /// level; None uses the component default.
+    #[serde(default)]
+    pub fidelity: Option<FidelityRequest>,
 
     // ── Component-specific configuration (schema defined by each component) ──
     #[serde(default)]
@@ -1985,6 +2055,60 @@ static SCHEMA_JSON: &str = r#"{
 }"#;
 ```
 
+### 3.8  Layered SoC / Board / Machine Composition
+
+The flat Manifest remains the runtime format: the Realizer, the CLI and every
+component still consume one `Manifest`. A layered composition is an authoring
+format that is resolved into that flat Manifest at load time.
+
+```toml
+# platforms/reference/embedded/riscv-virt/machine.toml
+name = "riscv-virt"
+board = "board.toml"
+
+[boot]
+dtb = "soc/riscv-virt.dtb"
+```
+
+- **SoC** (`soc/<profile>.toml`) — chip-level units (CPU cores, CLINT, PLIC),
+  the chip-side address map and the CPU profile/ISA declaration.
+- **Board** (`board.toml`) — DRAM, external devices and the board-side
+  address windows. It names the SoC it contains
+  (`soc = "soc/riscv-virt.toml"`) and may declare a board `dts`.
+- **Machine** (`machine.toml`) — selects one board and owns firmware, kernel,
+  initrd, DTB and bootargs.
+
+The semantic hierarchy is machine ⊃ board ⊃ soc: the machine names its board,
+and the board names its SoC. An older two-layer machine may name the SoC
+directly (`soc = ...` in the machine file); naming it in both places is an
+error.
+
+The board and SoC layers may contribute units and buses. A bus with the same `id` in both
+layers is merged: initiators/participants are unioned, targets/connections are
+concatenated, and fields that must agree (the PCIe root complex, the
+interconnect addressing mode) are checked.
+
+The loader validates the merged manifest:
+
+1. Unit, bus and template ids are unique (after `count` expansion).
+2. Every bus, IRQ, reset, power, PCIe and interconnect reference resolves to a
+   unit. Signal suffixes such as `soc.uart.tx` and `host.pcie-rc.perst#` are
+   accepted.
+3. Memory targets on a `MemBus` do not overlap unless `overlap = true`; ranges
+   come from the target's `size` or the memory unit's `size`/`size_mb`.
+4. Every `cpu_type` in the SoC matches the declared `cpu_profile`.
+5. The ISA declared by the SoC matches `riscv,isa` in the machine's DTB (or the
+   board DTS when no DTB is present); the `g` and `b` aliases are expanded.
+
+Flat manifests skip rules 4–5 and keep working unchanged. Reference machines
+live under `platforms/reference/embedded/` (`riscv-virt`, `k230`,
+`visionfive2`), `platforms/reference/server/` (`riscv-virt-advanced`) and
+`platforms/reference/hetero/arm-riscv-gpgpu/`. Each machine directory has
+its own board and `soc/` directory; built-in boards are deliberately not
+shared, while reuse across machines remains a user-side configuration choice.
+Generate the flat runtime form with
+`rhetsim-cli <machine.toml> --flatten`.
+
 ## 4  rhetsim-runtime — Runtime and Scheduling Layer
 
 ```
@@ -2302,6 +2426,14 @@ TCG emits interrupts via IrqLine; it never calls IrqSink directly
 TCG IR is an internal implementation detail; it is not exposed to other crates
 Ported from QEMU TCG, but interface boundaries are completely redefined
 ```
+
+> Current implementation: `TcgEngine` owns the TB cache, tiering and dispatch
+> (`rhetsim-tcg/src/engine.rs`); the Cranelift RISC-V and ARM frontends live in
+> `frontends/riscv/` and `frontends/arm/` (the ARM frontend covers the core
+> integer subset and is wired into the AArch64 CPU with interpreter fallback),
+> and the host backend in `host_backends/x86_64/`.
+> The interfaces below are the shared boundary for additional frontends and
+> backends; a custom TCG IR remains planned.
 
 ### 5.1  TcgEngine — TCG Engine Main Interface
 
@@ -2765,9 +2897,6 @@ rhetsim-intc-gicv3/
 │   ├── gicr.rs         // Redistributor × N (Leaf Unit)
 │   ├── gicc.rs         // CPU Interface (Leaf Unit)
 │   └── schema.json     // component config JSON Schema
-└── tests/
-    ├── unit_test.rs    // unit tests (MockBackend + MockMemTarget)
-    └── integ_test.rs   // integration tests (minimal Platform)
 ```
 
 ### 7.2  Leaf Unit Standard Pattern
@@ -3049,7 +3178,7 @@ rhetsim/
 │   │       ├── engine.rs           # TcgEngine<F,B>
 │   │       ├── frontend.rs         # TcgFrontend trait / CpuState trait
 │   │       ├── host_backend.rs     # TcgHostBackend trait
-│   │       ├── ir.rs               # TcgIrBlock / TcgOp
+│   │       ├── ir.rs               # TcgBlock / CompiledBlock
 │   │       ├── optimizer.rs        # constant folding / dead code elimination
 │   │       ├── tb_cache.rs         # TbCache
 │   │       ├── frontends/
@@ -3098,8 +3227,7 @@ rhetsim/
 │   │   ├── rhetsim-io-mailbox/     # on-chip Mailbox (bidirectional interrupt)
 │   │   └── rhetsim-io-virtio/      # Virtio bus + devices (blk/net/console)
 │   └── accel/
-│       ├── rhetsim-accel-gpgpu/    # GPGPU (SM + L2 + VRAM; Composite)
-│       └── rhetsim-accel-dpu/      # DPU (network processor; Composite)
+│       └── rhetsim-accel-gpgpu/    # GPGPU (SM + L2 + VRAM; Composite)
 │
 ├── platforms/                       # pre-built Platform Profiles
 │   ├── embedded/                   # embedded SoC (RISC-V)
@@ -3107,31 +3235,9 @@ rhetsim/
 │   ├── hetero/                     # heterogeneous acceleration platform
 │   └── extended/                   # extended feature interface placeholders (TimingBackend / RTL co-sim etc.)
 │
-├── tools/
-│   ├── rhetsim-cli/                   # CLI entry point (registers all components)
-│   └── rhetsim-dbg/                   # GDB stub
-│
-└── tests/
-    ├── common/                     # test utilities (MinimalPlatform / MockBackend)
-    ├── system/                     # system-level test entry (calls sub-crate tests)
-    ├── integration/
-    │   ├── scenario01_arm_riscv.rs    # Scenario 1:  on-chip heterogeneous dual-core
-    │   ├── scenario02_pcie_gpgpu.rs   # Scenario 2:  PCIe GPGPU
-    │   ├── scenario03_pcie_dpu.rs     # Scenario 3:  PCIe DPU
-    │   ├── scenario04_multi_gpu.rs    # Scenario 4:  multi-card interconnect
-    │   ├── scenario05_embedded_soc.rs # Scenario 5:  embedded SoC
-    │   ├── scenario06_network_proc.rs # Scenario 6:  network processor
-    │   ├── scenario07_smart_ssd.rs    # Scenario 7:  SmartSSD
-    │   ├── scenario08_cxl.rs          # Scenario 8:  CXL device
-    │   ├── scenario09_numa_server.rs  # Scenario 9:  multi-socket server NUMA
-    │   ├── scenario10_soc_numa.rs     # Scenario 10: large-memory SoC NUMA
-    │   ├── scenario11_nested_virt.rs  # Scenario 11: nested virtualization
-    │   ├── scenario12_trustzone.rs    # Scenario 12: TrustZone / TEE
-    │   ├── scenario13_cvm.rs          # Scenario 13: confidential virtualization (P2)
-    │   ├── scenario14_ai_server.rs    # Scenario 14: AI server full-stack
-    │   ├── scenario15_hetero_mem.rs   # Scenario 15: heterogeneous memory platform
-    │   └── scenario16_numa_gpu.rs     # Scenario 16: NUMA + multi-card mixed
-    └── fixtures/                   # test Manifest JSON/TOML files
+└── tools/
+    ├── rhetsim-cli/                   # CLI entry point (registers all components)
+    └── rhetsim-dbg/                   # GDB stub
 ```
 
 ### 8.2  Cargo.toml Conventions

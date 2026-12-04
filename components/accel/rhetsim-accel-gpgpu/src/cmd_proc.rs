@@ -2,8 +2,11 @@
 
 use crate::sm::{SimtHart, StreamingMultiprocessor, Warp, DEFAULT_NUM_SMS, DEFAULT_WARP_SIZE};
 use crate::vram_ctrl::GpgpuVram;
-use rhetsim_core::error::OmniResult;
-use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::backend::transaction::{
+    Completion, CompletionQueue, Request, RequestOp, TransactionEngine, TransactionId,
+};
+use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::mem::{MemAccessSize, MemTarget, MemoryTiming};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -27,6 +30,62 @@ pub const OP_VECTOR_ADD: u32 = 1;
 pub const OP_VECTOR_MUL: u32 = 2;
 pub const OP_KERNEL: u32 = 3;
 
+/// Analytical GPGPU timing parameters.
+///
+/// This is a deliberately simple throughput model: compute time comes from
+/// warp-level issue slots, memory time from [`MemoryTiming`], and the two are
+/// overlapped with `max`. It is not a calibrated microarchitectural model.
+#[derive(Debug, Clone, Copy)]
+pub struct GpgpuTiming {
+    /// Core clock in Hz.
+    pub clock_hz: u64,
+    /// Number of streaming multiprocessors.
+    pub sm_count: u32,
+    /// Warp instructions issued per SM per cycle.
+    pub ipc_per_sm: u32,
+    /// Attached memory timing.
+    pub memory: MemoryTiming,
+    /// Whether compute and memory time overlap (L2 loose) or serialize (L3).
+    pub overlap: bool,
+}
+
+impl Default for GpgpuTiming {
+    fn default() -> Self {
+        Self {
+            clock_hz: 1_000_000_000,
+            sm_count: DEFAULT_NUM_SMS as u32,
+            ipc_per_sm: 1,
+            memory: MemoryTiming::default(),
+            overlap: true,
+        }
+    }
+}
+
+impl GpgpuTiming {
+    /// Modeled kernel duration from warp steps and touched bytes.
+    pub fn model_ns(&self, steps: u64, bytes: u64, queued: u32) -> u64 {
+        let issue_width = u64::from(self.sm_count).saturating_mul(u64::from(self.ipc_per_sm));
+        let compute_ns = if self.clock_hz == 0 || issue_width == 0 {
+            0
+        } else {
+            ((u128::from(steps) * 1_000_000_000)
+                / (u128::from(self.clock_hz) * u128::from(issue_width))) as u64
+        };
+        let memory_ns = self.memory.service_ns(bytes, queued);
+        if self.overlap {
+            compute_ns.max(memory_ns)
+        } else {
+            compute_ns.saturating_add(memory_ns)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KernelStats {
+    steps: u64,
+    bytes: u64,
+}
+
 pub struct GpgpuCtrl {
     status: AtomicU32,
     pending: AtomicU32,
@@ -39,10 +98,17 @@ pub struct GpgpuCtrl {
     grid_dim: AtomicU32,
     block_dim: AtomicU32,
     vram: Arc<GpgpuVram>,
+    queue: CompletionQueue,
+    timing: Option<GpgpuTiming>,
 }
 
 impl GpgpuCtrl {
     pub fn new(vram: Arc<GpgpuVram>) -> Self {
+        Self::with_timing(vram, None)
+    }
+
+    /// Create a controller with an optional analytical timing model.
+    pub fn with_timing(vram: Arc<GpgpuVram>, timing: Option<GpgpuTiming>) -> Self {
         Self {
             status: AtomicU32::new(STATUS_IDLE),
             pending: AtomicU32::new(0),
@@ -55,6 +121,8 @@ impl GpgpuCtrl {
             grid_dim: AtomicU32::new(0),
             block_dim: AtomicU32::new(0),
             vram,
+            queue: CompletionQueue::new(),
+            timing,
         }
     }
 
@@ -62,33 +130,95 @@ impl GpgpuCtrl {
         self.pending.load(Ordering::Acquire) != 0
     }
 
+    /// The analytical timing model, if configured.
+    pub fn timing(&self) -> Option<GpgpuTiming> {
+        self.timing
+    }
+
     pub fn process_command(&self) -> OmniResult<u64> {
         if !self.has_pending() {
             return Ok(0);
         }
 
-        self.status.store(STATUS_BUSY, Ordering::Release);
-
-        let op = self.op.load(Ordering::Acquire);
-        let result = match op {
-            OP_VECTOR_ADD => self.exec_vector_op(true),
-            OP_VECTOR_MUL => self.exec_vector_op(false),
-            OP_KERNEL => self.exec_kernel(),
-            _ => 0,
-        };
-
+        let request = self.pending_request();
+        let id = self.queue.next_id();
+        let completion = self.execute(id, request)?;
         self.pending.store(0, Ordering::Release);
         self.status.store(STATUS_DONE, Ordering::Release);
-
-        Ok(result)
+        Ok(completion.duration_ns)
     }
 
-    fn exec_vector_op(&self, is_add: bool) -> u64 {
-        let len = self.len.load(Ordering::Acquire) as usize;
-        let src_a_off = self.src_a.load(Ordering::Acquire) as u64;
-        let src_b_off = self.src_b.load(Ordering::Acquire) as u64;
-        let dst_off = self.dst.load(Ordering::Acquire) as u64;
+    fn pending_request(&self) -> Request {
+        let op = self.op.load(Ordering::Acquire);
+        if op == OP_KERNEL {
+            Request::new(RequestOp::Kernel {
+                entry: self.kern_addr.load(Ordering::Acquire) as u64,
+                grid: [self.grid_dim.load(Ordering::Acquire), 1, 1],
+                block: [self.block_dim.load(Ordering::Acquire), 1, 1],
+                args: 0,
+            })
+        } else {
+            Request::new(RequestOp::Accel {
+                opcode: op,
+                args: [
+                    self.len.load(Ordering::Acquire) as u64,
+                    self.src_a.load(Ordering::Acquire) as u64,
+                    self.src_b.load(Ordering::Acquire) as u64,
+                    self.dst.load(Ordering::Acquire) as u64,
+                ],
+            })
+        }
+    }
 
+    fn execute(&self, id: TransactionId, request: Request) -> OmniResult<Completion> {
+        self.status.store(STATUS_BUSY, Ordering::Release);
+        let completion = match request.op {
+            RequestOp::Kernel {
+                entry, grid, block, ..
+            } => {
+                let stats = self.exec_kernel(entry, grid[0], block[0]);
+                let duration = self
+                    .timing
+                    .map(|timing| timing.model_ns(stats.steps, stats.bytes, 0))
+                    // L0 placeholder: one SIMT step costs one simulated ns.
+                    .unwrap_or(stats.steps);
+                Completion::ok(id, request, duration, stats.steps, 0)
+            }
+            RequestOp::Accel { opcode, args } => {
+                let len = self.exec_accel(opcode, args);
+                let duration = self
+                    .timing
+                    .map(|timing| timing.model_ns(len, len.saturating_mul(12), 0))
+                    .unwrap_or(len);
+                Completion::ok(id, request, duration, len, 0)
+            }
+            _ => {
+                self.status.store(STATUS_DONE, Ordering::Release);
+                return Err(OmniError::NotSupported("gpgpu transaction op"));
+            }
+        };
+        self.status.store(STATUS_DONE, Ordering::Release);
+        Ok(completion)
+    }
+
+    fn exec_accel(&self, opcode: u32, args: [u64; 4]) -> u64 {
+        match opcode {
+            OP_VECTOR_ADD => self.exec_vector_op(true, args[0] as usize, args[1], args[2], args[3]),
+            OP_VECTOR_MUL => {
+                self.exec_vector_op(false, args[0] as usize, args[1], args[2], args[3])
+            }
+            _ => 0,
+        }
+    }
+
+    fn exec_vector_op(
+        &self,
+        is_add: bool,
+        len: usize,
+        src_a_off: u64,
+        src_b_off: u64,
+        dst_off: u64,
+    ) -> u64 {
         for i in 0..len {
             let off = (i as u64) * 4;
             let a = self.vram.read_u32(src_a_off + off).unwrap_or(0);
@@ -103,10 +233,7 @@ impl GpgpuCtrl {
         len as u64
     }
 
-    fn exec_kernel(&self) -> u64 {
-        let kern_addr = self.kern_addr.load(Ordering::Acquire) as u64;
-        let grid_dim = self.grid_dim.load(Ordering::Acquire);
-        let block_dim = self.block_dim.load(Ordering::Acquire);
+    fn exec_kernel(&self, kern_addr: u64, grid_dim: u32, block_dim: u32) -> KernelStats {
         let warp_size = DEFAULT_WARP_SIZE;
         let num_sms = DEFAULT_NUM_SMS;
 
@@ -142,7 +269,32 @@ impl GpgpuCtrl {
                 break;
             }
         }
-        total_steps
+
+        let bytes = sms.iter().map(StreamingMultiprocessor::mem_bytes).sum();
+        KernelStats {
+            steps: total_steps,
+            bytes,
+        }
+    }
+}
+
+impl TransactionEngine for GpgpuCtrl {
+    fn submit(&self, request: Request) -> OmniResult<Completion> {
+        self.queue
+            .complete_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId> {
+        self.queue
+            .queue_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn poll_completion(&self) -> Option<Completion> {
+        self.queue.pop()
+    }
+
+    fn pending(&self) -> usize {
+        self.queue.pending()
     }
 }
 

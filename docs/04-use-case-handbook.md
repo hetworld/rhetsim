@@ -16,6 +16,13 @@
 | Related Docs | DOC-02 Interface Spec · DOC-03 Component Dev Guide |
 | Last Updated | 2026-Q1 |
 
+> **Status note (2026-12-01):** The scenarios in this handbook are design
+> examples, not a claim that every scenario is implemented. See
+> [`05-roadmap.md`](./05-roadmap.md) for the current status. Verified behavior
+> lives in the unit and runtime tests named in the roadmap. The GPGPU in
+> particular is a functional SIMT prototype without PCIe end-to-end integration
+> or a GPU software stack.
+
 ## 1  How to Use This Handbook
 
 This handbook is organized by use case; each scenario is self-contained and independent of the others. Jump directly to the scenario you care about.

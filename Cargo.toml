@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/rhetsim-core",
+    "crates/rhetsim-fdt",
     "crates/rhetsim-manifest",
+    "crates/rhetsim-dtb",
     "crates/rhetsim-runtime",
     "crates/rhetsim-tcg",
     "crates/rhetsim-compat",
@@ -18,22 +20,29 @@ members = [
     "components/memory/rhetsim-mem-sram",
     "components/memory/rhetsim-mem-gddr",
     "components/io/rhetsim-io-uart",
-    "components/io/rhetsim-io-pcie",
+    "components/bus/rhetsim-bus-pci",
+    "components/virtio/rhetsim-virtio",
+    "components/net/rhetsim-virtio-net",
+    "components/storage/rhetsim-virtio-blk",
+    "components/storage/rhetsim-disk-image",
+    "components/char/rhetsim-virtio-console",
+    "components/char/rhetsim-virtio-rng",
     "components/io/rhetsim-io-dma",
     "components/io/rhetsim-io-mailbox",
-    "components/io/rhetsim-io-virtio",
+    "components/misc/rhetsim-misc-sifive-test",
     "components/accel/rhetsim-accel-gpgpu",
-    "components/accel/rhetsim-accel-dpu",
+    "components/accel/rhetsim-accel-riscv-soc",
     "tools/rhetsim-cli",
     "tools/rhetsim-dbg",
 ]
 
 [workspace.dependencies]
 rhetsim-core     = { path = "crates/rhetsim-core" }
+rhetsim-fdt      = { path = "crates/rhetsim-fdt" }
 rhetsim-manifest = { path = "crates/rhetsim-manifest" }
+rhetsim-dtb      = { path = "crates/rhetsim-dtb" }
 rhetsim-runtime  = { path = "crates/rhetsim-runtime" }
 rhetsim-tcg      = { path = "crates/rhetsim-tcg" }
-rhetsim-compat   = { path = "crates/rhetsim-compat" }
 serde            = { version = "1", features = ["derive"] }
 serde_json       = "1"
 thiserror        = "1"
@@ -43,7 +52,9 @@ tracing          = "0.1"
 goblin           = "0.9"
 tokio            = { version = "1", features = ["full"] }
 kvm-ioctls       = "0.16"
-vm-memory        = "0.12"
+kvm-bindings     = "0.7"
+libc             = "0.2"
+flate2           = "1"
 
 [profile.release]
 opt-level = 3

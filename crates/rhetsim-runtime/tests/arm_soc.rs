@@ -19,16 +19,16 @@
 //!   7. Writes 0xCAFEBABE to PCIe BAR0, reads back
 //!   8. Stores all results to DRAM, halts via SVC
 
+use rhetsim_bus_pci::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_cpu_arm::cpu::ArmCpu;
 use rhetsim_intc_gicv3::Gicv3;
 use rhetsim_io_dma::DmaEngine;
-use rhetsim_io_pcie::{Bdf, PcieEndpoint, PcieRootComplex};
 use rhetsim_io_uart::Uart;
-use rhetsim_io_virtio::VirtioConsole;
 use rhetsim_mem_dram::Dram;
+use rhetsim_virtio_console::MmioConsole;
 use std::sync::Arc;
 
 const DRAM_BASE: u64 = 0x0000_0000;
@@ -83,7 +83,7 @@ fn arm_soc_full_platform() {
     let dram = Arc::new(Dram::with_base("dram0", DRAM_SIZE, DRAM_BASE));
     let gic = Arc::new(Gicv3::new("gic0", 1, 64, GIC_BASE));
     let uart = Arc::new(Uart::new("uart0"));
-    let virtio = Arc::new(VirtioConsole::new("vcon0", VIRTIO_BASE));
+    let virtio = Arc::new(MmioConsole::new("vcon0", VIRTIO_BASE));
 
     let nic_mem = Arc::new(Dram::with_base("nic-bar0", BAR_SIZE, 0));
     let mut ep = PcieEndpoint::new(Bdf::new(0, 0, 0), 0x8086, 0x15B8, 0x020000);

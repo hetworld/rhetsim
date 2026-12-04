@@ -1,0 +1,8 @@
+# Machine layer: picks the board and owns the boot description.
+# The board contains its SoC.
+# The flat runtime manifest is generated from this composition on demand.
+name = "riscv-virt"
+board = "board.toml"
+
+[boot]
+dtb = "soc/riscv-virt.dtb"

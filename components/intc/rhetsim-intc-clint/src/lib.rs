@@ -12,8 +12,9 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqLineSource, IrqSink};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_core::wake::WakeHook;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 const MSIP_BASE: u64 = 0x0000;
 const MTIMECMP_BASE: u64 = 0x4000;
@@ -25,9 +26,10 @@ pub struct Clint {
     id: UnitId,
     base: u64,
     num_harts: usize,
-    mtime: AtomicU64,
+    mtime: Arc<AtomicU64>,
     msip: RwLock<Vec<u32>>,
     mtimecmp: RwLock<Vec<u64>>,
+    wake_hook: Mutex<Option<WakeHook>>,
 }
 
 impl Clint {
@@ -37,9 +39,32 @@ impl Clint {
             id: UnitId::new(id),
             base,
             num_harts,
-            mtime: AtomicU64::new(0),
+            mtime: Arc::new(AtomicU64::new(0)),
             msip: RwLock::new(vec![0u32; num_harts]),
             mtimecmp: RwLock::new(vec![u64::MAX; num_harts]),
+            wake_hook: Mutex::new(None),
+        }
+    }
+
+    /// Shared handle to the CLINT's `mtime` atomic. The MTTCG runtime uses the
+    /// same atomic as its platform clock so `time`, Sstc and MTIP agree.
+    pub fn shared_clock(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.mtime)
+    }
+
+    /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
+    pub fn set_wake_hook(&self, hook: Option<WakeHook>) {
+        let mut slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = hook;
+    }
+
+    fn notify_wake(&self) {
+        let hook = {
+            let slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clone()
+        };
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -180,10 +205,23 @@ impl MemTarget for Clint {
     fn write(&self, offset: u64, size: MemAccessSize, val: u64) -> OmniResult<()> {
         if (MTIME_OFFSET..MTIME_OFFSET + 8).contains(&offset) {
             let byte_off = (offset - MTIME_OFFSET) as usize;
-            let old = self.mtime.load(Ordering::Relaxed);
-            let new = deposit_bytes(old, byte_off, size, val);
-            self.mtime.store(new, Ordering::Relaxed);
-            tracing::trace!(target: trace_cat::CLINT, mtime = new, "write mtime");
+            let mut old = self.mtime.load(Ordering::Relaxed);
+            loop {
+                let new = deposit_bytes(old, byte_off, size, val);
+                match self.mtime.compare_exchange_weak(
+                    old,
+                    new,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        tracing::trace!(target: trace_cat::CLINT, mtime = new, "write mtime");
+                        break;
+                    }
+                    Err(actual) => old = actual,
+                }
+            }
+            self.notify_wake();
             return Ok(());
         }
 
@@ -204,6 +242,7 @@ impl MemTarget for Clint {
                     "write mtimecmp"
                 );
             }
+            self.notify_wake();
             return Ok(());
         }
 
@@ -218,6 +257,7 @@ impl MemTarget for Clint {
                 msip[hart] = (val as u32) & 1;
                 tracing::trace!(target: trace_cat::CLINT, hart, msip = msip[hart], "write msip");
             }
+            self.notify_wake();
             return Ok(());
         }
 
@@ -234,12 +274,15 @@ impl IrqSink for Clint {
                 hart
             )));
         }
-        let mut msip = self
-            .msip
-            .write()
-            .map_err(|e| OmniError::Internal(e.to_string()))?;
-        msip[hart] |= 1;
+        {
+            let mut msip = self
+                .msip
+                .write()
+                .map_err(|e| OmniError::Internal(e.to_string()))?;
+            msip[hart] |= 1;
+        }
         tracing::trace!(target: trace_cat::CLINT, hart, "raise msip");
+        self.notify_wake();
         Ok(())
     }
 
@@ -251,12 +294,15 @@ impl IrqSink for Clint {
                 hart
             )));
         }
-        let mut msip = self
-            .msip
-            .write()
-            .map_err(|e| OmniError::Internal(e.to_string()))?;
-        msip[hart] &= !1;
+        {
+            let mut msip = self
+                .msip
+                .write()
+                .map_err(|e| OmniError::Internal(e.to_string()))?;
+            msip[hart] &= !1;
+        }
         tracing::trace!(target: trace_cat::CLINT, hart, "lower msip");
+        self.notify_wake();
         Ok(())
     }
 
@@ -377,5 +423,56 @@ mod tests {
             .unwrap();
         let full = clint.read(MTIME_OFFSET, MemAccessSize::U64).unwrap();
         assert_eq!(full, 0xCAFEBABE_DEADBEEF);
+    }
+
+    #[test]
+    fn test_shared_clock_is_mtime() {
+        let clint = Clint::new("clint0", 1, 0x200_0000);
+        let clock = clint.shared_clock();
+        clock.fetch_add(7, Ordering::Relaxed);
+        assert_eq!(clint.mtime(), 7);
+        clint.tick(3);
+        assert_eq!(clock.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn test_wake_hook_fires_on_state_changes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let clint = Clint::new("clint0", 1, 0x200_0000);
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        clint.set_wake_hook(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })));
+        clint.write(MSIP_BASE, MemAccessSize::U32, 1).unwrap();
+        clint.write(MTIMECMP_BASE, MemAccessSize::U64, 10).unwrap();
+        clint.write(MTIME_OFFSET, MemAccessSize::U64, 1).unwrap();
+        clint.raise(0).unwrap();
+        assert!(count.load(Ordering::Relaxed) >= 4);
+        clint.set_wake_hook(None);
+    }
+
+    #[test]
+    fn test_concurrent_partial_mtime_writes() {
+        use std::thread;
+
+        let clint = Arc::new(Clint::new("clint0", 1, 0x200_0000));
+        let mut handles = Vec::new();
+        for i in 0..8u64 {
+            let clint = Arc::clone(&clint);
+            handles.push(thread::spawn(move || {
+                clint
+                    .write(MTIME_OFFSET + i, MemAccessSize::U8, 0x10 + i)
+                    .unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let val = clint.read(MTIME_OFFSET, MemAccessSize::U64).unwrap();
+        for i in 0..8u64 {
+            assert_eq!((val >> (i * 8)) & 0xFF, 0x10 + i);
+        }
     }
 }

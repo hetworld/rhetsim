@@ -2,13 +2,14 @@
 
 use rhetsim_core::diag::trace as trace_cat;
 use rhetsim_core::error::OmniResult;
-use rhetsim_core::irq::IrqLine;
+use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
-use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
+use rhetsim_core::wake::WakeHook;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const THR: u64 = 0x00;
 const RBR: u64 = 0x00;
@@ -49,6 +50,8 @@ pub struct Uart {
     output: Mutex<Vec<u8>>,
     input: Mutex<VecDeque<u8>>,
     irq_line: Mutex<Option<IrqLine>>,
+    irq_update: Mutex<()>,
+    wake_hook: Mutex<Option<WakeHook>>,
     irq_state: AtomicBool,
     console: AtomicBool,
     lsr: AtomicU8,
@@ -67,6 +70,8 @@ impl Uart {
             output: Mutex::new(Vec::new()),
             input: Mutex::new(VecDeque::new()),
             irq_line: Mutex::new(None),
+            irq_update: Mutex::new(()),
+            wake_hook: Mutex::new(None),
             irq_state: AtomicBool::new(false),
             console: AtomicBool::new(false),
             lsr: AtomicU8::new(LSR_RESET),
@@ -76,6 +81,22 @@ impl Uart {
             scr: AtomicU8::new(0),
             dll: AtomicU8::new(0),
             dlm: AtomicU8::new(0),
+        }
+    }
+
+    /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
+    pub fn set_wake_hook(&self, hook: Option<WakeHook>) {
+        let mut slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = hook;
+    }
+
+    fn notify_wake(&self) {
+        let hook = {
+            let slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clone()
+        };
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -141,13 +162,24 @@ impl Uart {
     }
 
     fn update_irq(&self) {
-        let asserted = self.irq_asserted();
-        if self.irq_state.swap(asserted, Ordering::Relaxed) != asserted {
-            tracing::trace!(target: trace_cat::UART, asserted, "irq");
-        }
-        let line = self.irq_line.lock().expect("uart irq lock").clone();
-        if let Some(line) = line {
-            let _ = if asserted { line.raise() } else { line.lower() };
+        // Serialize the whole compute/swap/raise-lower sequence: stdin
+        // push_input and guest MMIO writes otherwise interleave and can leave
+        // the PLIC line in the wrong state under MTTCG.
+        let changed = {
+            let _guard = self.irq_update.lock().unwrap_or_else(|e| e.into_inner());
+            let asserted = self.irq_asserted();
+            let changed = self.irq_state.swap(asserted, Ordering::Relaxed) != asserted;
+            if changed {
+                tracing::trace!(target: trace_cat::UART, asserted, "irq");
+            }
+            let line = self.irq_line.lock().expect("uart irq lock").clone();
+            if let Some(line) = line {
+                let _ = if asserted { line.raise() } else { line.lower() };
+            }
+            changed
+        };
+        if changed {
+            self.notify_wake();
         }
     }
 }
@@ -165,6 +197,23 @@ impl Unit for Uart {
 
     fn as_mem_target(&self) -> Option<&dyn MemTarget> {
         Some(self)
+    }
+
+    fn irq_source_descs(&self) -> &[IrqSourceDesc] {
+        static DESCS: OnceLock<Vec<IrqSourceDesc>> = OnceLock::new();
+        DESCS.get_or_init(|| {
+            vec![IrqSourceDesc {
+                name: "irq".to_string(),
+                kind: IrqKind::LevelSensitive,
+            }]
+        })
+    }
+
+    fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
+        if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {
+            self.set_irq_line(line);
+        }
+        Ok(())
     }
 
     fn reset(&mut self) -> OmniResult<()> {
@@ -354,5 +403,29 @@ mod tests {
         uart.write(IER, MemAccessSize::U8, 0).unwrap();
         assert!(!sink.asserted.load(Ordering::Relaxed));
         assert_eq!(uart.read(IIR, MemAccessSize::U8).unwrap(), IIR_NONE as u64);
+    }
+
+    #[test]
+    fn uart_wake_hook_fires_on_irq_change() {
+        use std::sync::atomic::AtomicUsize;
+
+        let uart = Uart::new("uart0");
+        let sink = Arc::new(MockSink::new());
+        uart.set_irq_line(IrqLine::new(sink, 10));
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        uart.set_wake_hook(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        uart.write(IER, MemAccessSize::U8, IER_RDI as u64).unwrap();
+        let before = count.load(Ordering::Relaxed);
+        uart.push_input(b"Z");
+        assert!(count.load(Ordering::Relaxed) > before);
+
+        let before = count.load(Ordering::Relaxed);
+        uart.read(RBR, MemAccessSize::U8).unwrap();
+        assert!(count.load(Ordering::Relaxed) > before);
+        uart.set_wake_hook(None);
     }
 }

@@ -1,0 +1,7 @@
+# Machine layer: picks the board and owns the boot description.
+# The heterogeneous SoC combines an ARM root complex, a RISC-V core and a
+# GPGPU PCIe function.
+name = "arm-riscv-gpgpu"
+board = "board.toml"
+
+[boot]

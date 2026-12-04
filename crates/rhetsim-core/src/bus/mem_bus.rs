@@ -1,9 +1,11 @@
 //! MemBus — 地址总线
 
+use crate::checker::{Checker, Violation};
 use crate::error::{OmniError, OmniResult};
-use crate::mem::{MemAccessSize, MemAttrs, MemTarget};
+use crate::mem::{AtomicOp, MemAccessKind, MemAccessSize, MemAttrs, MemTarget};
 use crate::security::{MemSecurity, SecurityWorld};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// 地址映射重叠策略
 #[derive(Clone, Copy, Default)]
@@ -46,6 +48,8 @@ pub struct MemBus {
     /// 预留的重叠策略；当前实现固定使用 Strict。
     #[allow(dead_code)]
     overlap_policy: OverlapPolicy,
+    checker: RwLock<Option<Arc<dyn Checker>>>,
+    checker_enabled: AtomicBool,
 }
 
 impl MemBus {
@@ -55,7 +59,106 @@ impl MemBus {
             id: id.into(),
             mappings: Vec::new(),
             overlap_policy: OverlapPolicy::Strict,
+            checker: RwLock::new(None),
+            checker_enabled: AtomicBool::new(false),
         }
+    }
+
+    /// Attach an access checker. Replaces any previous checker.
+    pub fn set_checker(&self, checker: Arc<dyn Checker>) {
+        *self.checker.write().expect("mem bus checker lock poisoned") = Some(checker);
+        self.checker_enabled.store(true, Ordering::Release);
+    }
+
+    /// The attached checker, if any.
+    pub fn checker(&self) -> Option<Arc<dyn Checker>> {
+        self.checker
+            .read()
+            .expect("mem bus checker lock poisoned")
+            .clone()
+    }
+
+    fn check_access(
+        &self,
+        addr: u64,
+        size: MemAccessSize,
+        kind: MemAccessKind,
+        initiator_id: u32,
+    ) -> OmniResult<()> {
+        if !self.checker_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(checker) = self.checker() else {
+            return Ok(());
+        };
+
+        let mapping = match self.find(addr, initiator_id) {
+            Ok(mapping) => mapping,
+            Err(_) => {
+                let violation = Violation {
+                    rule: "unmapped",
+                    addr,
+                    size,
+                    kind,
+                    initiator: initiator_id,
+                    detail: format!("no mapping covers {addr:#x}"),
+                };
+                checker.report(violation)?;
+                return Err(OmniError::AddressNotMapped(addr));
+            }
+        };
+
+        let width = size as u64;
+        let misaligned = !addr.is_multiple_of(width);
+        if misaligned {
+            checker.report(Violation {
+                rule: "misaligned",
+                addr,
+                size,
+                kind,
+                initiator: initiator_id,
+                detail: format!("address {addr:#x} is not aligned to {width} bytes"),
+            })?;
+            return Ok(());
+        }
+
+        let end = addr.saturating_sub(mapping.base).saturating_add(width);
+        if end > mapping.size {
+            checker.report(Violation {
+                rule: "out_of_bounds",
+                addr,
+                size,
+                kind,
+                initiator: initiator_id,
+                detail: format!(
+                    "access ends at +{end:#x}, mapping size is {:#x}",
+                    mapping.size
+                ),
+            })?;
+            return Ok(());
+        }
+
+        if kind == MemAccessKind::Write && !mapping.attrs.writable {
+            checker.report(Violation {
+                rule: "read_only",
+                addr,
+                size,
+                kind,
+                initiator: initiator_id,
+                detail: "write to a read-only mapping".to_string(),
+            })?;
+        } else if kind == MemAccessKind::Read && !mapping.attrs.readable {
+            checker.report(Violation {
+                rule: "unreadable",
+                addr,
+                size,
+                kind,
+                initiator: initiator_id,
+                detail: "read from an unreadable mapping".to_string(),
+            })?;
+        }
+
+        Ok(())
     }
 
     /// 注册一个地址映射
@@ -85,6 +188,7 @@ impl MemBus {
 
     /// 以指定发起者身份读取地址
     pub fn read(&self, addr: u64, size: MemAccessSize, initiator_id: u32) -> OmniResult<u64> {
+        self.check_access(addr, size, MemAccessKind::Read, initiator_id)?;
         let m = self.find(addr, initiator_id)?;
         m.target.read(addr - m.base, size)
     }
@@ -97,8 +201,49 @@ impl MemBus {
         val: u64,
         initiator_id: u32,
     ) -> OmniResult<()> {
+        self.check_access(addr, size, MemAccessKind::Write, initiator_id)?;
         let m = self.find(addr, initiator_id)?;
         m.target.write(addr - m.base, size, val)
+    }
+
+    /// 以指定发起者身份原子读取地址
+    pub fn atomic_load(
+        &self,
+        addr: u64,
+        size: MemAccessSize,
+        initiator_id: u32,
+    ) -> OmniResult<u64> {
+        self.check_access(addr, size, MemAccessKind::Read, initiator_id)?;
+        let m = self.find(addr, initiator_id)?;
+        m.target.atomic_load(addr - m.base, size)
+    }
+
+    /// 以指定发起者身份执行原子读-改-写
+    pub fn atomic_rmw(
+        &self,
+        addr: u64,
+        size: MemAccessSize,
+        op: AtomicOp,
+        src: u64,
+        initiator_id: u32,
+    ) -> OmniResult<u64> {
+        self.check_access(addr, size, MemAccessKind::Write, initiator_id)?;
+        let m = self.find(addr, initiator_id)?;
+        m.target.atomic_rmw(addr - m.base, size, op, src)
+    }
+
+    /// 以指定发起者身份执行原子比较交换
+    pub fn atomic_cas(
+        &self,
+        addr: u64,
+        size: MemAccessSize,
+        expected: u64,
+        new: u64,
+        initiator_id: u32,
+    ) -> OmniResult<u64> {
+        self.check_access(addr, size, MemAccessKind::Write, initiator_id)?;
+        let m = self.find(addr, initiator_id)?;
+        m.target.atomic_cas(addr - m.base, size, expected, new)
     }
 
     /// 导出映射列表，可按发起者过滤

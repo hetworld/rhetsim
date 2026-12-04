@@ -2,17 +2,20 @@
 
 use crate::csr::{self, CsrFile};
 use crate::decode::{decode, decode_compressed, Instruction};
+use crate::fp;
 use crate::jit::{FastTlbEntry, HelperContext, JitCpuState, JitEngine, FAST_TLB_SIZE};
 use crate::mmu;
 use crate::pmp;
 use crate::profile::RiscvCpuType;
+use crate::smp::AtomicMonitor;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace as trace_cat;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::IrqLineSource;
-use rhetsim_core::mem::MemAccessSize;
+use rhetsim_core::mem::{access_mask, apply_atomic_op, AtomicOp, MemAccessSize};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 enum MemBackend {
@@ -24,6 +27,19 @@ enum MemBackend {
     Bus {
         bus: Arc<MemBus>,
     },
+}
+
+/// Opt-in MTTCG context. Present only when the hart runs under a free-running
+/// runtime with a shared clock.
+struct MttcgContext {
+    /// CLINT `mtime` atomic; the `time` CSR and Sstc read it.
+    clock: Arc<AtomicU64>,
+    /// Bumped by every FENCE.I; remote changes invalidate this hart's JIT the
+    /// next time it polls interrupts.
+    fence_epoch: Arc<AtomicU64>,
+    last_fence_epoch: u64,
+    /// Serializes AMO/LR/SC across harts.
+    monitor: Arc<AtomicMonitor>,
 }
 
 /// RISC-V 本地中断输入线。
@@ -53,6 +69,21 @@ fn priv_name(mode: u8) -> &'static str {
     }
 }
 
+fn amo_op(funct5: u8) -> AtomicOp {
+    match funct5 {
+        0x01 => AtomicOp::Swap,
+        0x00 => AtomicOp::Add,
+        0x04 => AtomicOp::Xor,
+        0x0C => AtomicOp::And,
+        0x08 => AtomicOp::Or,
+        0x10 => AtomicOp::Min,
+        0x14 => AtomicOp::Max,
+        0x18 => AtomicOp::MinU,
+        0x1C => AtomicOp::MaxU,
+        _ => AtomicOp::Add,
+    }
+}
+
 pub struct RiscvCpu {
     id: UnitId,
     cpu_type: RiscvCpuType,
@@ -62,7 +93,20 @@ pub struct RiscvCpu {
     halted: bool,
     mem_base: u64,
     insn_count: u64,
+    /// The hart is parked after executing WFI until an interrupt is pending.
+    wfi: bool,
+    /// Set by a WFI execution so `exec` can stop at the WFI boundary; the
+    /// guest must not run past it before an interrupt is delivered.
+    wfi_pulse: bool,
+    /// Virtual time accumulated while parked; the `time` CSR is
+    /// `insn_count + idle_time`, so idle time advances clocks without
+    /// retiring instructions (and without incrementing `minstret`).
+    idle_time: u64,
+    /// Shared virtual clock (the CLINT mtime) overriding the per-hart
+    /// instruction counter, so every hart observes the same `time` value.
+    time_source: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     backend: MemBackend,
+    mttcg: Option<MttcgContext>,
     csr: CsrFile,
     reservation: Option<u64>,
     priv_mode: u8,
@@ -74,6 +118,8 @@ pub struct RiscvCpu {
     dram_host_ptr: Option<(*mut u8, u64, u64)>,
     /// Page fault raised by a JIT data-access helper, delivered on block exit.
     jit_fault: Option<(u64, u64)>,
+    /// The current instruction wrote `minstret`; suppress its own increment.
+    suppress_instret: bool,
     // Diagnostic counters, printed when RHETSIM_JIT_STATS is set.
     slow_loads: u64,
     slow_stores: u64,
@@ -100,11 +146,16 @@ impl RiscvCpu {
             halted: false,
             mem_base,
             insn_count: 0,
+            wfi: false,
+            wfi_pulse: false,
+            idle_time: 0,
+            time_source: None,
             backend: MemBackend::Flat {
                 memory: vec![0u8; mem_size],
                 uart_output: Vec::new(),
                 uart_addr: 0,
             },
+            mttcg: None,
             csr: CsrFile::new_with_type(0, cpu_type),
             reservation: None,
             priv_mode: csr::PRV_M,
@@ -115,6 +166,7 @@ impl RiscvCpu {
             write_fast_tlb: Box::new([FastTlbEntry::invalid(); FAST_TLB_SIZE]),
             dram_host_ptr: None,
             jit_fault: None,
+            suppress_instret: false,
             slow_loads: 0,
             slow_stores: 0,
             sfence_count: 0,
@@ -142,7 +194,12 @@ impl RiscvCpu {
             halted: false,
             mem_base,
             insn_count: 0,
+            wfi: false,
+            wfi_pulse: false,
+            idle_time: 0,
+            time_source: None,
             backend: MemBackend::Bus { bus },
+            mttcg: None,
             csr: CsrFile::new_with_type(0, cpu_type),
             reservation: None,
             priv_mode: csr::PRV_M,
@@ -153,6 +210,7 @@ impl RiscvCpu {
             write_fast_tlb: Box::new([FastTlbEntry::invalid(); FAST_TLB_SIZE]),
             dram_host_ptr: None,
             jit_fault: None,
+            suppress_instret: false,
             slow_loads: 0,
             slow_stores: 0,
             sfence_count: 0,
@@ -199,15 +257,51 @@ impl RiscvCpu {
     pub fn set_jit_enabled(&mut self, enabled: bool) {
         if enabled {
             if self.jit.is_none() {
-                self.jit = Some(JitEngine::new_for(self.cpu_type));
+                let mut jit = JitEngine::new_for(self.cpu_type);
+                if self.mttcg.is_some() {
+                    jit.set_mttcg(true);
+                }
+                self.jit = Some(jit);
             }
         } else {
             self.jit = None;
         }
     }
 
+    /// Enable opt-in MTTCG on this hart. Must be called before the hart starts
+    /// executing so generated blocks use the MTTCG fence semantics.
+    pub fn enable_mttcg(
+        &mut self,
+        clock: Arc<AtomicU64>,
+        fence_epoch: Arc<AtomicU64>,
+        monitor: Arc<AtomicMonitor>,
+    ) {
+        let last_fence_epoch = fence_epoch.load(Ordering::Acquire);
+        self.mttcg = Some(MttcgContext {
+            clock,
+            fence_epoch,
+            last_fence_epoch,
+            monitor,
+        });
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_mttcg(true);
+        }
+    }
+
+    pub fn is_mttcg(&self) -> bool {
+        self.mttcg.is_some()
+    }
+
     pub fn jit_enabled(&self) -> bool {
         self.jit.is_some()
+    }
+
+    /// Set the JIT tiering threshold. `1` compiles on the first execution;
+    /// larger values interpret cold blocks until they are hot.
+    pub fn set_jit_hot_threshold(&mut self, threshold: u32) {
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_hot_threshold(threshold);
+        }
     }
 
     pub fn set_uart_addr(&mut self, addr: u64) {
@@ -229,6 +323,26 @@ impl RiscvCpu {
     pub fn reg(&self, idx: usize) -> u64 {
         self.regs[idx]
     }
+
+    /// Floating-point register bit pattern (NaN-boxed for single precision).
+    pub fn freg(&self, idx: usize) -> u64 {
+        self.fregs[idx]
+    }
+
+    /// Read guest physical memory. Intended for tests and diagnostics; normal
+    /// data access goes through the MMU and the bus.
+    pub fn read_phys(&self, addr: u64, size: usize) -> u64 {
+        self.phys_read(addr, size)
+    }
+
+    /// JIT counters `(compiled blocks, executions, invalidations, fallbacks)`
+    /// when the JIT is enabled.
+    pub fn jit_stats(&self) -> Option<(u64, u64, u64, u64)> {
+        self.jit.as_ref().map(|jit| {
+            let (compiles, executions, invalidations) = jit.stats();
+            (compiles, executions, invalidations, jit.fallback_count())
+        })
+    }
     pub fn set_reg(&mut self, idx: usize, val: u64) {
         if idx != 0 && idx < 32 {
             self.regs[idx] = val;
@@ -240,6 +354,97 @@ impl RiscvCpu {
     pub fn insn_count(&self) -> u64 {
         self.insn_count
     }
+
+    /// Virtual time observed by the `time` CSR and the Sstc comparator.
+    pub fn time(&self) -> u64 {
+        if let Some(ctx) = &self.mttcg {
+            return ctx.clock.load(Ordering::Acquire);
+        }
+        if let Some(source) = &self.time_source {
+            return source();
+        }
+        self.insn_count.saturating_add(self.idle_time)
+    }
+
+    /// Use a shared clock (the CLINT mtime) for `time` and Sstc deadlines.
+    pub fn set_time_source(&mut self, source: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        self.time_source = Some(source);
+    }
+
+    /// Whether the hart executed WFI and is waiting for an interrupt.
+    pub fn is_waiting_for_interrupt(&self) -> bool {
+        self.wfi
+    }
+
+    /// Advance virtual time for a hart that is parked in WFI. No instructions
+    /// retire and `minstret` does not change.
+    pub fn advance_idle_time(&mut self, ticks: u64) {
+        self.idle_time = self.idle_time.saturating_add(ticks);
+    }
+
+    /// Poll the interrupt lines; if a locally enabled interrupt is pending,
+    /// leave WFI. Returns whether the hart was waiting and is now awake.
+    pub fn wake_from_wfi(&mut self) -> bool {
+        if !self.wfi {
+            return false;
+        }
+        self.sync_irq_lines();
+        if self.csr.mip & self.csr.mie != 0 {
+            self.wfi = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Poll the interrupt lines into `mip` without leaving WFI.
+    pub fn sync_interrupts(&mut self) {
+        self.sync_irq_lines();
+    }
+
+    /// Leave WFI without a pending interrupt. WFI is architecturally allowed
+    /// to be a NOP, so a runtime with no wake source resumes the hart.
+    pub fn resume_from_wfi(&mut self) {
+        self.wfi = false;
+    }
+
+    /// Drop local translated code after a FENCE.I and publish the change so
+    /// other harts invalidate their caches at the next interrupt poll.
+    fn fence_i(&mut self) {
+        if let Some(ctx) = &mut self.mttcg {
+            let next = ctx
+                .fence_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            ctx.last_fence_epoch = next;
+        }
+        if let Some(jit) = self.jit.as_mut() {
+            jit.invalidate_all();
+        }
+    }
+
+    /// A remote FENCE.I bumps the shared epoch; drop this hart's cached blocks
+    /// when the epoch changed since the last interrupt poll.
+    fn maybe_invalidate_remote_code(&mut self) {
+        let current = match &self.mttcg {
+            Some(ctx) => ctx.fence_epoch.load(Ordering::Acquire),
+            None => return,
+        };
+        let stale = match &self.mttcg {
+            Some(ctx) => current != ctx.last_fence_epoch,
+            None => false,
+        };
+        if !stale {
+            return;
+        }
+        if let Some(ctx) = &mut self.mttcg {
+            ctx.last_fence_epoch = current;
+        }
+        if let Some(jit) = self.jit.as_mut() {
+            jit.invalidate_all();
+        }
+    }
+
     pub fn csr(&self) -> &CsrFile {
         &self.csr
     }
@@ -294,7 +499,7 @@ impl RiscvCpu {
         // as insn_count). OpenSBI uses this path when it detects SSTC,
         // instead of programming the CLINT and injecting STIP in software.
         if self.csr.sstc_active {
-            let stip = self.insn_count >= self.csr.stimecmp;
+            let stip = self.time() >= self.csr.stimecmp;
             Self::apply_mip_bit(&mut self.csr.mip, csr::MIP_STIP, Some(stip));
         }
     }
@@ -385,6 +590,36 @@ impl RiscvCpu {
         }
     }
 
+    // ── Atomic physical memory access (MTTCG AMO/LR/SC) ───────
+
+    fn phys_atomic_load(&self, addr: u64, size: MemAccessSize) -> u64 {
+        match &self.backend {
+            MemBackend::Flat { .. } => self.phys_read(addr, size as usize),
+            MemBackend::Bus { bus } => bus.atomic_load(addr, size, 0).unwrap_or(0),
+        }
+    }
+
+    fn phys_atomic_rmw(&mut self, addr: u64, size: MemAccessSize, op: AtomicOp, src: u64) -> u64 {
+        if let MemBackend::Bus { bus } = &self.backend {
+            return bus.atomic_rmw(addr, size, op, src, 0).unwrap_or(0);
+        }
+        let old = self.phys_read(addr, size as usize);
+        let new = apply_atomic_op(old, src, size, op);
+        self.phys_write(addr, size as usize, new);
+        old
+    }
+
+    fn phys_atomic_cas(&mut self, addr: u64, size: MemAccessSize, expected: u64, new: u64) -> u64 {
+        if let MemBackend::Bus { bus } = &self.backend {
+            return bus.atomic_cas(addr, size, expected, new, 0).unwrap_or(0);
+        }
+        let old = self.phys_read(addr, size as usize);
+        if old == (expected & access_mask(size)) {
+            self.phys_write(addr, size as usize, new);
+        }
+        old
+    }
+
     // ── Virtual → Physical translation ────────────────────────
 
     /// Privilege level used for a data access. `mstatus.MPRV` makes M-mode
@@ -444,6 +679,8 @@ impl RiscvCpu {
     // ── Trap handling ─────────────────────────────────────────
 
     fn take_trap(&mut self, cause: u64, tval: u64) {
+        // Any trap wakes a hart parked in WFI.
+        self.wfi = false;
         let delegated = self.priv_mode <= csr::PRV_S && self.csr.is_delegated(cause);
 
         let is_interrupt = cause & (1u64 << 63) != 0;
@@ -566,6 +803,26 @@ impl RiscvCpu {
         0
     }
 
+    fn jit_cbo_zero(cpu_ptr: *mut u8, base: u64, fault_out: *mut u64) -> u64 {
+        let cpu = unsafe { &mut *(cpu_ptr as *mut RiscvCpu) };
+        let base = base & !0x3F;
+        for offset in (0..64).step_by(8) {
+            let va = base + offset;
+            let pa = match cpu.translate(va, mmu::AccessType::Store, 8) {
+                Ok(pa) => pa,
+                Err(f) => {
+                    cpu.jit_fault = Some((f.cause, f.tval));
+                    unsafe {
+                        *fault_out = 1;
+                    }
+                    return 1;
+                }
+            };
+            cpu.phys_write(pa, 8, 0);
+        }
+        0
+    }
+
     fn jit_step(&mut self) -> bool {
         let jit = match self.jit.as_mut() {
             Some(j) => j as *mut JitEngine,
@@ -590,6 +847,10 @@ impl RiscvCpu {
             _pad: 0,
             insn_count: 0,
             raw_insn: 0,
+            fregs: self.fregs.as_mut_ptr(),
+            fcsr: self.csr.fcsr as u64,
+            fp_dirty: 0,
+            fs: self.csr.mstatus & csr::MSTATUS_FS_MASK,
         };
 
         let self_ptr = self as *mut RiscvCpu as *mut u8;
@@ -602,6 +863,7 @@ impl RiscvCpu {
             read_tlb: read_tlb_ptr,
             write_tlb: write_tlb_ptr,
             fault: 0,
+            cbo_zero_fn: Self::jit_cbo_zero,
         };
         self.jit_fault = None;
 
@@ -618,16 +880,24 @@ impl RiscvCpu {
             if lo & 0x3 != 0x3 {
                 Ok(lo as u64)
             } else {
-                if !pmp::check(
-                    &cpu.csr,
-                    cpu.effective_priv(mmu::AccessType::Fetch),
-                    pa,
-                    4,
-                    mmu::AccessType::Fetch,
-                ) {
+                // A 32-bit instruction crossing a page boundary needs its own
+                // translation for the second halfword; physical pages are not
+                // guaranteed to be contiguous.
+                let hi_pa = if pc & 0xfff == 0xffe {
+                    match cpu.translate(pc + 2, mmu::AccessType::Fetch, 2) {
+                        Ok(hi_pa) => hi_pa,
+                        Err(fault) => return Err((fault.cause, fault.tval)),
+                    }
+                } else {
+                    pa + 2
+                };
+                let mode = cpu.effective_priv(mmu::AccessType::Fetch);
+                if !pmp::check(&cpu.csr, mode, pa, 2, mmu::AccessType::Fetch)
+                    || !pmp::check(&cpu.csr, mode, hi_pa, 2, mmu::AccessType::Fetch)
+                {
                     return Err((1, pc));
                 }
-                let hi = cpu.phys_read(pa + 2, 2) as u16;
+                let hi = cpu.phys_read(hi_pa, 2) as u16;
                 Ok(((hi as u64) << 16) | lo as u64)
             }
         };
@@ -638,6 +908,15 @@ impl RiscvCpu {
             return false;
         }
 
+        // FP registers were updated in place through `state.fregs`; the
+        // control/status register travels by value.
+        self.csr.fcsr = state.fcsr as u32;
+        if state.fp_dirty != 0 {
+            self.csr.mstatus |= csr::MSTATUS_FS_DIRTY;
+            // Translation blocks leave round-to-nearest set per operation; a
+            // stray host flag (from min/max/compare) must not leak.
+            fp::reset_host();
+        }
         self.regs = state.regs;
         self.regs[0] = 0;
         self.insn_count += state.insn_count;
@@ -671,26 +950,42 @@ impl RiscvCpu {
             5 => {
                 // MRET
                 self.pc = state.exit_pc;
-                let (pc, mode) = self.csr.mret();
-                self.trace_trap_return("mret", pc, mode);
-                self.pc = pc;
-                self.enter_priv(mode);
                 self.insn_count += 1;
+                if self.priv_mode != csr::PRV_M {
+                    self.take_trap(2, 0);
+                } else {
+                    let (pc, mode) = self.csr.mret();
+                    self.trace_trap_return("mret", pc, mode);
+                    self.pc = pc;
+                    self.enter_priv(mode);
+                }
             }
             6 => {
                 // SRET
                 self.pc = state.exit_pc;
-                let (pc, mode) = self.csr.sret();
-                self.trace_trap_return("sret", pc, mode);
-                self.pc = pc;
-                self.enter_priv(mode);
                 self.insn_count += 1;
+                if self.priv_mode < csr::PRV_S
+                    || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TSR != 0)
+                {
+                    self.take_trap(2, 0);
+                } else {
+                    let (pc, mode) = self.csr.sret();
+                    self.trace_trap_return("sret", pc, mode);
+                    self.pc = pc;
+                    self.enter_priv(mode);
+                }
             }
             7 => {
                 // WFI
                 self.pc = state.exit_pc;
-                self.pc += 4; // WFI is always 4 bytes
                 self.insn_count += 1;
+                if self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TW != 0 {
+                    self.take_trap(2, 0);
+                } else {
+                    self.wfi = true;
+                    self.wfi_pulse = true;
+                    self.pc += 4; // WFI is always 4 bytes
+                }
             }
             8 => {
                 // SFENCE — flush translation caches only. Translated blocks do
@@ -698,11 +993,17 @@ impl RiscvCpu {
                 // native code stays valid; instruction-memory changes are
                 // handled by FENCE.I instead.
                 self.pc = state.exit_pc;
-                self.pc += 4;
                 self.insn_count += 1;
-                self.sfence_count += 1;
-                self.tlb.flush();
-                self.flush_fast_tlb();
+                if self.priv_mode < csr::PRV_S
+                    || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TVM != 0)
+                {
+                    self.take_trap(2, 0);
+                } else {
+                    self.pc += 4;
+                    self.sfence_count += 1;
+                    self.tlb.flush();
+                    self.flush_fast_tlb();
+                }
             }
             9 => {
                 // AMO — fall back to interpreter
@@ -714,9 +1015,7 @@ impl RiscvCpu {
                 self.pc = state.exit_pc;
                 self.pc += 4;
                 self.insn_count += 1;
-                if let Some(jit) = self.jit.as_mut() {
-                    jit.invalidate_all();
-                }
+                self.fence_i();
             }
             11 => {
                 // EBREAK
@@ -730,6 +1029,14 @@ impl RiscvCpu {
                 if let Some((cause, tval)) = self.jit_fault.take() {
                     self.take_trap(cause, tval);
                 }
+            }
+            13 => {
+                // FENCE — emitted as an exit only in MTTCG mode so the guest
+                // barrier becomes a host SeqCst fence.
+                self.pc = state.exit_pc;
+                self.insn_count += 1;
+                self.pc += 4;
+                std::sync::atomic::fence(Ordering::SeqCst);
             }
             _ => {
                 self.pc = state.pc;
@@ -749,10 +1056,6 @@ impl RiscvCpu {
         };
 
         let half = self.phys_read(fetch_pa, 2) as u16;
-        if half == 0 {
-            self.halted = true;
-            return;
-        }
 
         let (raw_insn, insn) = if half & 0x3 != 0x3 {
             if !self.cpu_type.has_compressed() {
@@ -764,11 +1067,27 @@ impl RiscvCpu {
         } else {
             self.insn_size = 4;
             let mode = self.effective_priv(mmu::AccessType::Fetch);
-            if !pmp::check(&self.csr, mode, fetch_pa, 4, mmu::AccessType::Fetch) {
+            // A 32-bit instruction crossing a page boundary needs its own
+            // translation for the second halfword; physical pages are not
+            // guaranteed to be contiguous.
+            let hi_pa = if self.pc & 0xfff == 0xffe {
+                match self.translate(self.pc + 2, mmu::AccessType::Fetch, 2) {
+                    Ok(pa) => pa,
+                    Err(fault) => {
+                        self.take_trap(fault.cause, fault.tval);
+                        return;
+                    }
+                }
+            } else {
+                fetch_pa + 2
+            };
+            if !pmp::check(&self.csr, mode, fetch_pa, 2, mmu::AccessType::Fetch)
+                || !pmp::check(&self.csr, mode, hi_pa, 2, mmu::AccessType::Fetch)
+            {
                 self.take_trap(1, self.pc);
                 return;
             }
-            let raw = (self.phys_read(fetch_pa + 2, 2) as u32) << 16 | half as u32;
+            let raw = (self.phys_read(hi_pa, 2) as u32) << 16 | half as u32;
             (raw, decode(raw))
         };
 
@@ -816,12 +1135,25 @@ impl RiscvCpu {
         }
     }
 
+    /// FP instructions and the fflags/frm/fcsr CSRs are illegal while
+    /// `mstatus.FS` is Off.
+    fn require_fp(&mut self) -> bool {
+        if self.csr.mstatus & csr::MSTATUS_FS_MASK == 0 {
+            self.take_trap(2, 0);
+            false
+        } else {
+            true
+        }
+    }
+
     // ── Floating-point helpers ────────────────────────────────
 
+    #[cfg(test)]
     fn fp32(&self, r: u8) -> f32 {
         f32::from_bits(self.fregs[r as usize] as u32)
     }
 
+    #[cfg(test)]
     fn fp64(&self, r: u8) -> f64 {
         f64::from_bits(self.fregs[r as usize])
     }
@@ -840,11 +1172,6 @@ impl RiscvCpu {
 
     fn mark_fp_dirty(&mut self) {
         self.csr.mstatus |= csr::MSTATUS_FS_DIRTY;
-    }
-
-    fn set_fflag(&mut self, flag: u32) {
-        self.csr.fcsr |= flag;
-        self.mark_fp_dirty();
     }
 
     fn execute_fp_load(&mut self, width: u8, rd: u8, rs1: u8, offset: i64) {
@@ -884,26 +1211,84 @@ impl RiscvCpu {
         self.pc += self.insn_size;
     }
 
-    fn fp_to_int(&mut self, rd: u8, value: f64, kind: u8) {
-        if value.is_nan() {
-            self.set_fflag(1 << 4); // invalid
-        }
-        let out = match kind {
-            0 => value as i32 as i64 as u64,
-            1 => value as u32 as u64,
-            2 => value as i64 as u64,
-            _ => value as u64,
-        };
-        self.set_rd(rd, out);
+    fn frm(&self) -> u8 {
+        ((self.csr.fcsr >> 5) & 0x7) as u8
     }
 
-    fn int_to_fp(&mut self, rs1: u8, kind: u8) -> f64 {
-        let value = self.regs[rs1 as usize];
-        match kind {
-            0 => value as i32 as f64,
-            1 => value as u32 as f64,
-            2 => value as i64 as f64,
-            _ => value as f64,
+    fn add_fflags(&mut self, flags: u32) {
+        if flags != 0 {
+            self.csr.fcsr |= flags;
+        }
+    }
+
+    fn fp_binary(&mut self, is_double: bool, rm: u8, rd: u8, rs1: u8, rs2: u8, op: u8) {
+        let frm = self.frm();
+        fp::begin(rm, frm);
+        if is_double {
+            let a = f64::from_bits(self.fregs[rs1 as usize]);
+            let b = f64::from_bits(self.fregs[rs2 as usize]);
+            let value = match op {
+                0 => a + b,
+                1 => a - b,
+                2 => a * b,
+                _ => a / b,
+            };
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.fregs[rd as usize] = fp::canonical_f64(value).to_bits();
+        } else {
+            let a = fp::single_value(self.fregs[rs1 as usize]);
+            let b = fp::single_value(self.fregs[rs2 as usize]);
+            let value = match op {
+                0 => a + b,
+                1 => a - b,
+                2 => a * b,
+                _ => a / b,
+            };
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.fregs[rd as usize] = fp::nan_box(fp::canonical_f32(value).to_bits());
+        }
+    }
+
+    fn fp_sqrt(&mut self, is_double: bool, rm: u8, rd: u8, rs1: u8) {
+        let frm = self.frm();
+        fp::begin(rm, frm);
+        if is_double {
+            let a = f64::from_bits(self.fregs[rs1 as usize]);
+            let value = a.sqrt();
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.fregs[rd as usize] = fp::canonical_f64(value).to_bits();
+        } else {
+            let a = fp::single_value(self.fregs[rs1 as usize]);
+            let value = a.sqrt();
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.fregs[rd as usize] = fp::nan_box(fp::canonical_f32(value).to_bits());
+        }
+    }
+
+    /// RISC-V FMIN/FMAX semantics: a single NaN operand is ignored, two NaN
+    /// operands produce the canonical NaN, and two zeros keep the sign the
+    /// instruction requires.
+    fn fp_minmax(a: f64, b: f64, take_max: bool) -> f64 {
+        if a.is_nan() && b.is_nan() {
+            return f64::from_bits(0x7FF8_0000_0000_0000);
+        }
+        if a.is_nan() {
+            return b;
+        }
+        if b.is_nan() {
+            return a;
+        }
+        if a == 0.0 && b == 0.0 {
+            return if take_max { 0.0 } else { -0.0 };
+        }
+        if take_max {
+            a.max(b)
+        } else {
+            a.min(b)
         }
     }
 
@@ -959,58 +1344,11 @@ impl RiscvCpu {
     fn execute_fp_op(&mut self, funct7: u8, funct3: u8, rd: u8, rs1: u8, rs2: u8) {
         let is_double = funct7 & 1 != 0;
         match funct7 {
-            0x00 => {
-                let v = self.fp32(rs1) + self.fp32(rs2);
-                self.set_fp32(rd, v);
-            }
-            0x01 => {
-                let v = self.fp64(rs1) + self.fp64(rs2);
-                self.set_fp64(rd, v);
-            }
-            0x04 => {
-                let v = self.fp32(rs1) - self.fp32(rs2);
-                self.set_fp32(rd, v);
-            }
-            0x05 => {
-                let v = self.fp64(rs1) - self.fp64(rs2);
-                self.set_fp64(rd, v);
-            }
-            0x08 => {
-                let v = self.fp32(rs1) * self.fp32(rs2);
-                self.set_fp32(rd, v);
-            }
-            0x09 => {
-                let v = self.fp64(rs1) * self.fp64(rs2);
-                self.set_fp64(rd, v);
-            }
-            0x0C => {
-                let (a, b) = (self.fp32(rs1), self.fp32(rs2));
-                if b == 0.0 {
-                    self.set_fflag(if a == 0.0 { 1 << 4 } else { 1 << 3 });
-                }
-                self.set_fp32(rd, a / b);
-            }
-            0x0D => {
-                let (a, b) = (self.fp64(rs1), self.fp64(rs2));
-                if b == 0.0 {
-                    self.set_fflag(if a == 0.0 { 1 << 4 } else { 1 << 3 });
-                }
-                self.set_fp64(rd, a / b);
-            }
-            0x2C => {
-                let a = self.fp32(rs1);
-                if a < 0.0 {
-                    self.set_fflag(1 << 4);
-                }
-                self.set_fp32(rd, a.sqrt());
-            }
-            0x2D => {
-                let a = self.fp64(rs1);
-                if a < 0.0 {
-                    self.set_fflag(1 << 4);
-                }
-                self.set_fp64(rd, a.sqrt());
-            }
+            0x00 | 0x01 => self.fp_binary(is_double, funct3, rd, rs1, rs2, 0),
+            0x04 | 0x05 => self.fp_binary(is_double, funct3, rd, rs1, rs2, 1),
+            0x08 | 0x09 => self.fp_binary(is_double, funct3, rd, rs1, rs2, 2),
+            0x0C | 0x0D => self.fp_binary(is_double, funct3, rd, rs1, rs2, 3),
+            0x2C | 0x2D => self.fp_sqrt(is_double, funct3, rd, rs1),
             0x10 | 0x11 => {
                 let (a, b, sign_mask) = if is_double {
                     (
@@ -1020,8 +1358,8 @@ impl RiscvCpu {
                     )
                 } else {
                     (
-                        self.fregs[rs1 as usize] & 0xFFFF_FFFF,
-                        self.fregs[rs2 as usize] & 0xFFFF_FFFF,
+                        fp::single_bits(self.fregs[rs1 as usize]) as u64,
+                        fp::single_bits(self.fregs[rs2 as usize]) as u64,
                         1u64 << 31,
                     )
                 };
@@ -1040,58 +1378,100 @@ impl RiscvCpu {
             0x14 | 0x15 => {
                 let take_max = funct3 != 0;
                 if is_double {
-                    let (a, b) = (self.fp64(rs1), self.fp64(rs2));
-                    self.set_fp64(rd, if take_max { a.max(b) } else { a.min(b) });
+                    if fp::is_snan_f64(self.fregs[rs1 as usize])
+                        || fp::is_snan_f64(self.fregs[rs2 as usize])
+                    {
+                        self.add_fflags(fp::FFLAG_NV);
+                    }
+                    let a = f64::from_bits(self.fregs[rs1 as usize]);
+                    let b = f64::from_bits(self.fregs[rs2 as usize]);
+                    self.set_fp64(rd, Self::fp_minmax(a, b, take_max));
                 } else {
-                    let (a, b) = (self.fp32(rs1), self.fp32(rs2));
-                    self.set_fp32(rd, if take_max { a.max(b) } else { a.min(b) });
+                    let a_bits = fp::single_bits(self.fregs[rs1 as usize]);
+                    let b_bits = fp::single_bits(self.fregs[rs2 as usize]);
+                    if fp::is_snan_f32(a_bits) || fp::is_snan_f32(b_bits) {
+                        self.add_fflags(fp::FFLAG_NV);
+                    }
+                    let a = f32::from_bits(a_bits);
+                    let b = f32::from_bits(b_bits);
+                    self.set_fp32(rd, Self::fp_minmax(a as f64, b as f64, take_max) as f32);
                 }
             }
             0x20 => {
-                let v = self.fp64(rs1) as f32;
-                self.set_fp32(rd, v);
+                let (bits, flags) =
+                    fp::fcvt_fmt(self.fregs[rs1 as usize], true, false, funct3, self.frm());
+                self.add_fflags(flags);
+                self.fregs[rd as usize] = bits;
             }
             0x21 => {
-                let v = self.fp32(rs1) as f64;
-                self.set_fp64(rd, v);
+                let (bits, flags) =
+                    fp::fcvt_fmt(self.fregs[rs1 as usize], false, true, funct3, self.frm());
+                self.add_fflags(flags);
+                self.fregs[rd as usize] = bits;
             }
             0x50 | 0x51 => {
-                let result = if is_double {
-                    let (a, b) = (self.fp64(rs1), self.fp64(rs2));
-                    match funct3 {
-                        2 => a == b,
-                        1 => a < b,
-                        _ => a <= b,
-                    }
+                let (a_nan, b_nan, a_snan, b_snan, result) = if is_double {
+                    let a_bits = self.fregs[rs1 as usize];
+                    let b_bits = self.fregs[rs2 as usize];
+                    let a = f64::from_bits(a_bits);
+                    let b = f64::from_bits(b_bits);
+                    (
+                        a.is_nan(),
+                        b.is_nan(),
+                        fp::is_snan_f64(a_bits),
+                        fp::is_snan_f64(b_bits),
+                        match funct3 {
+                            2 => a == b,
+                            1 => a < b,
+                            _ => a <= b,
+                        },
+                    )
                 } else {
-                    let (a, b) = (self.fp32(rs1), self.fp32(rs2));
-                    match funct3 {
-                        2 => a == b,
-                        1 => a < b,
-                        _ => a <= b,
-                    }
+                    let a_bits = fp::single_bits(self.fregs[rs1 as usize]);
+                    let b_bits = fp::single_bits(self.fregs[rs2 as usize]);
+                    let a = f32::from_bits(a_bits);
+                    let b = f32::from_bits(b_bits);
+                    (
+                        a.is_nan(),
+                        b.is_nan(),
+                        fp::is_snan_f32(a_bits),
+                        fp::is_snan_f32(b_bits),
+                        match funct3 {
+                            2 => a == b,
+                            1 => a < b,
+                            _ => a <= b,
+                        },
+                    )
                 };
+                let invalid = if funct3 == 2 {
+                    a_snan || b_snan
+                } else {
+                    a_nan || b_nan
+                };
+                if invalid {
+                    self.add_fflags(fp::FFLAG_NV);
+                }
                 self.set_rd(rd, result as u64);
             }
             0x60 | 0x61 => {
                 let value = if is_double {
-                    self.fp64(rs1)
+                    f64::from_bits(self.fregs[rs1 as usize])
                 } else {
-                    self.fp32(rs1) as f64
+                    fp::single_value(self.fregs[rs1 as usize]) as f64
                 };
-                self.fp_to_int(rd, value, rs2);
+                let (result, flags) = fp::fcvt_to_int(value, rs2, funct3, self.frm());
+                self.add_fflags(flags);
+                self.set_rd(rd, result);
             }
             0x68 | 0x69 => {
-                let value = self.int_to_fp(rs1, rs2);
-                if is_double {
-                    self.set_fp64(rd, value);
-                } else {
-                    self.set_fp32(rd, value as f32);
-                }
+                let (bits, flags) =
+                    fp::fcvt_from_int(self.regs[rs1 as usize], rs2, is_double, funct3, self.frm());
+                self.add_fflags(flags);
+                self.fregs[rd as usize] = bits;
             }
             0x70 => {
                 if funct3 == 1 {
-                    let bits = self.fregs[rs1 as usize] & 0xFFFF_FFFF;
+                    let bits = fp::single_bits(self.fregs[rs1 as usize]) as u64;
                     self.set_rd(rd, Self::fp_class(bits, false));
                 } else {
                     let val = self.fregs[rs1 as usize] as u32 as i32 as i64 as u64;
@@ -1116,26 +1496,46 @@ impl RiscvCpu {
         self.pc += self.insn_size;
     }
 
-    fn execute_fp_fma(&mut self, opcode: u8, funct7: u8, rd: u8, rs1: u8, rs2: u8, rs3: u8) {
+    #[allow(clippy::too_many_arguments)]
+    fn execute_fp_fma(
+        &mut self,
+        opcode: u8,
+        funct7: u8,
+        rm: u8,
+        rd: u8,
+        rs1: u8,
+        rs2: u8,
+        rs3: u8,
+    ) {
         let is_double = funct7 & 1 != 0;
+        let frm = self.frm();
+        fp::begin(rm, frm);
         if is_double {
-            let (a, b, c) = (self.fp64(rs1), self.fp64(rs2), self.fp64(rs3));
+            let a = f64::from_bits(self.fregs[rs1 as usize]);
+            let b = f64::from_bits(self.fregs[rs2 as usize]);
+            let c = f64::from_bits(self.fregs[rs3 as usize]);
             let value = match opcode {
-                0x43 => a.mul_add(b, c),
-                0x47 => a.mul_add(b, -c),
-                0x4B => (-a).mul_add(b, c),
-                _ => (-a).mul_add(b, -c),
+                0x43 => fp::fma_f64(a, b, c),
+                0x47 => fp::fma_f64(a, b, -c),
+                0x4B => fp::fma_f64(-a, b, c),
+                _ => fp::fma_f64(-a, b, -c),
             };
-            self.set_fp64(rd, value);
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.fregs[rd as usize] = fp::canonical_f64(value).to_bits();
         } else {
-            let (a, b, c) = (self.fp32(rs1), self.fp32(rs2), self.fp32(rs3));
+            let a = fp::single_value(self.fregs[rs1 as usize]);
+            let b = fp::single_value(self.fregs[rs2 as usize]);
+            let c = fp::single_value(self.fregs[rs3 as usize]);
             let value = match opcode {
-                0x43 => a.mul_add(b, c),
-                0x47 => a.mul_add(b, -c),
-                0x4B => (-a).mul_add(b, c),
-                _ => (-a).mul_add(b, -c),
+                0x43 => fp::fma_f32(a, b, c),
+                0x47 => fp::fma_f32(a, b, -c),
+                0x4B => fp::fma_f32(-a, b, c),
+                _ => fp::fma_f32(-a, b, -c),
             };
-            self.set_fp32(rd, value);
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.fregs[rd as usize] = fp::nan_box(fp::canonical_f32(value).to_bits());
         }
         self.mark_fp_dirty();
         self.pc += self.insn_size;
@@ -1759,28 +2159,45 @@ impl RiscvCpu {
                 rd,
                 rs1,
                 offset,
-            } => self.execute_fp_load(width, rd, rs1, offset),
+            } => {
+                if self.require_fp() {
+                    self.execute_fp_load(width, rd, rs1, offset);
+                }
+            }
             Instruction::FpStore {
                 width,
                 rs1,
                 rs2,
                 offset,
-            } => self.execute_fp_store(width, rs1, rs2, offset),
+            } => {
+                if self.require_fp() {
+                    self.execute_fp_store(width, rs1, rs2, offset);
+                }
+            }
             Instruction::FpOp {
                 funct7,
                 funct3,
                 rd,
                 rs1,
                 rs2,
-            } => self.execute_fp_op(funct7, funct3, rd, rs1, rs2),
+            } => {
+                if self.require_fp() {
+                    self.execute_fp_op(funct7, funct3, rd, rs1, rs2);
+                }
+            }
             Instruction::FpFma {
                 opcode,
                 funct7,
+                rm,
                 rd,
                 rs1,
                 rs2,
                 rs3,
-            } => self.execute_fp_fma(opcode, funct7, rd, rs1, rs2, rs3),
+            } => {
+                if self.require_fp() {
+                    self.execute_fp_fma(opcode, funct7, rm, rd, rs1, rs2, rs3);
+                }
+            }
             Instruction::Bitmanip {
                 opcode,
                 funct7,
@@ -1918,7 +2335,28 @@ impl RiscvCpu {
                     self.take_trap(2, 0);
                     return;
                 }
-                let old = match self.csr.read(csr, self.insn_count) {
+                if matches!(csr, csr::FFLAGS | csr::FRM | csr::FCSR) && !self.require_fp() {
+                    return;
+                }
+                if csr == csr::SATP
+                    && self.priv_mode == csr::PRV_S
+                    && self.csr.mstatus & csr::MSTATUS_TVM != 0
+                {
+                    self.take_trap(2, 0);
+                    return;
+                }
+                let writes = match funct3 {
+                    1 | 5 => true,
+                    2 | 3 | 6 | 7 => rs1 != 0,
+                    _ => false,
+                };
+                // CSR addresses with bits [11:10] == 11 are read-only; a
+                // writing instruction targeting one is illegal.
+                if writes && (csr >> 10) & 0x3 == 0x3 {
+                    self.take_trap(2, 0);
+                    return;
+                }
+                let old = match self.csr.read(csr, self.time()) {
                     Some(v) => v,
                     None => {
                         // Unsupported CSR: illegal instruction.
@@ -1962,6 +2400,14 @@ impl RiscvCpu {
                     }
                     _ => {}
                 }
+                let wrote = match funct3 {
+                    1 | 5 => true,
+                    2 | 3 | 6 | 7 => rs1 != 0,
+                    _ => false,
+                };
+                if wrote && csr == csr::MINSTRET {
+                    self.suppress_instret = true;
+                }
                 match csr {
                     csr::SATP => {
                         self.satp_writes += 1;
@@ -1988,23 +2434,58 @@ impl RiscvCpu {
                     _ => {}
                 }
                 self.pc += self.insn_size;
+                // Enabling interrupts must be visible at the next instruction
+                // boundary. The exec loop polls every 1024 instructions, but
+                // the Linux idle loop is much shorter: `csrsi sstatus,2`
+                // directly followed by its next WFI would otherwise never see
+                // a pending timer interrupt.
+                if wrote
+                    && matches!(
+                        csr,
+                        csr::MSTATUS | csr::SSTATUS | csr::MIE | csr::SIE | csr::MIP | csr::SIP
+                    )
+                {
+                    self.check_interrupt();
+                }
             }
             Instruction::Mret => {
+                if self.priv_mode != csr::PRV_M {
+                    self.take_trap(2, 0);
+                    return;
+                }
                 let (pc, mode) = self.csr.mret();
                 self.trace_trap_return("mret", pc, mode);
                 self.pc = pc;
                 self.enter_priv(mode);
             }
             Instruction::Sret => {
+                if self.priv_mode < csr::PRV_S
+                    || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TSR != 0)
+                {
+                    self.take_trap(2, 0);
+                    return;
+                }
                 let (pc, mode) = self.csr.sret();
                 self.trace_trap_return("sret", pc, mode);
                 self.pc = pc;
                 self.enter_priv(mode);
             }
             Instruction::Wfi => {
+                if self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TW != 0 {
+                    self.take_trap(2, 0);
+                    return;
+                }
+                self.wfi = true;
+                self.wfi_pulse = true;
                 self.pc += self.insn_size;
             }
             Instruction::SfenceVma { .. } => {
+                if self.priv_mode < csr::PRV_S
+                    || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TVM != 0)
+                {
+                    self.take_trap(2, 0);
+                    return;
+                }
                 self.tlb.flush();
                 self.flush_fast_tlb();
                 self.pc += self.insn_size;
@@ -2047,7 +2528,20 @@ impl RiscvCpu {
             Instruction::Ebreak => {
                 self.take_trap(3, self.pc);
             }
-            Instruction::Fence | Instruction::FenceI => {
+            Instruction::Fence => {
+                if self.mttcg.is_some() {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+                self.pc += self.insn_size;
+            }
+            Instruction::FenceI => {
+                // The sequential path keeps the historical behavior: FENCE.I
+                // executed by the interpreter does not flush the JIT cache
+                // (compiled FENCE.I exits still do). MTTCG needs the flush and
+                // the shared epoch so remote harts drop stale blocks.
+                if self.mttcg.is_some() {
+                    self.fence_i();
+                }
                 self.pc += self.insn_size;
             }
             Instruction::Unknown(_) => {
@@ -2141,6 +2635,63 @@ impl RiscvCpu {
         let src2 = self.regs[rs2 as usize];
         let is_word = funct3 == 2;
 
+        if let Some(monitor) = self.mttcg.as_ref().map(|ctx| Arc::clone(&ctx.monitor)) {
+            let size = if is_word {
+                MemAccessSize::U32
+            } else {
+                MemAccessSize::U64
+            };
+            let hart = self.csr.mhartid;
+            match funct5 {
+                0x02 => {
+                    // LR: load and register a reservation.
+                    let raw = self.phys_atomic_load(pa, size);
+                    let val = if is_word {
+                        raw as i32 as i64 as u64
+                    } else {
+                        raw
+                    };
+                    monitor.lock().reserve(hart, pa, size as u8, raw);
+                    self.set_rd(rd, val);
+                }
+                0x03 => {
+                    // SC: succeed only if the reservation is still valid and
+                    // the compare-exchange matches the value loaded by LR.
+                    let mut state = monitor.lock();
+                    let success = match state.check_reservation(hart, pa, size as u8) {
+                        Some(expected) => {
+                            let old = self.phys_atomic_cas(pa, size, expected, src2);
+                            if old == expected {
+                                state.sc_done();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    };
+                    state.clear(hart);
+                    drop(state);
+                    self.set_rd(rd, if success { 0 } else { 1 });
+                }
+                _ => {
+                    let op = amo_op(funct5);
+                    let mut state = monitor.lock();
+                    let raw_old = self.phys_atomic_rmw(pa, size, op, src2);
+                    state.amo_done();
+                    drop(state);
+                    let old = if is_word {
+                        raw_old as i32 as i64 as u64
+                    } else {
+                        raw_old
+                    };
+                    self.set_rd(rd, old);
+                }
+            }
+            self.reservation = None;
+            return;
+        }
+
         match funct5 {
             0x02 => {
                 // LR
@@ -2218,13 +2769,36 @@ impl Drop for RiscvCpu {
         }
         let (compiles, executions, invalidations) =
             self.jit.as_ref().map(|j| j.stats()).unwrap_or((0, 0, 0));
+        let compile_ns = self
+            .jit
+            .as_ref()
+            .map(|jit| jit.compile_time_ns())
+            .unwrap_or(0);
+        let (fast_hits, fast_misses) = self
+            .jit
+            .as_ref()
+            .map(|jit| jit.cache_stats())
+            .unwrap_or((0, 0));
+        let hot_threshold = self
+            .jit
+            .as_ref()
+            .map(|jit| jit.hot_threshold())
+            .unwrap_or(0);
+        let tier_skips = self.jit.as_ref().map(|jit| jit.tier_skips()).unwrap_or(0);
         eprintln!(
             "jit-stats hart={} execs={} compiles={} invalidations={} \
-             slow_loads={} slow_stores={} sfence={} satp={}",
+             compile_ms={:.1} avg_compile_us={:.1} fast_hits={} fast_misses={} \
+             hot={} tier_skips={} slow_loads={} slow_stores={} sfence={} satp={}",
             self.csr.mhartid,
             executions,
             compiles,
             invalidations,
+            compile_ns as f64 / 1_000_000.0,
+            compile_ns as f64 / compiles.max(1) as f64 / 1_000.0,
+            fast_hits,
+            fast_misses,
+            hot_threshold,
+            tier_skips,
             self.slow_loads,
             self.slow_stores,
             self.sfence_count,
@@ -2249,6 +2823,9 @@ impl Unit for RiscvCpu {
         self.pc = self.mem_base;
         self.halted = false;
         self.insn_count = 0;
+        self.wfi = false;
+        self.wfi_pulse = false;
+        self.idle_time = 0;
         self.csr.reset();
         self.reservation = None;
         self.priv_mode = csr::PRV_M;
@@ -2259,6 +2836,7 @@ impl Unit for RiscvCpu {
         self.tlb.flush();
         self.flush_fast_tlb();
         self.jit_fault = None;
+        self.suppress_instret = false;
         self.slow_loads = 0;
         self.slow_stores = 0;
         self.sfence_count = 0;
@@ -2282,6 +2860,7 @@ impl ExecutionBackend for RiscvCpu {
         let mut next_irq_check = 0u64;
         while executed < budget_ns && !self.halted {
             if executed >= next_irq_check {
+                self.maybe_invalidate_remote_code();
                 self.check_interrupt();
                 if self.halted {
                     break;
@@ -2292,12 +2871,20 @@ impl ExecutionBackend for RiscvCpu {
             let before = self.insn_count;
             let enter_pc = self.pc;
             let enter_priv = self.priv_mode;
+            self.wfi_pulse = false;
             let used_jit = self.jit_step();
             if !used_jit {
                 self.step_one_interp();
             }
             let ran = self.insn_count - before;
-            self.csr.advance_counters(ran);
+            // A write to minstret suppresses that instruction's own increment.
+            let minstret_ran = if self.suppress_instret {
+                self.suppress_instret = false;
+                ran.saturating_sub(1)
+            } else {
+                ran
+            };
+            self.csr.advance_counters_split(ran, minstret_ran);
             if used_jit {
                 tracing::trace!(
                     target: trace_cat::JIT,
@@ -2310,6 +2897,11 @@ impl ExecutionBackend for RiscvCpu {
                 );
             }
             executed += ran.max(1);
+            // Stop at the WFI boundary: the guest must not execute past WFI
+            // (and disable interrupts again) before the wake event is taken.
+            if self.wfi_pulse {
+                break;
+            }
         }
         Ok(executed)
     }
@@ -2719,11 +3311,12 @@ mod tests {
             cpu.load_binary(&insn.to_le_bytes(), (0x200 + i * 4) as u64);
         }
 
-        // M-mode trap handler at 0x100
+        // M-mode trap handler at 0x100. The handler spins after setting the
+        // marker so the CPU stops on the exec budget with mcause intact.
         let handler: Vec<u32> = vec![
             0x00100593, // ADDI x11, x0, 1
+            0x0000006F, // JAL x0, 0 (self-loop)
         ];
-        // After this instruction, next is 0x104 which is 0 → halt
         for (i, insn) in handler.iter().enumerate() {
             cpu.load_binary(&insn.to_le_bytes(), (0x100 + i * 4) as u64);
         }
@@ -2976,12 +3569,23 @@ mod tests {
     // ── JIT / interpreter parity ───────────────────────────────
 
     fn run_jit_parity_program(insns: &[u32], jit_enabled: bool) -> RiscvCpu {
+        run_jit_parity_program_setup(insns, jit_enabled, |_| {})
+    }
+
+    fn run_jit_parity_program_setup(
+        insns: &[u32],
+        jit_enabled: bool,
+        setup: impl FnOnce(&mut RiscvCpu),
+    ) -> RiscvCpu {
         let mut cpu = RiscvCpu::new("parity", 8192, 0);
         cpu.set_jit_enabled(jit_enabled);
+        // Keep the parity tests exercising compilation.
+        cpu.set_jit_hot_threshold(1);
         for (i, insn) in insns.iter().enumerate() {
             cpu.load_binary(&insn.to_le_bytes(), (i * 4) as u64);
         }
         cpu.set_pc(0);
+        setup(&mut cpu);
         cpu.exec(100_000).unwrap();
         cpu
     }
@@ -2989,6 +3593,7 @@ mod tests {
     fn assert_jit_parity(jit_cpu: &RiscvCpu, interp_cpu: &RiscvCpu) {
         for i in 0..32 {
             assert_eq!(jit_cpu.reg(i), interp_cpu.reg(i), "x{i} differs");
+            assert_eq!(jit_cpu.fregs[i], interp_cpu.fregs[i], "f{i} differs");
         }
         assert_eq!(jit_cpu.pc(), interp_cpu.pc(), "pc differs");
         assert_eq!(
@@ -3002,6 +3607,18 @@ mod tests {
             "mscratch differs"
         );
         assert_eq!(jit_cpu.csr().mie, interp_cpu.csr().mie, "mie differs");
+        assert_eq!(jit_cpu.csr().fcsr, interp_cpu.csr().fcsr, "fcsr differs");
+        assert_eq!(
+            jit_cpu.csr().mstatus & csr::MSTATUS_FS_MASK,
+            interp_cpu.csr().mstatus & csr::MSTATUS_FS_MASK,
+            "mstatus.FS differs"
+        );
+    }
+
+    fn assert_jit_lowered(cpu: &RiscvCpu) {
+        let jit = cpu.jit.as_ref().expect("JIT engine");
+        assert_eq!(jit.fallback_count(), 0, "JIT fell back to the interpreter");
+        assert!(jit.stats().0 > 0, "JIT compiled no blocks");
     }
 
     #[test]
@@ -3078,6 +3695,7 @@ mod tests {
             fp_op(0x09, 0, 4, 3, 2), // FMUL.D f4, f3, f2
             0x0000_0073,             // ECALL
         ]);
+        cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
         cpu.set_fp64(1, 1.5);
         cpu.set_fp64(2, 2.25);
         cpu.exec(10).unwrap();
@@ -3095,6 +3713,7 @@ mod tests {
             fp_op(0x71, 1, 3, 2, 0), // FCLASS.D x3, f2
             0x0000_0073,             // ECALL
         ]);
+        cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
         cpu.exec(10).unwrap();
 
         assert_eq!(cpu.fp64(2), 42.0);
@@ -3107,6 +3726,7 @@ mod tests {
             fp_fma(0x43, 0x01, 3, 1, 2, 4), // FMADD.D f3, f1, f2, f4
             0x0000_0073,
         ]);
+        cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
         cpu.set_fp64(1, 2.0);
         cpu.set_fp64(2, 3.0);
         cpu.set_fp64(4, 4.0);
@@ -3193,5 +3813,493 @@ mod tests {
 
         assert_eq!(cpu.csr().mcause, 2); // illegal instruction
         assert_eq!(cpu.csr().misa & (1 << 2), 0); // C is not advertised
+    }
+
+    #[test]
+    fn compressed_fp_load_store_execute() {
+        let mut cpu = RiscvCpu::new_with_type("test", 4096, 0, RiscvCpuType::RhetSimRv64Advanced);
+        cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
+        cpu.set_fp64(8, -42.5);
+
+        // addi x9, x0, 0x100 ; c.fsd f8, 0(x9) ; c.fld f9, 0(x9) ; ecall
+        let insns: [u8; 12] = [
+            0x93, 0x04, 0x00, 0x10, // addi x9, x0, 0x100
+            0x80, 0xA0, // c.fsd f8, 0(x9)
+            0x84, 0x20, // c.fld f9, 0(x9)
+            0x73, 0x00, 0x00, 0x00, // ecall
+        ];
+        cpu.load_binary(&insns, 0);
+        cpu.set_pc(0);
+        cpu.set_jit_enabled(false);
+        cpu.exec(10).unwrap();
+
+        assert_eq!(cpu.fp64(9), -42.5);
+    }
+
+    #[test]
+    fn compressed_fp_load_store_sp_execute() {
+        let mut cpu = RiscvCpu::new_with_type("test", 4096, 0, RiscvCpuType::RhetSimRv64Advanced);
+        cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
+        cpu.set_reg(2, 0x200); // sp
+        cpu.set_fp64(8, 3.25);
+
+        // c.fsdsp f8, 0(sp) ; c.fldsp f9, 0(sp) ; ecall
+        let insns: [u8; 8] = [
+            0x22, 0xA0, // c.fsdsp f8, 0(sp)
+            0x82, 0x24, // c.fldsp f9, 0(sp)
+            0x73, 0x00, 0x00, 0x00, // ecall
+        ];
+        cpu.load_binary(&insns, 0);
+        cpu.set_pc(0);
+        cpu.set_jit_enabled(false);
+        cpu.exec(10).unwrap();
+
+        assert_eq!(cpu.fp64(9), 3.25);
+    }
+
+    // ── JIT lowering parity: F/D, bitmanip and CMO ─────────────
+
+    fn fp_load(funct3: u32, rd: u32, rs1: u32, offset: i32) -> u32 {
+        ((offset as u32) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | 0x07
+    }
+
+    fn fp_store(funct3: u32, rs1: u32, rs2: u32, offset: i32) -> u32 {
+        let off = offset as u32;
+        ((off >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | ((off & 0x1F) << 7) | 0x27
+    }
+
+    fn cbo(op: u32, rs1: u32) -> u32 {
+        (op << 20) | (rs1 << 15) | (2 << 12) | 0x0F
+    }
+
+    #[test]
+    fn jit_interpreter_parity_fp_arith() {
+        let insns = [
+            fp_op(0x01, 0, 3, 1, 2),    // fadd.d f3, f1, f2
+            fp_op(0x05, 0, 4, 3, 2),    // fsub.d f4, f3, f2
+            fp_op(0x09, 0, 5, 4, 2),    // fmul.d f5, f4, f2
+            fp_op(0x0D, 0, 6, 5, 2),    // fdiv.d f6, f5, f2
+            fp_op(0x0D, 0, 7, 6, 0),    // fdiv.d f7, f6, f0 (DZ)
+            fp_op(0x0D, 0, 26, 0, 0),   // fdiv.d f26, f0, f0 (NV)
+            fp_op(0x2D, 0, 8, 6, 0),    // fsqrt.d f8, f6
+            fp_op(0x2D, 0, 28, 27, 0),  // fsqrt.d f28, f27 (negative, NV)
+            fp_op(0x15, 1, 9, 1, 2),    // fmax.d f9, f1, f2
+            fp_op(0x15, 0, 10, 1, 2),   // fmin.d f10, f1, f2
+            fp_op(0x15, 1, 21, 21, 22), // fmax.d f21, NaN, NaN
+            fp_op(0x15, 0, 25, 23, 24), // fmin.d f25, 1.0, NaN
+            fp_op(0x11, 0, 11, 1, 2),   // fsgnj.d f11, f1, f2
+            fp_op(0x11, 1, 12, 1, 2),   // fsgnjn.d f12, f1, f2
+            fp_op(0x11, 2, 13, 1, 2),   // fsgnjx.d f13, f1, f2
+            fp_op(0x51, 2, 14, 1, 2),   // feq.d x14, f1, f2
+            fp_op(0x51, 1, 15, 1, 2),   // flt.d x15, f1, f2
+            fp_op(0x51, 0, 16, 1, 2),   // fle.d x16, f1, f2
+            fp_op(0x21, 0, 19, 18, 0),  // fcvt.d.s f19, f18
+            fp_op(0x20, 0, 20, 19, 0),  // fcvt.s.d f20, f19
+            0x0000_0073,                // ecall
+        ];
+        let setup = |cpu: &mut RiscvCpu| {
+            cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
+            cpu.set_fp64(1, 1.5);
+            cpu.set_fp64(2, 2.75);
+            cpu.set_fp64(21, f64::NAN);
+            cpu.set_fp64(22, f64::NAN);
+            cpu.set_fp64(23, 1.0);
+            cpu.set_fp64(24, f64::NAN);
+            cpu.set_fp64(27, -4.0);
+            cpu.set_fp32(18, -2.5);
+        };
+        let jit_cpu = run_jit_parity_program_setup(&insns, true, setup);
+        let interp_cpu = run_jit_parity_program_setup(&insns, false, setup);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+
+        assert_eq!(jit_cpu.fp64(3), 4.25);
+        assert_eq!(jit_cpu.fp64(9), 2.75);
+        assert_eq!(jit_cpu.fp64(10), 1.5);
+        assert_eq!(jit_cpu.reg(14), 0);
+        assert_eq!(jit_cpu.reg(15), 1);
+        assert_eq!(jit_cpu.reg(16), 1);
+        assert_eq!(jit_cpu.fp64(19), -2.5);
+        assert_eq!(jit_cpu.fp32(20), -2.5);
+        assert_eq!(jit_cpu.fp64(21).to_bits(), 0x7FF8_0000_0000_0000);
+        assert_eq!(jit_cpu.fp64(25), 1.0);
+        assert!(jit_cpu.fp64(7).is_infinite());
+        assert!(jit_cpu.fp64(26).is_nan());
+        assert!(jit_cpu.fp64(28).is_nan());
+        assert_ne!(jit_cpu.csr().fcsr & (1 << 3), 0, "DZ flag missing");
+        assert_ne!(jit_cpu.csr().fcsr & (1 << 4), 0, "NV flag missing");
+    }
+
+    #[test]
+    fn jit_interpreter_parity_fp_convert() {
+        let insns = [
+            0xFF60_0093,               // addi x1, x0, -10
+            fp_op(0x69, 0, 2, 1, 0),   // fcvt.d.w f2, x1
+            fp_op(0x68, 0, 3, 1, 0),   // fcvt.s.w f3, x1
+            fp_op(0x61, 0, 4, 2, 0),   // fcvt.w.d x4, f2
+            fp_op(0x61, 0, 5, 2, 1),   // fcvt.wu.d x5, f2
+            fp_op(0x61, 0, 6, 2, 2),   // fcvt.l.d x6, f2
+            fp_op(0x61, 0, 7, 2, 3),   // fcvt.lu.d x7, f2
+            fp_op(0x71, 0, 8, 2, 0),   // fmv.x.d x8, f2
+            fp_op(0x71, 1, 9, 2, 0),   // fclass.d x9, f2
+            fp_op(0x79, 0, 10, 8, 0),  // fmv.d.x f10, x8
+            fp_op(0x70, 1, 11, 3, 0),  // fclass.s x11, f3
+            fp_op(0x70, 0, 12, 3, 0),  // fmv.x.w x12, f3
+            fp_op(0x78, 0, 13, 1, 0),  // fmv.w.x f13, x1
+            fp_op(0x61, 0, 14, 21, 0), // fcvt.w.d x14, f21 (NaN)
+            fp_op(0x71, 1, 15, 21, 0), // fclass.d x15, f21
+            fp_op(0x61, 0, 16, 20, 0), // fcvt.w.d 3e9 (saturate)
+            fp_op(0x61, 0, 17, 20, 1), // fcvt.wu.d 3e9 (saturate)
+            fp_op(0x61, 0, 18, 23, 2), // fcvt.l.d 1e300 (saturate)
+            fp_op(0x61, 0, 19, 23, 3), // fcvt.lu.d 1e300 (saturate)
+            fp_op(0x61, 0, 24, 22, 1), // fcvt.wu.d 5e9 (saturate)
+            0x0000_0073,               // ecall
+        ];
+        let setup = |cpu: &mut RiscvCpu| {
+            cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
+            cpu.set_fp64(21, f64::NAN);
+            cpu.set_fp64(20, 3.0e9);
+            cpu.set_fp64(22, 5.0e9);
+            cpu.set_fp64(23, 1.0e300);
+        };
+        let jit_cpu = run_jit_parity_program_setup(&insns, true, setup);
+        let interp_cpu = run_jit_parity_program_setup(&insns, false, setup);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+
+        assert_eq!(jit_cpu.fp64(2), -10.0);
+        assert_eq!(jit_cpu.fp32(3), -10.0);
+        assert_eq!(jit_cpu.reg(4) as i64, -10);
+        assert_eq!(jit_cpu.reg(5), 0);
+        assert_eq!(jit_cpu.reg(6) as i64, -10);
+        assert_eq!(jit_cpu.reg(7), 0);
+        assert_eq!(jit_cpu.reg(8), (-10.0f64).to_bits());
+        assert_eq!(jit_cpu.reg(9), 1 << 1); // negative normal
+        assert_eq!(jit_cpu.fp64(10).to_bits(), (-10.0f64).to_bits());
+        assert_eq!(jit_cpu.reg(11), 1 << 1);
+        assert_eq!(jit_cpu.reg(12), 0xFFFF_FFFF_C120_0000);
+        assert_eq!(jit_cpu.fregs[13], 0xFFFF_FFFF_FFFF_FFF6);
+        assert_eq!(jit_cpu.reg(14), i32::MAX as u64);
+        assert_eq!(jit_cpu.reg(15), 1 << 9); // quiet NaN
+        assert_eq!(jit_cpu.reg(16), i32::MAX as u64);
+        assert_eq!(jit_cpu.reg(17), 0xFFFF_FFFF_B2D0_5E00);
+        assert_eq!(jit_cpu.reg(18), i64::MAX as u64);
+        assert_eq!(jit_cpu.reg(19), u64::MAX);
+        assert_eq!(jit_cpu.reg(24), u64::MAX);
+        assert_ne!(jit_cpu.csr().fcsr & (1 << 4), 0, "NV flag missing");
+    }
+
+    #[test]
+    fn negative_load_offset() {
+        // ld a5, -1970(a5); ecall
+        let mut cpu = cpu_with(&[0x84E7_B783, 0x0000_0073]);
+        cpu.load_binary(&0x1122_3344_5566_7788u64.to_le_bytes(), 0x100);
+        cpu.set_reg(15, 0x8000_0000 + 0x100 + 1970);
+        cpu.set_pc(0x8000_0000);
+        cpu.set_jit_enabled(false);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(15), 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn jit_interpreter_parity_fp_mem() {
+        let insns = [
+            0x1000_0093,           // addi x1, x0, 0x100
+            fp_store(3, 1, 2, 0),  // fsd f2, 0(x1)
+            fp_load(3, 3, 1, 0),   // fld f3, 0(x1)
+            fp_store(2, 1, 5, 8),  // fsw f5, 8(x1)
+            fp_load(2, 4, 1, 8),   // flw f4, 8(x1)
+            fp_store(3, 1, 6, 16), // fsd f6, 16(x1)
+            fp_load(3, 7, 1, 16),  // fld f7, 16(x1)
+            0x0000_B203,           // ld x4, 0(x1)
+            0x0080_B183,           // ld x3, 8(x1)
+            0x0000_0073,           // ecall
+        ];
+        let setup = |cpu: &mut RiscvCpu| {
+            cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
+            cpu.set_fp64(2, -123.456);
+            cpu.set_fp32(5, 3.5);
+            cpu.set_fp64(6, 1.0e300);
+        };
+        let jit_cpu = run_jit_parity_program_setup(&insns, true, setup);
+        let interp_cpu = run_jit_parity_program_setup(&insns, false, setup);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+
+        assert_eq!(jit_cpu.fp64(3), -123.456);
+        assert_eq!(jit_cpu.fp32(4), 3.5);
+        assert_eq!(jit_cpu.fp64(7), 1.0e300);
+        assert_eq!(jit_cpu.reg(4), (-123.456f64).to_bits());
+        assert_eq!(jit_cpu.reg(3) as u32, 3.5f32.to_bits());
+    }
+
+    #[test]
+    fn jit_interpreter_parity_fp_fma() {
+        let insns = [
+            fp_fma(0x43, 0x01, 3, 1, 2, 4),    // fmadd.d
+            fp_fma(0x47, 0x01, 5, 1, 2, 4),    // fmsub.d
+            fp_fma(0x4B, 0x01, 6, 1, 2, 4),    // fnmsub.d
+            fp_fma(0x4F, 0x01, 7, 1, 2, 4),    // fnmadd.d
+            fp_fma(0x43, 0x00, 8, 11, 12, 14), // fmadd.s
+            0x0000_0073,                       // ecall
+        ];
+        let setup = |cpu: &mut RiscvCpu| {
+            cpu.csr_mut().mstatus |= csr::MSTATUS_FS_DIRTY;
+            cpu.set_fp64(1, 2.0);
+            cpu.set_fp64(2, 3.0);
+            cpu.set_fp64(4, 4.0);
+            cpu.set_fp32(11, 2.0);
+            cpu.set_fp32(12, 3.0);
+            cpu.set_fp32(14, 4.0);
+        };
+        let jit_cpu = run_jit_parity_program_setup(&insns, true, setup);
+        let interp_cpu = run_jit_parity_program_setup(&insns, false, setup);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+
+        assert_eq!(jit_cpu.fp64(3), 10.0);
+        assert_eq!(jit_cpu.fp64(5), 2.0);
+        assert_eq!(jit_cpu.fp64(6), -2.0);
+        assert_eq!(jit_cpu.fp64(7), -10.0);
+        assert_eq!(jit_cpu.fp32(8), 10.0);
+    }
+
+    #[test]
+    fn jit_interpreter_parity_bitmanip() {
+        let insns = [
+            bm_op(0x33, 0x10, 2, 10, 1, 2), // sh1add
+            bm_op(0x33, 0x10, 4, 11, 1, 2), // sh2add
+            bm_op(0x33, 0x10, 6, 12, 1, 2), // sh3add
+            bm_op(0x33, 0x20, 4, 13, 1, 2), // xnor
+            bm_op(0x33, 0x20, 6, 14, 1, 2), // orn
+            bm_op(0x33, 0x20, 7, 15, 1, 2), // andn
+            bm_op(0x33, 0x05, 4, 16, 1, 2), // min
+            bm_op(0x33, 0x05, 5, 17, 1, 2), // minu
+            bm_op(0x33, 0x05, 6, 18, 1, 2), // max
+            bm_op(0x33, 0x05, 7, 19, 1, 2), // maxu
+            bm_op(0x33, 0x14, 1, 20, 1, 2), // bset
+            bm_op(0x33, 0x24, 1, 21, 1, 2), // bclr
+            bm_op(0x33, 0x24, 5, 22, 1, 2), // bext
+            bm_op(0x33, 0x34, 1, 23, 1, 2), // binv
+            bm_op(0x33, 0x30, 1, 24, 1, 2), // rol
+            bm_op(0x33, 0x30, 5, 25, 1, 2), // ror
+            bm_op(0x33, 0x05, 1, 26, 1, 2), // clmul
+            bm_op(0x33, 0x05, 2, 27, 1, 2), // clmulr
+            bm_op(0x33, 0x05, 3, 28, 1, 2), // clmulh
+            bm_op(0x3B, 0x04, 0, 29, 1, 2), // add.uw
+            bm_op(0x3B, 0x04, 4, 30, 1, 2), // zext.h
+            bm_op(0x3B, 0x10, 2, 31, 1, 2), // sh1add.uw
+            bm_op(0x3B, 0x30, 1, 5, 1, 3),  // rolw
+            bm_op(0x3B, 0x30, 5, 6, 1, 3),  // rorw
+            bm_imm(0x13, 1, 7, 1, 0x600),   // clz
+            bm_imm(0x13, 1, 8, 1, 0x601),   // ctz
+            bm_imm(0x13, 1, 9, 1, 0x602),   // cpop
+            bm_imm(0x13, 1, 10, 1, 0x604),  // sext.b
+            bm_imm(0x13, 1, 11, 1, 0x605),  // sext.h
+            bm_imm(0x13, 5, 12, 1, 0x6B8),  // rev8
+            bm_imm(0x13, 5, 13, 1, 0x287),  // orc.b
+            bm_imm(0x13, 5, 14, 1, 0x603),  // rori 3
+            bm_imm(0x13, 5, 15, 1, 0x485),  // bexti 5
+            bm_imm(0x13, 1, 16, 1, 0x282),  // bseti 2
+            bm_imm(0x13, 1, 17, 1, 0x485),  // bclri 5
+            bm_imm(0x13, 1, 18, 1, 0x683),  // binvi 3
+            bm_imm(0x1B, 1, 19, 4, 0x600),  // clzw
+            bm_imm(0x1B, 1, 20, 4, 0x601),  // ctzw
+            bm_imm(0x1B, 1, 21, 4, 0x602),  // cpopw
+            bm_imm(0x1B, 5, 22, 4, 0x603),  // roriw 3
+            bm_imm(0x1B, 1, 23, 4, 0x087),  // slli.uw 7
+            0x0000_0073,                    // ecall
+        ];
+        let setup = |cpu: &mut RiscvCpu| {
+            cpu.set_reg(1, 0x0123_4567_89AB_CDEF);
+            cpu.set_reg(2, 0xF0F0_0F0F_AAAA_5555);
+            cpu.set_reg(3, 37);
+            cpu.set_reg(4, 1);
+        };
+        let jit_cpu = run_jit_parity_program_setup(&insns, true, setup);
+        let interp_cpu = run_jit_parity_program_setup(&insns, false, setup);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+
+        let a = 0x0123_4567_89AB_CDEFu64;
+        let b = 0xF0F0_0F0F_AAAA_5555u64;
+        assert_eq!(jit_cpu.reg(24), a.rotate_left((b & 63) as u32));
+        assert_eq!(jit_cpu.reg(25), a.rotate_right((b & 63) as u32));
+        let (lo, hi) = RiscvCpu::clmul(a, b);
+        assert_eq!(jit_cpu.reg(26), lo);
+        assert_eq!(jit_cpu.reg(27), (lo >> 63) | (hi << 1));
+        assert_eq!(jit_cpu.reg(28), hi);
+        assert_eq!(jit_cpu.reg(12), a.swap_bytes());
+        assert_eq!(jit_cpu.reg(19), 31); // clzw 1
+        assert_eq!(jit_cpu.reg(20), 0); // ctzw 1
+        assert_eq!(jit_cpu.reg(21), 1); // cpopw 1
+        assert_eq!(jit_cpu.reg(22), 0x2000_0000); // roriw 3
+        assert_eq!(jit_cpu.reg(23), 0x80); // slli.uw 7
+        assert_eq!(jit_cpu.reg(29), (a as u32 as u64).wrapping_add(b));
+        assert_eq!(jit_cpu.reg(30), a & 0xFFFF);
+        assert_eq!(
+            jit_cpu.reg(31),
+            (a as u32 as u64).wrapping_shl(1).wrapping_add(b)
+        );
+    }
+
+    #[test]
+    fn jit_interpreter_parity_div_overflow() {
+        let rtype = |opcode: u32, f3: u32, rd: u32, rs1: u32, rs2: u32| {
+            (0x01u32 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | opcode
+        };
+        let insns = [
+            rtype(0x33, 4, 3, 1, 2), // div   x3, x1, x2  (MIN / -1)
+            rtype(0x33, 6, 4, 1, 2), // rem   x4, x1, x2
+            rtype(0x3B, 4, 5, 9, 2), // divw  x5, x9, x2  (MIN32 / -1)
+            rtype(0x3B, 6, 6, 9, 2), // remw  x6, x9, x2
+            rtype(0x33, 4, 7, 1, 0), // div   x7, x1, x0  (divide by zero)
+            rtype(0x33, 6, 8, 1, 0), // rem   x8, x1, x0
+            0x0000_0073,             // ecall
+        ];
+        let setup = |cpu: &mut RiscvCpu| {
+            cpu.set_reg(1, i64::MIN as u64);
+            cpu.set_reg(2, u64::MAX); // -1
+            cpu.set_reg(9, 0xFFFF_FFFF_8000_0000); // i32::MIN, zero-extended
+        };
+        let jit_cpu = run_jit_parity_program_setup(&insns, true, setup);
+        let interp_cpu = run_jit_parity_program_setup(&insns, false, setup);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+
+        assert_eq!(jit_cpu.reg(3), i64::MIN as u64);
+        assert_eq!(jit_cpu.reg(4), 0);
+        assert_eq!(jit_cpu.reg(5), 0xFFFF_FFFF_8000_0000);
+        assert_eq!(jit_cpu.reg(6), 0);
+        assert_eq!(jit_cpu.reg(7), u64::MAX);
+        assert_eq!(jit_cpu.reg(8), i64::MIN as u64);
+    }
+
+    #[test]
+    fn jit_interpreter_parity_minstret_write() {
+        let insns = [
+            (0xB02u32 << 20) | (5 << 12) | 0x73, // csrwi minstret, 0
+            (0xB02u32 << 20) | (2 << 12) | (10 << 7) | 0x73, // csrr a0, minstret
+            0x0000_0073,                         // ecall
+        ];
+        let jit_cpu = run_jit_parity_program(&insns, true);
+        let interp_cpu = run_jit_parity_program(&insns, false);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+        assert_eq!(
+            jit_cpu.reg(10),
+            0,
+            "minstret write must suppress its own increment"
+        );
+        assert_eq!(interp_cpu.reg(10), 0);
+    }
+
+    #[test]
+    fn jit_interpreter_parity_cbo() {
+        let insns = [
+            0x1000_0093, // addi x1, x0, 0x100
+            0x05A0_0113, // addi x2, x0, 0x5A
+            0x0020_B023, // sd x2, 0(x1)
+            cbo(4, 1),   // cbo.zero x1
+            0x0000_B183, // ld x3, 0(x1)
+            0x0380_B203, // ld x4, 56(x1)
+            cbo(1, 1),   // cbo.clean (no-op)
+            cbo(2, 1),   // cbo.flush (no-op)
+            cbo(0, 1),   // cbo.inval (no-op)
+            0x0000_0073, // ecall
+        ];
+        let jit_cpu = run_jit_parity_program(&insns, true);
+        let interp_cpu = run_jit_parity_program(&insns, false);
+        assert_jit_lowered(&jit_cpu);
+        assert_jit_parity(&jit_cpu, &interp_cpu);
+
+        assert_eq!(jit_cpu.reg(3), 0);
+        assert_eq!(jit_cpu.reg(4), 0);
+    }
+
+    #[test]
+    fn test_wfi_parks_until_enabled_interrupt() {
+        let mut cpu = cpu_with(&[
+            0x1050_0073, // wfi
+            0x0010_0093, // addi x1, x0, 1
+        ]);
+        cpu.exec(1).unwrap();
+        assert!(cpu.is_waiting_for_interrupt());
+        assert_eq!(cpu.pc(), 0x8000_0004);
+
+        // No enabled interrupt: stay parked.
+        assert!(!cpu.wake_from_wfi());
+        assert!(cpu.is_waiting_for_interrupt());
+
+        // A locally enabled timer wakes the hart even with global MIE off.
+        cpu.csr_mut().mie = csr::MIP_MTIP;
+        cpu.csr_mut().mip = csr::MIP_MTIP;
+        assert!(cpu.wake_from_wfi());
+        assert!(!cpu.is_waiting_for_interrupt());
+
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.reg(1), 1);
+    }
+
+    #[test]
+    fn test_exec_stops_at_wfi_boundary() {
+        let mut cpu = cpu_with(&[
+            0x1050_0073, // wfi
+            0x0010_0093, // addi x1, x0, 1
+        ]);
+        let ran = cpu.exec(10).unwrap();
+        assert_eq!(ran, 1);
+        assert_eq!(cpu.reg(1), 0);
+        assert!(cpu.is_waiting_for_interrupt());
+
+        // A direct exec resumes past WFI (WFI may be a NOP for such callers).
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.reg(1), 1);
+    }
+
+    #[test]
+    fn test_idle_time_advances_time_not_instret() {
+        let mut cpu = cpu_with(&[0x1050_0073]); // wfi
+        cpu.exec(1).unwrap();
+        let retired = cpu.insn_count();
+        let before = cpu.time();
+        assert_eq!(before, retired);
+        assert_eq!(cpu.csr().minstret, retired);
+
+        cpu.advance_idle_time(1_000);
+        assert_eq!(cpu.time(), before + 1_000);
+        assert_eq!(cpu.insn_count(), retired);
+        assert_eq!(cpu.csr().minstret, retired);
+    }
+
+    #[test]
+    fn test_sstc_deadline_advances_while_idle() {
+        let mut cpu = cpu_with(&[0x1050_0073]); // wfi
+        cpu.exec(1).unwrap();
+        let deadline = cpu.time() + 500;
+        cpu.csr_mut().stimecmp = deadline;
+        cpu.csr_mut().sstc_active = true;
+        cpu.csr_mut().mie = csr::MIP_STIP;
+
+        assert!(!cpu.wake_from_wfi());
+        cpu.advance_idle_time(500);
+        assert!(cpu.wake_from_wfi());
+        assert_ne!(cpu.csr().mip & csr::MIP_STIP, 0);
+    }
+
+    #[test]
+    fn test_wfi_traps_when_tw_set() {
+        let mut cpu = cpu_with(&[0x1050_0073]); // wfi
+        cpu.csr_mut().pmpaddr[0] = pmp::PMPADDR_MASK;
+        cpu.csr_mut().pmpcfg[0] = 0x1F; // NAPOT | R | W | X
+        cpu.csr_mut().mtvec = 0x8000_0100;
+        cpu.csr_mut().mstatus |= csr::MSTATUS_TW;
+        cpu.set_priv_mode(csr::PRV_S);
+
+        cpu.exec(1).unwrap();
+        assert!(!cpu.is_waiting_for_interrupt());
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mepc, 0x8000_0000);
+        assert_eq!(cpu.pc(), 0x8000_0100);
     }
 }

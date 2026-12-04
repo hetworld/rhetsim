@@ -19,6 +19,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
+      # libslirp-sys panics in its build script when pkg-config cannot find
+      # slirp; GitHub-hosted runners do not install the development package.
+      - name: Install libslirp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libslirp-dev libglib2.0-dev pkg-config
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -29,4 +37,19 @@ jobs:
         run: cargo build --workspace
 
       - name: Test
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee /tmp/cargo-test.log
+
+      - name: Test failure summary
+        if: failure()
+        run: |
+          {
+            echo "### Cargo test failures"
+            echo '```'
+            grep -E "^(failures:|test .* FAILED|thread .* panicked|assertion|error\[|error:)" \
+              -A4 /tmp/cargo-test.log | head -160 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^(failures:|test .* FAILED|thread .* panicked|assertion|  left:| right:)" \
+            /tmp/cargo-test.log | head -12 | sed 's/^/::error::/' || true

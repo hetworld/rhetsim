@@ -5,8 +5,12 @@ pub mod sm;
 pub mod vram_ctrl;
 
 use crate::cmd_proc::GpgpuCtrl;
+pub use crate::cmd_proc::GpgpuTiming;
 use crate::vram_ctrl::GpgpuVram;
 use rhetsim_core::backend::execution::ExecutionBackend;
+use rhetsim_core::backend::transaction::{
+    Completion, Request, RequestOp, TransactionEngine, TransactionId,
+};
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::Arc;
@@ -28,6 +32,22 @@ impl Gpgpu {
         }
     }
 
+    /// Create a GPGPU with an analytical timing model.
+    pub fn with_timing(id: &str, vram_size: usize, timing: GpgpuTiming) -> Self {
+        let vram = Arc::new(GpgpuVram::new(vram_size));
+        let ctrl = Arc::new(GpgpuCtrl::with_timing(Arc::clone(&vram), Some(timing)));
+        Self {
+            id: UnitId::new(id),
+            ctrl,
+            vram,
+        }
+    }
+
+    /// The analytical timing model, if configured.
+    pub fn timing(&self) -> Option<GpgpuTiming> {
+        self.ctrl.timing()
+    }
+
     pub fn ctrl(&self) -> &GpgpuCtrl {
         &self.ctrl
     }
@@ -41,6 +61,54 @@ impl Gpgpu {
     pub fn vram_arc(&self) -> Arc<GpgpuVram> {
         Arc::clone(&self.vram)
     }
+
+    /// Submit a kernel and return its completion.
+    pub fn submit_kernel(
+        &self,
+        entry: u64,
+        grid: [u32; 3],
+        block: [u32; 3],
+    ) -> OmniResult<Completion> {
+        self.ctrl.submit(Request::new(RequestOp::Kernel {
+            entry,
+            grid,
+            block,
+            args: 0,
+        }))
+    }
+
+    /// Submit a kernel and return its transaction id for later polling.
+    pub fn submit_kernel_async(
+        &self,
+        entry: u64,
+        grid: [u32; 3],
+        block: [u32; 3],
+    ) -> OmniResult<TransactionId> {
+        self.ctrl.submit_async(Request::new(RequestOp::Kernel {
+            entry,
+            grid,
+            block,
+            args: 0,
+        }))
+    }
+}
+
+impl TransactionEngine for Gpgpu {
+    fn submit(&self, request: Request) -> OmniResult<Completion> {
+        self.ctrl.submit(request)
+    }
+
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId> {
+        self.ctrl.submit_async(request)
+    }
+
+    fn poll_completion(&self) -> Option<Completion> {
+        self.ctrl.poll_completion()
+    }
+
+    fn pending(&self) -> usize {
+        self.ctrl.pending()
+    }
 }
 
 impl Unit for Gpgpu {
@@ -51,10 +119,14 @@ impl Unit for Gpgpu {
         "gpgpu"
     }
     fn caps(&self) -> UnitCaps {
-        UnitCaps::EXECUTABLE | UnitCaps::ADDRESSABLE
+        UnitCaps::EXECUTABLE | UnitCaps::ADDRESSABLE | UnitCaps::TRANSACTIONAL
     }
 
     fn execution_backend(&mut self) -> Option<&mut dyn ExecutionBackend> {
+        Some(self)
+    }
+
+    fn as_transaction_engine(&self) -> Option<&dyn TransactionEngine> {
         Some(self)
     }
 
@@ -90,7 +162,7 @@ pub fn register() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rhetsim_core::mem::{MemAccessSize, MemTarget};
+    use rhetsim_core::mem::{MemAccessSize, MemTarget, MemoryTiming};
 
     #[test]
     fn test_gpgpu_vram_read_write() {
@@ -222,6 +294,108 @@ mod tests {
         for (i, &exp) in expected.iter().enumerate() {
             let val = gpu.vram().read_u32(0x6000 + (i as u64) * 4).unwrap();
             assert_eq!(val, exp, "mismatch at index {i}");
+        }
+    }
+
+    #[test]
+    fn test_submit_kernel_completion_matches_async() {
+        let gpu = Gpgpu::new("gpu0", 0x10000);
+
+        // Kernel: result[global_tid] = global_tid
+        let kernel: Vec<u32> = vec![
+            0x02C580B3, // MUL  x1, x11, x12
+            0x00A080B3, // ADD  x1, x1, x10
+            0x00209113, // SLLI x2, x1, 2
+            0x000082B7, // LUI  x5, 0x8
+            0x002282B3, // ADD  x5, x5, x2
+            0x0012A023, // SW   x1, 0(x5)
+            0x00000073, // ECALL
+        ];
+        for (i, &insn) in kernel.iter().enumerate() {
+            gpu.vram().write_u32((i * 4) as u64, insn).unwrap();
+        }
+
+        let sync = gpu
+            .submit_kernel(0, [2, 1, 1], [4, 1, 1])
+            .expect("sync kernel");
+        assert!(sync.is_ok());
+        assert!(sync.work_units > 0);
+        assert_eq!(sync.duration_ns, sync.work_units);
+        assert_eq!(sync.time_ns, sync.work_units);
+
+        for gtid in 0u32..8 {
+            assert_eq!(
+                gpu.vram().read_u32(0x8000 + (gtid as u64) * 4).unwrap(),
+                gtid
+            );
+        }
+
+        let async_id = gpu
+            .submit_kernel_async(0, [2, 1, 1], [4, 1, 1])
+            .expect("async kernel");
+        let async_completion = gpu.poll_completion().expect("kernel completion");
+        assert_eq!(async_completion.id, async_id);
+        assert_eq!(async_completion.work_units, sync.work_units);
+        assert_eq!(async_completion.status, sync.status);
+        assert_eq!(gpu.pending(), 0);
+
+        for gtid in 0u32..8 {
+            assert_eq!(
+                gpu.vram().read_u32(0x8000 + (gtid as u64) * 4).unwrap(),
+                gtid
+            );
+        }
+    }
+
+    #[test]
+    fn test_gpgpu_analytical_timing_model() {
+        let kernel: [u32; 7] = [
+            0x02C580B3, // MUL  x1, x11, x12
+            0x00A080B3, // ADD  x1, x1, x10
+            0x00209113, // SLLI x2, x1, 2
+            0x000082B7, // LUI  x5, 0x8
+            0x002282B3, // ADD  x5, x5, x2
+            0x0012A023, // SW   x1, 0(x5)
+            0x00000073, // ECALL
+        ];
+
+        let slow_timing = GpgpuTiming {
+            clock_hz: 1_000_000_000,
+            sm_count: 2,
+            ipc_per_sm: 1,
+            memory: MemoryTiming::new(100, 10, 4),
+            overlap: true,
+        };
+        let fast_timing = GpgpuTiming {
+            memory: MemoryTiming::new(10, 100, 4),
+            ..slow_timing
+        };
+        let slow = Gpgpu::with_timing("gpu0", 0x10000, slow_timing);
+        let fast = Gpgpu::with_timing("gpu0", 0x10000, fast_timing);
+
+        for gpu in [&slow, &fast] {
+            for (i, &insn) in kernel.iter().enumerate() {
+                gpu.vram()
+                    .write_u32((i * 4) as u64, insn)
+                    .expect("load kernel");
+            }
+        }
+
+        let slow_completion = slow
+            .submit_kernel(0, [2, 1, 1], [4, 1, 1])
+            .expect("slow kernel");
+        let fast_completion = fast
+            .submit_kernel(0, [2, 1, 1], [4, 1, 1])
+            .expect("fast kernel");
+
+        assert_eq!(slow_completion.work_units, fast_completion.work_units);
+        assert!(slow_completion.duration_ns > fast_completion.duration_ns);
+        assert!(slow_completion.duration_ns >= slow_timing.memory.latency_ns);
+
+        for gtid in 0u32..8 {
+            let offset = 0x8000 + (gtid as u64) * 4;
+            assert_eq!(slow.vram().read_u32(offset).expect("slow result"), gtid);
+            assert_eq!(fast.vram().read_u32(offset).expect("fast result"), gtid);
         }
     }
 

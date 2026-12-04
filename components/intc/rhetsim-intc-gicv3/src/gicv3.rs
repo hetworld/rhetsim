@@ -17,7 +17,7 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::IrqSink;
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 const GICD_SIZE: u64 = 0x10000;
 const GICR_FRAME_SIZE: u64 = 0x20000; // RD_base + SGI_base, each 64 KiB
@@ -27,7 +27,7 @@ pub struct Gicv3 {
     base: u64,
     num_cpus: usize,
     num_spis: usize,
-    gicd: RwLock<Gicd>,
+    gicd: Arc<RwLock<Gicd>>,
     gicrs: Vec<Gicr>,
     giccs: RwLock<Vec<Gicc>>,
 }
@@ -42,7 +42,7 @@ impl Gicv3 {
             base,
             num_cpus,
             num_spis,
-            gicd: RwLock::new(Gicd::new(num_spis)),
+            gicd: Arc::new(RwLock::new(Gicd::new(num_spis))),
             gicrs,
             giccs: RwLock::new(giccs),
         }
@@ -194,6 +194,10 @@ impl Unit for Gicv3 {
         Some(self)
     }
 
+    fn as_irq_sink(&self) -> Option<Arc<dyn IrqSink>> {
+        Some(Arc::new(self.sink_handle()))
+    }
+
     fn reset(&mut self) -> OmniResult<()> {
         self.gicd
             .write()
@@ -279,7 +283,36 @@ impl MemTarget for Gicv3 {
     }
 }
 
+impl Gicv3 {
+    fn sink_handle(&self) -> GicSink {
+        GicSink {
+            gicd: Arc::clone(&self.gicd),
+            num_spis: self.num_spis,
+        }
+    }
+}
+
 impl IrqSink for Gicv3 {
+    fn raise(&self, irq_num: u32) -> OmniResult<()> {
+        self.sink_handle().raise(irq_num)
+    }
+
+    fn lower(&self, irq_num: u32) -> OmniResult<()> {
+        self.sink_handle().lower(irq_num)
+    }
+
+    fn irq_count(&self) -> u32 {
+        self.num_spis as u32
+    }
+}
+
+/// 与 GICv3 共享 distributor 状态的 sink 句柄。
+struct GicSink {
+    gicd: Arc<RwLock<Gicd>>,
+    num_spis: usize,
+}
+
+impl IrqSink for GicSink {
     fn raise(&self, irq_num: u32) -> OmniResult<()> {
         let intid = irq_num as usize;
         if intid < 32 {

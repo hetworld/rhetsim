@@ -1,26 +1,53 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
 mod logging;
+mod mttcg;
+mod quick;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+#[cfg(target_arch = "x86_64")]
+mod x86_manifest;
 
+use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
+use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::bus::sync_bus::SyncBus;
+use rhetsim_core::checker::{Checker, CheckerMode, MemChecker};
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
-use rhetsim_core::irq::{IrqLine, IrqSink};
-use rhetsim_core::mem::{MemAttrs, MemTarget};
+use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
+use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget, MemoryTiming};
 use rhetsim_core::unit::{Unit, UnitCaps};
 use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
-use rhetsim_intc_clint::ClintLine;
+use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
+use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
+use rhetsim_manifest::{ComponentDesc, ComponentRegistry, FidelityRequest, Realizer, UnitBuildCtx};
+use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
 use rhetsim_runtime::scheduler::Scheduler;
-use std::collections::HashMap;
+use rhetsim_virtio::{NullKicker, VirtioBackend, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
+use rhetsim_virtio_blk::VirtioBlk;
+use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// QEMU virt maps UART0 to PLIC source 10.
 const UART_PLIC_IRQ: u32 = 10;
+/// CLINT timebase of the reference platforms (DTB `timebase-frequency`).
+const TIMEBASE_HZ: u64 = 10_000_000;
+/// Interactive idle advances virtual time in 10 ms slices for input latency.
+const IDLE_SLICE_TICKS: u64 = TIMEBASE_HZ / 100;
+/// Batch idle jumps at most this much virtual time per iteration.
+const IDLE_BATCH_JUMP: u64 = TIMEBASE_HZ;
+/// Timer deadlines further out than one hour are treated as "no timer".
+const IDLE_HORIZON_TICKS: u64 = 3600 * TIMEBASE_HZ;
+/// Safety bound on consecutive capped batch fast-forwards.
+const IDLE_BATCH_ROUNDS: u64 = 10_000;
 /// Marker printed by the initramfs /init.
 const INIT_OK_MARKER: &[u8] = b"RHETSIM_INIT_OK";
 use goblin::elf::program_header::PT_LOAD;
@@ -95,6 +122,140 @@ fn load_elf(
     }
 }
 
+fn print_usage() {
+    eprintln!("Usage:");
+    eprintln!("  rhetsim-cli <manifest.toml> [options]       Manifest / topology mode");
+    eprintln!("  rhetsim-cli -machine virt -cpu rv64imac ... Quick mode (QEMU-style)");
+    eprintln!();
+    eprintln!("Manifest options:");
+    eprintln!("  --time <ns>     Simulation duration in nanoseconds (default: 10000)");
+    eprintln!("  --quantum <ns>  Scheduler quantum in nanoseconds (default: 1000000)");
+    eprintln!("  --steps <n>     Max instruction steps for boot mode (default: 100000000)");
+    eprintln!(
+        "  --max-reboots <n>  Reboot the guest up to N times on a SiFive test reset (default: 0)"
+    );
+    eprintln!("  --firmware <path>  Override firmware binary path");
+    eprintln!("  --kernel <path>    Override kernel image path");
+    eprintln!("  --initrd <path>    Override initrd/initramfs path");
+    eprintln!("  --initrd-addr <addr>  Override initrd load address");
+    eprintln!("  --dtb <path>       Override device tree blob path");
+    eprintln!("  --flatten          Print the resolved flat manifest and exit");
+    eprintln!("  --manifest-out <path>  Write the flattened manifest instead of printing it");
+    eprintln!("  --virtio-net       Attach a virtio-mmio NIC (default backend: user)");
+    eprintln!(
+        "  --net-backend <spec>  virtio-net backend: null, loopback, user (slirp), socket-*, tap[:NAME]"
+    );
+    eprintln!("  --pci-virtio-net    Attach a virtio-pci NIC behind a PCIe root port");
+    eprintln!(
+        "  --pci-net-backend <spec>  Backend for the PCIe NIC (default: --net-backend or user)"
+    );
+    eprintln!("  --pci-virtio-blk <disk>  Attach a virtio-pci disk, repeatable (raw/qcow2)");
+    eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
+    eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
+    eprintln!(
+        "  --log-level <level>  Simulator log level: error|warn|info|debug|trace (default: info)"
+    );
+    eprintln!("  --log-file <path>    Write simulator logs to file (default: stderr)");
+    eprintln!("  --trace <items>      Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all");
+    eprintln!("  --trace-file <path>  Write execution trace to file (default: stderr)");
+    eprintln!("  --no-jit             Disable the JIT (interpreter only; useful for debugging)");
+    eprintln!("  --mttcg              Enable MTTCG (free-running hart threads; boot path only)");
+    eprintln!(
+        "  --mttcg-mode <m>     MTTCG memory mode: safe|fast (default: fast on x86-64 with JIT)"
+    );
+    eprintln!("  --mttcg-slice <n>    Instructions per hart scheduling slice (default: 1024)");
+    eprintln!("  --mttcg-clock <mode> Virtual clock: div (default) or aggregate");
+    eprintln!();
+    eprintln!("Quick mode:");
+    eprintln!("  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)");
+    eprintln!("  -machine x86-kvm       x86 KVM quick mode (real-mode flat payload)");
+    eprintln!("  -cpu <profile>       CPU profile (default: from -machine)");
+    eprintln!("  -m <size>            Memory size (64M, 128M, 1G; default: 64M)");
+    eprintln!("  -smp <n>[,sockets=<n>]  Number of harts (default: 2); sockets adds a cpu-map");
+    eprintln!("  -bios <path>         Firmware image (alias: -firmware)");
+    eprintln!("  -kernel <path>       Kernel image");
+    eprintln!("  -initrd <path>       Initrd image");
+    eprintln!("  -dtb <path>          External DTB (default: generated)");
+    eprintln!("  -append <args>       Kernel command line");
+    eprintln!("  -nographic           Non-interactive UART output");
+    eprintln!("  --dtb-out <path>     Write the generated DTB");
+    eprintln!("  --print-manifest     Print the flat manifest and exit");
+    eprintln!("  --print-dtb          Print the generated DTS and exit");
+    eprintln!("  --list-units         List available unit kinds and exit");
+    eprintln!(
+        "  --fidelity <name>    Model fidelity: fast|balanced|accurate (or a level name; manifest mode)"
+    );
+    eprintln!("  --checker <mode>     Access checker: off|warn|fail (manifest mode)");
+    eprintln!();
+    eprintln!("x86 KVM quick mode (-machine x86-kvm):");
+    eprintln!("  -kernel <path>       Flat payload or Linux bzImage (required)");
+    eprintln!("  -initrd <path>       Initrd for bzImage boot");
+    eprintln!("  -append <args>       Kernel command line for bzImage boot");
+    eprintln!("  -m <size>            Guest memory (default: 64M flat, 512M bzImage)");
+    eprintln!("  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)");
+    eprintln!("  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)");
+    eprintln!("  --max-reboots <n>    Reboot the guest up to N times on ACPI reset (default: 0)");
+    eprintln!("  --virtio-blk <path>  Attach a virtio-blk disk, repeatable (raw/qcow2; qcow2 -> <path>.cow)");
+    eprintln!("  --virtio-console     Attach a virtio-console device (hvc0, stdin/stdout)");
+    eprintln!("  --virtio-rng         Attach a virtio-rng device (/dev/hwrng)");
+    eprintln!("  --virtio-net         Attach a virtio-net NIC");
+    eprintln!(
+        "  --riscv-soc          Attach the heterogeneous PCIe endpoint with a 4-hart RISC-V SoC"
+    );
+    eprintln!(
+        "  --riscv-soc-firmware <path>  Bare-metal inner SoC firmware (default: $RHETSIM_RISCV_SOC_FIRMWARE)"
+    );
+    eprintln!(
+        "  --inner-os <dir>     Boot OpenSBI/Linux inside the SoC (fw_jump.bin, Image, inner.dtb, initramfs.cpio)"
+    );
+    eprintln!("  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)");
+    eprintln!("  --inner-uart-input <fifo>  Feed host keyboard bytes to the inner SoC UART");
+    eprintln!("  --riscv-soc-virtio-blk  Attach endpoint virtio-blk function backed by SoC SRAM");
+    eprintln!("  --riscv-soc-iommu    Attach virtio-iommu + ACPI VIOT and translate endpoint DMA");
+    eprintln!("  --riscv-soc-vdpa     Give the endpoint to the host vDPA subsystem");
+    eprintln!("                       (implies --riscv-soc-virtio-inner and --riscv-soc-iommu)");
+    eprintln!("  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),");
+    eprintln!(
+        "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]"
+    );
+    eprintln!("  --mode <mode>        Flat payload mode: real16 (default), protected32, long64");
+    eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
+    eprintln!("  --entry <hex>        Entry address (default: load address)");
+    eprintln!("  --stack <hex>        Real-mode stack pointer (default: 0x8000)");
+    eprintln!("  --max-exits <n>      KVM exit guard (default: 1000000)");
+    eprintln!("  --uart-log <path>    Write COM1 output to file instead of stdout");
+    eprintln!();
+    eprintln!("x86 manifest units (kind = \"rhetsim-cpu-x86\", backend = \"kvm\"):");
+    eprintln!("  config.payload       Flat image or Linux bzImage (alias: config.kernel)");
+    eprintln!("  config.firmware      Firmware flash image (OVMF.fd) at the 4 GiB reset vector");
+    eprintln!("  config.max_exits     KVM exit guard (0 disables it; default: 1000000)");
+    eprintln!("  --max-reboots <n>    Rebuild the platform on guest ACPI reset (default: 0)");
+    eprintln!("  config.vcpus         vCPUs for bzImage/firmware boot (1-64, default: 1)");
+    eprintln!("  config.initrd        Initrd path for bzImage boot");
+    eprintln!("  config.cmdline       Kernel command line (alias: config.append)");
+    eprintln!("  config.acpi          Install ACPI tables (default: on for bzImage)");
+    eprintln!("  config.virtio_blk    Disk image(s) for virtio-blk: string or array (alias: disk)");
+    eprintln!("  config.virtio_console  Attach a virtio-console device (hvc0, stdin/stdout)");
+    eprintln!("  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)");
+    eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
+    eprintln!("  config.riscv_soc     Attach the heterogeneous PCIe RISC-V SoC endpoint");
+    eprintln!("  config.riscv_soc_firmware  Bare-metal endpoint firmware path");
+    eprintln!("  config.riscv_soc_inner_os      Boot an OpenSBI/Linux bundle inside the SoC");
+    eprintln!("  config.riscv_soc_inner_uart_log  Inner SoC UART log path (default: stdout)");
+    eprintln!("  config.riscv_soc_inner_uart_input  FIFO for keyboard input to the inner UART");
+    eprintln!("  config.riscv_soc_virtio_blk    Attach the endpoint virtio-blk function");
+    eprintln!("  config.riscv_soc_virtio_inner  Backend virtio-blk with the inner Linux service");
+    eprintln!("  config.riscv_soc_iommu  Attach virtio-iommu + ACPI VIOT for endpoint DMA");
+    eprintln!(
+        "  config.riscv_soc_vdpa  Give the endpoint to vp-vdpa/virtio_vdpa (implies inner+iommu)"
+    );
+    eprintln!(
+        "  config.net_backend   virtio-net backend (null, loopback, user, socket-*, tap[:NAME])"
+    );
+    eprintln!("  config.console       Mirror COM1 to stdout (default: on)");
+    eprintln!("  bzImage manifests default to --time 10000000000 --quantum 100000000");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let diag = match logging::init(&args) {
@@ -106,35 +267,39 @@ fn main() {
     };
 
     if args.len() < 2 {
-        eprintln!("Usage: rhetsim-cli <manifest.toml> [options]");
-        eprintln!("Options:");
-        eprintln!("  --time <ns>     Simulation duration in nanoseconds (default: 10000)");
-        eprintln!("  --quantum <ns>  Scheduler quantum in nanoseconds (default: 1000000)");
-        eprintln!("  --steps <n>     Max instruction steps for boot mode (default: 100000000)");
-        eprintln!("  --firmware <path>  Override firmware binary path");
-        eprintln!("  --kernel <path>    Override kernel image path");
-        eprintln!("  --initrd <path>    Override initrd/initramfs path");
-        eprintln!("  --initrd-addr <addr>  Override initrd load address");
-        eprintln!("  --dtb <path>       Override device tree blob path");
-        eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
-        eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
-        eprintln!("  --log-level <level>  Simulator log level: error|warn|info|debug|trace (default: info)");
-        eprintln!("  --log-file <path>    Write simulator logs to file (default: stderr)");
-        eprintln!("  --trace <items>      Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all");
-        eprintln!("  --trace-file <path>  Write execution trace to file (default: stderr)");
-        eprintln!(
-            "  --no-jit             Disable the JIT (interpreter only; useful for debugging)"
-        );
-        eprintln!("  --list-units    List available unit kinds and exit");
+        print_usage();
         std::process::exit(1);
     }
 
     if args.iter().any(|a| a == "--list-units") {
+        let registry = component_registry();
         println!("Available unit kinds:");
-        for kind in KNOWN_KINDS {
-            println!("  {kind}");
+        for kind in registry.known_kinds() {
+            let levels = registry
+                .describe(kind)
+                .map(|desc| {
+                    desc.fidelity
+                        .iter()
+                        .map(|level| level.name())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            println!("  {kind}  [{levels}]");
         }
         return;
+    }
+
+    match args[1].as_str() {
+        "--help" | "-h" => {
+            print_usage();
+            return;
+        }
+        flag if quick::is_quick_flag(flag) => {
+            quick::run(&args, &diag);
+            return;
+        }
+        _ => {}
     }
 
     let manifest_path = Path::new(&args[1]);
@@ -147,6 +312,61 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let checker_mode = match parse_str_opt(&args, "--checker") {
+        Some(raw) => match parse_checker(&raw) {
+            Some(mode) => mode,
+            None => {
+                error!(
+                    target: "cli",
+                    "unknown checker mode '{raw}' (expected off, warn or fail)"
+                );
+                std::process::exit(2);
+            }
+        },
+        None => CheckerMode::Off,
+    };
+
+    let mut manifest = manifest;
+    if let Some(raw) = parse_str_opt(&args, "--fidelity") {
+        let Some(request) = parse_fidelity(&raw) else {
+            error!(
+                target: "cli",
+                "unknown fidelity '{raw}' (expected fast, balanced, accurate or a level name)"
+            );
+            std::process::exit(2);
+        };
+        for unit in &mut manifest.units {
+            unit.fidelity = Some(request);
+        }
+        for template in &mut manifest.templates {
+            template.fidelity = Some(request);
+        }
+    }
+
+    // A layered machine resolves to the flat manifest the rest of the
+    // simulator consumes. `--flatten` exposes that result for tooling and
+    // for instances that stage a single flat file.
+    if args.iter().any(|arg| arg == "--flatten")
+        || args.iter().any(|arg| arg.starts_with("--manifest-out"))
+    {
+        let text = match rhetsim_manifest::loader::to_toml(&manifest) {
+            Ok(text) => text,
+            Err(e) => {
+                error!(target: "cli", "Error flattening manifest: {e}");
+                std::process::exit(1);
+            }
+        };
+        match parse_str_all(&args, "--manifest-out").into_iter().next() {
+            Some(path) => {
+                if let Err(e) = std::fs::write(&path, text) {
+                    error!(target: "cli", "Error writing {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+            None => print!("{text}"),
+        }
+        return;
+    }
 
     info!(target: "platform", "Platform: {}", manifest.name);
     info!(target: "platform", "Units:    {}", manifest.units.len());
@@ -171,52 +391,638 @@ fn main() {
         return;
     }
 
-    let run_time = parse_opt(&args, "--time", 10_000u64);
-    let quantum = parse_opt(&args, "--quantum", 1_000_000u64);
-
-    let exec_units = match build_platform(&manifest) {
-        Ok(r) => r,
-        Err(e) => {
-            error!(target: "cli", "Error building platform: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    if exec_units.is_empty() {
-        info!(target: "sched", "No executable units found. Nothing to simulate.");
-        return;
-    }
-
-    let mut scheduler = Scheduler::new(quantum);
-    for (id, kind, unit_arc) in &exec_units {
-        scheduler.add_unit(Arc::clone(unit_arc));
-        info!(target: "sched", "  [exec] {id} ({kind})");
-    }
-
-    info!(
-        target: "sched",
-        "Running simulation for {} ns (quantum={}ns, {} executable units)",
-        run_time,
-        quantum,
-        exec_units.len()
+    // A bzImage boot needs seconds of guest time, unlike flat payloads.
+    #[cfg(target_arch = "x86_64")]
+    let bzimage_manifest = crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir);
+    #[cfg(not(target_arch = "x86_64"))]
+    let bzimage_manifest = false;
+    let run_time = parse_opt(
+        &args,
+        "--time",
+        if bzimage_manifest {
+            10_000_000_000
+        } else {
+            10_000
+        },
+    );
+    let quantum = parse_opt(
+        &args,
+        "--quantum",
+        if bzimage_manifest {
+            100_000_000
+        } else {
+            1_000_000
+        },
     );
 
-    match scheduler.run_default(run_time) {
-        Ok(stats) => {
-            info!(target: "sched", "Simulation complete:");
-            info!(target: "sched", "  Quanta executed: {}", stats.quanta_executed);
-            info!(target: "sched", "  Total ns elapsed: {}", stats.total_ns_elapsed);
+    let max_reboots = parse_opt(&args, "--max-reboots", 0);
+    let mut reboots = 0u64;
+    loop {
+        let built = match build_platform(&manifest, manifest_dir, checker_mode) {
+            Ok(r) => r,
+            Err(e) => {
+                error!(target: "cli", "Error building platform: {e}");
+                std::process::exit(1);
+            }
+        };
+        let exec_units = built.exec_units;
+
+        if exec_units.is_empty() {
+            info!(target: "sched", "No executable units found. Nothing to simulate.");
+            return;
         }
-        Err(e) => {
-            error!(target: "sched", "Simulation error: {e}");
-            std::process::exit(1);
+
+        let mut scheduler = Scheduler::new(quantum);
+        for unit_arc in &built.units {
+            scheduler.add_unit(Arc::clone(unit_arc));
         }
+        for bus in built.sync_buses {
+            scheduler.attach_sync_bus(bus);
+        }
+        for (id, kind, _) in &exec_units {
+            info!(target: "sched", "  [exec] {id} ({kind})");
+        }
+
+        info!(
+            target: "sched",
+            "Running simulation for {} ns (quantum={}ns, {} executable units)",
+            run_time,
+            quantum,
+            exec_units.len()
+        );
+
+        match scheduler.run_default(run_time) {
+            Ok(stats) => {
+                info!(target: "sched", "Simulation complete:");
+                info!(target: "sched", "  Quanta executed: {}", stats.quanta_executed);
+                info!(target: "sched", "  Total ns elapsed: {}", stats.total_ns_elapsed);
+                report_checker(built.checker.as_ref());
+            }
+            Err(e) => {
+                report_checker(built.checker.as_ref());
+                error!(target: "sched", "Simulation error: {e}");
+                std::process::exit(1);
+            }
+        }
+
+        let reset = exec_units.iter().any(|(_, _, unit)| {
+            unit.lock()
+                .map(|unit| unit.reset_requested())
+                .unwrap_or(false)
+        });
+        if !reset {
+            break;
+        }
+        if reboots >= max_reboots {
+            warn!(
+                target: "sched",
+                "guest reset requested but --max-reboots ({max_reboots}) is exhausted"
+            );
+            break;
+        }
+        reboots += 1;
+        info!(
+            target: "sched",
+            "guest reset: rebooting ({reboots}/{max_reboots})"
+        );
+        drop(scheduler);
     }
 }
 
 // ── Boot path: firmware + kernel direct execution ─────────────
 
-fn boot_riscv_linux(
+enum IdleOutcome {
+    /// At least one parked hart woke on a pending interrupt.
+    Woke,
+    /// Virtual time advanced but the next deadline is still ahead.
+    Continue,
+    /// No enabled wake source exists; WFI must behave as a NOP.
+    NoSource,
+}
+
+/// Earliest enabled timer deadline across the parked harts. `Some(0)` means a
+/// timer is already due; deadlines beyond [`IDLE_HORIZON_TICKS`] are ignored.
+fn next_idle_delta(clint: &Clint, cpus: &[rhetsim_cpu_riscv::RiscvCpu]) -> Option<u64> {
+    let mtime = clint.mtime();
+    let mut best: Option<u64> = None;
+    for (hart, cpu) in cpus.iter().enumerate() {
+        if cpu.is_halted() {
+            continue;
+        }
+        let mie = cpu.csr().mie;
+        if mie & csr::MIP_MTIP != 0 {
+            let deadline = clint.mtimecmp(hart);
+            if deadline <= mtime {
+                return Some(0);
+            }
+            let delta = deadline - mtime;
+            if delta <= IDLE_HORIZON_TICKS {
+                best = Some(best.map_or(delta, |b| b.min(delta)));
+            }
+        }
+        if cpu.csr().sstc_active && mie & csr::MIP_STIP != 0 {
+            let now = cpu.time();
+            let deadline = cpu.csr().stimecmp;
+            if deadline <= now {
+                return Some(0);
+            }
+            let delta = deadline - now;
+            if delta <= IDLE_HORIZON_TICKS {
+                best = Some(best.map_or(delta, |b| b.min(delta)));
+            }
+        }
+    }
+    best
+}
+
+/// Advance virtual time while every non-halted hart is parked in WFI.
+///
+/// Batch runs jump straight to the next timer deadline (or a capped slice).
+/// Interactive runs pace the jump to real time in 10 ms slices and sleep
+/// between them, so the host stops spinning while the guest idles and typed
+/// input is still polled regularly.
+fn idle_wait(
+    clint: &Clint,
+    cpus: &mut [rhetsim_cpu_riscv::RiscvCpu],
+    interactive: bool,
+) -> IdleOutcome {
+    if cpus
+        .iter_mut()
+        .any(|cpu| !cpu.is_halted() && cpu.wake_from_wfi())
+    {
+        return IdleOutcome::Woke;
+    }
+
+    let delta = next_idle_delta(clint, cpus);
+    let advance = match delta {
+        Some(delta) if delta > 0 => delta.min(if interactive {
+            IDLE_SLICE_TICKS
+        } else {
+            IDLE_BATCH_JUMP
+        }),
+        // No timer: keep the guest clock and input polling moving.
+        None if interactive => IDLE_SLICE_TICKS,
+        _ => 0,
+    };
+
+    if advance > 0 {
+        if interactive {
+            let seconds = advance as f64 / TIMEBASE_HZ as f64;
+            std::thread::sleep(Duration::from_secs_f64(seconds));
+        }
+        clint.tick(advance);
+        for cpu in cpus.iter_mut() {
+            if !cpu.is_halted() {
+                cpu.advance_idle_time(advance);
+            }
+        }
+        if cpus
+            .iter_mut()
+            .any(|cpu| !cpu.is_halted() && cpu.wake_from_wfi())
+        {
+            return IdleOutcome::Woke;
+        }
+    }
+
+    match delta {
+        Some(delta) if delta > advance => IdleOutcome::Continue,
+        None if interactive => IdleOutcome::Continue,
+        _ => IdleOutcome::NoSource,
+    }
+}
+
+/// First virtio-mmio window and PLIC source used by `--virtio-blk`.
+const VIRTIO_MMIO_FIRST_BASE: u64 = 0x1000_1000;
+/// UART0 occupies PLIC source 10; virtio-mmio devices start at source 1.
+const VIRTIO_MMIO_FIRST_IRQ: u32 = 1;
+/// Fixed MAC for the RISC-V virtio-net NIC (QEMU's 52:54:00 prefix).
+const VIRTIO_NET_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+/// MAC for the optional virtio-pci NIC.
+const VIRTIO_PCI_NET_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+
+/// QEMU-virt PCIe host bridge layout: ECAM at 0x3000_0000 (16 buses) and a
+/// 1 GiB 32-bit memory window at 0x4000_0000.
+const PCI_ECAM_BASE: u64 = 0x3000_0000;
+const PCI_ECAM_SIZE: u64 = 0x0100_0000;
+const PCI_MMIO_BASE: u64 = 0x4000_0000;
+const PCI_MMIO_SIZE: u64 = 0x4000_0000;
+/// First PLIC source used for the root ports' INTA#..INTD# lines. Each used
+/// root port reserves four consecutive sources.
+const PCI_INTX_IRQ_BASE: u32 = 32;
+const PCI_INTX_LINES_PER_PORT: u32 = 4;
+/// Root ports are 00:04.0, 00:08.0, ... as created by `PciHost::next_bdf`.
+const PCI_ROOT_PORT_FIRST_DEV: u32 = 4;
+const PCI_ROOT_PORT_STRIDE: u32 = 4;
+/// PCIe functions attached to the host bridge.
+enum PciDeviceSpec {
+    Blk { disk: String },
+    Net { kind: NetBackendKind },
+}
+
+/// Device-tree description of the QEMU-virt PCIe host bridge.
+#[derive(Clone, Copy)]
+struct PciDtSpec {
+    ecam_base: u64,
+    ecam_size: u64,
+    mmio_base: u64,
+    mmio_size: u64,
+    /// Number of used root ports; one function per port.
+    devices: u32,
+}
+
+impl PciDtSpec {
+    fn qemu_virt(devices: u32) -> Self {
+        Self {
+            ecam_base: PCI_ECAM_BASE,
+            ecam_size: PCI_ECAM_SIZE,
+            mmio_base: PCI_MMIO_BASE,
+            mmio_size: PCI_MMIO_SIZE,
+            devices,
+        }
+    }
+}
+
+fn mem_access_bytes(size: MemAccessSize) -> OmniResult<usize> {
+    match size {
+        MemAccessSize::U8 => Ok(1),
+        MemAccessSize::U16 => Ok(2),
+        MemAccessSize::U32 => Ok(4),
+        MemAccessSize::U64 => Ok(8),
+        MemAccessSize::U128 => Err(OmniError::InvalidAccessSize(16)),
+    }
+}
+
+/// ECAM (MMCONFIG) window backed by the PCI host bridge.
+struct PciEcamTarget {
+    pci: Arc<Mutex<PciHost>>,
+    base: u64,
+    size: u64,
+}
+
+impl MemTarget for PciEcamTarget {
+    fn target_id(&self) -> u32 {
+        0
+    }
+
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
+        let len = mem_access_bytes(size)?;
+        let mut data = [0u8; 8];
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.ecam_read(addr, &mut data[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(u64::from_le_bytes(data))
+    }
+
+    fn write(&self, offset: u64, size: MemAccessSize, value: u64) -> OmniResult<()> {
+        let len = mem_access_bytes(size)?;
+        let bytes = value.to_le_bytes();
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.ecam_write(addr, &bytes[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(())
+    }
+}
+
+/// PCI memory window that routes BAR accesses to the attached functions.
+struct PciMmioTarget {
+    pci: Arc<Mutex<PciHost>>,
+    base: u64,
+    size: u64,
+}
+
+impl MemTarget for PciMmioTarget {
+    fn target_id(&self) -> u32 {
+        0
+    }
+
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
+        let len = mem_access_bytes(size)?;
+        let mut data = [0u8; 8];
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.mmio_read(addr, &mut data[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(u64::from_le_bytes(data))
+    }
+
+    fn write(&self, offset: u64, size: MemAccessSize, value: u64) -> OmniResult<()> {
+        let len = mem_access_bytes(size)?;
+        let bytes = value.to_le_bytes();
+        let addr = self.base + offset;
+        let mut pci = self.pci.lock().map_err(|_| PciHost::lock_error())?;
+        if !pci.mmio_write(addr, &bytes[..len]) {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(())
+    }
+}
+
+/// No MSI controller is described on the RISC-V platform, so the guest uses
+/// the root port's INTx line; MSI-X sends (if ever attempted) are dropped.
+struct NullMsiSender;
+
+impl MsiSender for NullMsiSender {
+    fn send_msi(&self, _desc: &MsiDesc) -> OmniResult<()> {
+        Ok(())
+    }
+}
+
+struct VirtioBlkSpec {
+    disk: String,
+    base: u64,
+    irq: u32,
+    size: u64,
+}
+
+/// Collect virtio-mmio block devices declared by manifest units.
+fn manifest_virtio_blk_specs(manifest: &Manifest, manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
+    let mut specs = Vec::new();
+    for unit in manifest
+        .units
+        .iter()
+        .filter(|unit| unit.kind == "rhetsim-io-virtio-blk")
+    {
+        let Some(disk) = unit.config.get("disk").and_then(|value| value.as_str()) else {
+            warn!(target: "platform", "virtio-blk unit '{}' has no disk path", unit.id);
+            continue;
+        };
+        let index = specs.len() as u64;
+        let base = unit
+            .config
+            .get("base")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(VIRTIO_MMIO_FIRST_BASE + index * VIRTIO_MMIO_SIZE);
+        let irq = unit
+            .config
+            .get("irq")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(u64::from(VIRTIO_MMIO_FIRST_IRQ) + index) as u32;
+        let size = unit
+            .config
+            .get("size")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(VIRTIO_MMIO_SIZE);
+        specs.push(VirtioBlkSpec {
+            disk: resolve_disk(disk, manifest_dir),
+            base,
+            irq,
+            size,
+        });
+    }
+    specs
+}
+
+/// Collect virtio-mmio block devices from `--virtio-blk` flags.
+fn cli_virtio_blk_specs(args: &[String], manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
+    parse_str_all(args, "--virtio-blk")
+        .iter()
+        .enumerate()
+        .map(|(index, disk)| VirtioBlkSpec {
+            disk: resolve_disk(disk, manifest_dir),
+            base: VIRTIO_MMIO_FIRST_BASE + index as u64 * VIRTIO_MMIO_SIZE,
+            irq: VIRTIO_MMIO_FIRST_IRQ + index as u32,
+            size: VIRTIO_MMIO_SIZE,
+        })
+        .collect()
+}
+
+fn resolve_disk(path: &str, manifest_dir: &Path) -> String {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.to_string_lossy().into_owned()
+    } else {
+        manifest_dir.join(path).to_string_lossy().into_owned()
+    }
+}
+
+/// Parse a decimal or `0x`-prefixed address argument.
+fn parse_addr(args: &[String], flag: &str, default: u64) -> u64 {
+    let Some(value) = parse_str_opt(args, flag) else {
+        return default;
+    };
+    let parsed = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .or_else(|| value.parse().ok());
+    match parsed {
+        Some(addr) => addr,
+        None => {
+            error!(target: "boot", "invalid address '{value}' for {flag}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Parse a `--memory` override for manifest-mode boots.
+fn memory_override_size(args: &[String]) -> Option<u64> {
+    let value = parse_str_opt(args, "--memory").or_else(|| parse_str_opt(args, "-m"))?;
+    match quick::parse_size(&value) {
+        Ok(size) if size > 0 => Some(size),
+        _ => {
+            error!(target: "boot", "invalid memory size '{value}'");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Patch `/chosen`, the memory size and virtio-mmio nodes into a DTB.
+fn patch_boot_dtb(
+    data: &[u8],
+    bootargs: Option<&str>,
+    initrd: Option<(u64, u64)>,
+    memory_size: Option<u64>,
+    virtio_nodes: &[(u64, u64, u32)],
+    pci: Option<&PciDtSpec>,
+) -> Result<Vec<u8>, String> {
+    let mut fdt = Fdt::parse(data).map_err(|error| error.to_string())?;
+    fdt.patch_chosen(&ChosenPatch {
+        bootargs: bootargs.map(str::to_string),
+        initrd,
+    })
+    .map_err(|error| error.to_string())?;
+    if let Some(size) = memory_size {
+        let node = find_node_with_device_type(&mut fdt.root, "memory")
+            .ok_or_else(|| "DTB has no memory node".to_string())?;
+        let base = node
+            .cells("reg")
+            .and_then(|cells| match cells.as_slice() {
+                [high, low, ..] => Some((u64::from(*high) << 32) | u64::from(*low)),
+                _ => None,
+            })
+            .ok_or_else(|| "memory node has no usable reg property".to_string())?;
+        node.set_property(Property::cells("reg", &address_size_cells(base, size)));
+    }
+    if !virtio_nodes.is_empty() {
+        let plic = plic_phandle(&fdt.root).ok_or_else(|| "DTB has no PLIC phandle".to_string())?;
+        let nodes: Vec<Node> = virtio_nodes
+            .iter()
+            .map(|(base, size, irq)| {
+                let mut node = Node::new(format!("virtio_mmio@{base:x}"));
+                node.set_property(Property::strings("compatible", &["virtio,mmio"]));
+                node.set_property(Property::cells("reg", &address_size_cells(*base, *size)));
+                node.set_property(Property::cells("interrupt-parent", &[plic]));
+                node.set_property(Property::cells("interrupts", &[*irq]));
+                node
+            })
+            .collect();
+        let parent = match fdt
+            .root
+            .children
+            .iter()
+            .position(|child| child.name == "soc")
+        {
+            Some(index) => &mut fdt.root.children[index],
+            None => &mut fdt.root,
+        };
+        for node in nodes {
+            // Generated DTBs already carry the nodes; only add missing ones.
+            if parent.child(&node.name).is_none() {
+                parent.add_child(node);
+            }
+        }
+    }
+    if let Some(pci) = pci {
+        let plic = plic_phandle(&fdt.root).ok_or_else(|| "DTB has no PLIC phandle".to_string())?;
+        let mut node = Node::new(format!("pci@{:x}", pci.ecam_base));
+        node.set_property(Property::strings("compatible", &["pci-host-ecam-generic"]));
+        node.set_property(Property::string("device_type", "pci"));
+        node.set_property(Property::cells("#address-cells", &[3]));
+        node.set_property(Property::cells("#size-cells", &[2]));
+        node.set_property(Property::cells("#interrupt-cells", &[1]));
+        node.set_property(Property::cells(
+            "reg",
+            &address_size_cells(pci.ecam_base, pci.ecam_size),
+        ));
+        let last_bus = (pci.ecam_size / 0x10_0000).saturating_sub(1) as u32;
+        node.set_property(Property::cells("bus-range", &[0, last_bus]));
+        // One 32-bit memory window mapped 1:1 into CPU physical space.
+        node.set_property(Property::cells(
+            "ranges",
+            &[
+                0x0200_0000,
+                (pci.mmio_base >> 32) as u32,
+                pci.mmio_base as u32,
+                (pci.mmio_base >> 32) as u32,
+                pci.mmio_base as u32,
+                (pci.mmio_size >> 32) as u32,
+                pci.mmio_size as u32,
+            ],
+        ));
+        node.set_property(Property::cells("interrupt-map-mask", &[0xffff, 0, 0, 7]));
+        let mut map = Vec::with_capacity(pci.devices as usize * 4 * 6);
+        for port in 0..pci.devices {
+            let devfn = (PCI_ROOT_PORT_FIRST_DEV + port * PCI_ROOT_PORT_STRIDE) << 11;
+            let irq_base = PCI_INTX_IRQ_BASE + port * PCI_INTX_LINES_PER_PORT;
+            for pin in 1..=4u32 {
+                map.extend_from_slice(&[devfn, 0, 0, pin, plic, irq_base + pin - 1]);
+            }
+        }
+        node.set_property(Property::cells("interrupt-map", &map));
+        if fdt.root.child(&node.name).is_none() {
+            fdt.root.add_child(node);
+        }
+    }
+    fdt.to_bytes().map_err(|error| error.to_string())
+}
+
+fn address_size_cells(base: u64, size: u64) -> Vec<u32> {
+    vec![
+        (base >> 32) as u32,
+        base as u32,
+        (size >> 32) as u32,
+        size as u32,
+    ]
+}
+
+fn find_node_with_device_type<'a>(node: &'a mut Node, kind: &str) -> Option<&'a mut Node> {
+    if node.string("device_type") == Some(kind) {
+        return Some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = find_node_with_device_type(child, kind) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn plic_phandle(node: &Node) -> Option<u32> {
+    let compatible = node.property("compatible")?;
+    let is_plic = compatible
+        .as_strings()
+        .is_some_and(|values| values.contains(&"riscv,plic0"))
+        || compatible.as_str() == Some("riscv,plic0");
+    if is_plic {
+        return node
+            .cells("phandle")
+            .and_then(|cells| cells.first().copied());
+    }
+    node.children.iter().find_map(plic_phandle)
+}
+
+/// [`GuestMem`] view over a DRAM unit for device DMA.
+struct DramGuestMem {
+    dram: Arc<rhetsim_mem_dram::Dram>,
+    base: u64,
+}
+
+impl DramGuestMem {
+    fn new(dram: Arc<rhetsim_mem_dram::Dram>, base: u64) -> Self {
+        Self { dram, base }
+    }
+
+    fn check(&self, addr: u64, len: usize) -> OmniResult<()> {
+        let end = addr
+            .checked_add(len as u64)
+            .ok_or(OmniError::AddressNotMapped(addr))?;
+        let limit = self
+            .base
+            .checked_add(self.dram.size())
+            .ok_or(OmniError::AddressNotMapped(addr))?;
+        if addr < self.base || end > limit {
+            return Err(OmniError::AddressNotMapped(addr));
+        }
+        Ok(())
+    }
+}
+
+impl GuestMem for DramGuestMem {
+    fn read_guest(&self, addr: u64, len: usize) -> OmniResult<Vec<u8>> {
+        self.check(addr, len)?;
+        let mut out = vec![0u8; len];
+        self.dram.read_bytes(addr - self.base, &mut out)?;
+        Ok(out)
+    }
+
+    fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
+        self.check(addr, data.len())?;
+        self.dram.write_bytes(addr - self.base, data)
+    }
+}
+
+pub(crate) fn boot_riscv_linux(
     manifest: &Manifest,
     manifest_dir: &Path,
     args: &[String],
@@ -225,6 +1031,13 @@ fn boot_riscv_linux(
     diag: &logging::Options,
 ) {
     let boot = &manifest.boot;
+    let mttcg = match mttcg::MttcgConfig::from_args(args) {
+        Ok(config) => config,
+        Err(err) => {
+            error!(target: "boot", "{err}");
+            std::process::exit(2);
+        }
+    };
 
     let fw_path = resolve_path(args, "--firmware", boot.firmware.as_deref(), manifest_dir);
     let kernel_path = resolve_path(args, "--kernel", boot.kernel.as_deref(), manifest_dir);
@@ -235,6 +1048,81 @@ fn boot_riscv_linux(
     let kernel_data = read_required(&kernel_path, "kernel");
     let mut dtb_data = read_required(&dtb_path, "DTB");
     let initrd_data = initrd_path.as_deref().map(|p| read_required(p, "initrd"));
+    let memory_size = memory_override_size(args);
+    // Quick mode materializes `--virtio-blk` into manifest units; prefer the
+    // manifest so a quick-mode boot does not attach every disk twice.
+    let mut devices = manifest_virtio_blk_specs(manifest, manifest_dir);
+    if devices.is_empty() {
+        devices = cli_virtio_blk_specs(args, manifest_dir);
+    }
+    let net_backend = parse_str_opt(args, "--net-backend");
+    let net_kind = if args.iter().any(|a| a == "--virtio-net") {
+        let spec = net_backend.as_deref().unwrap_or("user");
+        match NetBackendKind::parse(spec) {
+            Some(kind) => Some(kind),
+            None => {
+                error!(
+                    target: "boot",
+                    "unknown --net-backend '{spec}' (expected null, loopback, user/slirp, \
+                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        if net_backend.is_some() {
+            error!(target: "boot", "--net-backend requires --virtio-net");
+            std::process::exit(2);
+        }
+        None
+    };
+    let pci_net_kind = if args.iter().any(|a| a == "--pci-virtio-net") {
+        let spec = parse_str_opt(args, "--pci-net-backend")
+            .or_else(|| net_backend.clone())
+            .unwrap_or_else(|| "user".to_string());
+        match NetBackendKind::parse(&spec) {
+            Some(kind) => Some(kind),
+            None => {
+                error!(
+                    target: "boot",
+                    "unknown --pci-net-backend '{spec}' (expected null, loopback, user/slirp, \
+                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        if parse_str_opt(args, "--pci-net-backend").is_some() {
+            error!(target: "boot", "--pci-net-backend requires --pci-virtio-net");
+            std::process::exit(2);
+        }
+        None
+    };
+    // Block disks first, then the NIC; each function gets its own root port.
+    let mut pci_devices: Vec<PciDeviceSpec> = Vec::new();
+    for disk in parse_str_all(args, "--pci-virtio-blk") {
+        pci_devices.push(PciDeviceSpec::Blk {
+            disk: resolve_disk(&disk, manifest_dir),
+        });
+    }
+    if let Some(kind) = pci_net_kind.clone() {
+        pci_devices.push(PciDeviceSpec::Net { kind });
+    }
+    let pci_spec = if pci_devices.is_empty() {
+        None
+    } else {
+        Some(PciDtSpec::qemu_virt(pci_devices.len() as u32))
+    };
+    // Place the NIC after the block devices in the virtio-mmio window.
+    let mut net_base = VIRTIO_MMIO_FIRST_BASE;
+    let mut net_irq = VIRTIO_MMIO_FIRST_IRQ;
+    for device in &devices {
+        net_base = net_base.max(device.base + device.size);
+        net_irq = net_irq.max(device.irq + 1);
+    }
+    let bootargs = parse_str_opt(args, "--append")
+        .or_else(|| parse_str_opt(args, "-append"))
+        .or_else(|| boot.append.clone());
 
     let dram_desc = manifest
         .units
@@ -261,12 +1149,39 @@ fn boot_riscv_linux(
         std::process::exit(1);
     }
     let num_harts = cpu_descs.len();
+    let dtb_harts = match rhetsim_manifest::dtb::count_cpu_nodes_bytes(&dtb_data) {
+        Ok(count) => Some(count),
+        Err(err) => {
+            warn!(target: "boot", "could not count CPUs in the DTB: {err}");
+            None
+        }
+    };
+    if let Some(dtb_harts) = dtb_harts {
+        if dtb_harts < num_harts {
+            error!(
+                target: "boot",
+                "DTB describes {dtb_harts} CPUs but the manifest has {num_harts} harts; \
+                 regenerate the DTB with `rhetsim-cli -machine ... -smp {num_harts} --dtb-out <file>` \
+                 or fix the manifest"
+            );
+            std::process::exit(1);
+        }
+        if dtb_harts > num_harts {
+            warn!(
+                target: "boot",
+                "DTB describes {dtb_harts} CPUs but the manifest has only {num_harts} harts; \
+                 the guest may try to start missing harts"
+            );
+        }
+    }
 
-    let dram_size = cfg_usize(
-        &dram_desc.config,
-        "size",
-        cfg_usize(&dram_desc.config, "size_mb", 64) * 1024 * 1024,
-    );
+    let dram_size = memory_size.map(|size| size as usize).unwrap_or_else(|| {
+        cfg_usize(
+            &dram_desc.config,
+            "size",
+            cfg_usize(&dram_desc.config, "size_mb", 64) * 1024 * 1024,
+        )
+    });
     let dram_base = cfg_u64(&dram_desc.config, "base", 0x8000_0000);
     let clint_harts = cfg_usize(&clint_desc.config, "num_harts", num_harts).max(num_harts);
     let clint_base = cfg_u64(&clint_desc.config, "base", 0x0200_0000);
@@ -276,15 +1191,23 @@ fn boot_riscv_linux(
         cfg_usize(&plic_desc.config, "num_contexts", num_harts * 2).max(num_harts * 2);
 
     let fw_addr = boot.firmware_addr.unwrap_or(dram_base);
-    let kernel_addr = boot.kernel_addr.unwrap_or(dram_base + 0x0020_0000);
-    let dtb_addr = boot.dtb_addr.unwrap_or(dram_base + 0x0200_0000);
-    let initrd_addr = parse_opt(
+    let kernel_addr = parse_addr(
+        args,
+        "--kernel-addr",
+        boot.kernel_addr.unwrap_or(dram_base + 0x0020_0000),
+    );
+    let dtb_addr = parse_addr(
+        args,
+        "--dtb-addr",
+        boot.dtb_addr.unwrap_or(dram_base + 0x0200_0000),
+    );
+    let initrd_addr = parse_addr(
         args,
         "--initrd-addr",
         boot.initrd_addr.unwrap_or(dram_base + 0x0300_0000),
     );
 
-    if let Some(data) = initrd_data.as_ref() {
+    let initrd_range = if let Some(data) = initrd_data.as_ref() {
         let initrd_end = match initrd_addr.checked_add(data.len() as u64) {
             Some(v) => v,
             None => {
@@ -298,159 +1221,73 @@ fn boot_riscv_linux(
                 initrd_addr, initrd_end, dram_base, dram_base + dram_size as u64);
             std::process::exit(1);
         }
-        if let Err(e) = patch_dtb_initrd(&mut dtb_data, initrd_addr, initrd_end) {
-            error!(target: "boot", "failed to patch DTB for initrd: {e}");
+        info!(target: "boot", "  Initrd  @ 0x{:08X}  ({} bytes)", initrd_addr, data.len());
+        Some((initrd_addr, initrd_end))
+    } else {
+        None
+    };
+    let mut virtio_nodes: Vec<(u64, u64, u32)> = devices
+        .iter()
+        .map(|device| (device.base, device.size, device.irq))
+        .collect();
+    if net_kind.is_some() {
+        virtio_nodes.push((net_base, VIRTIO_MMIO_SIZE, net_irq));
+    }
+    match patch_boot_dtb(
+        &dtb_data,
+        bootargs.as_deref(),
+        initrd_range,
+        memory_size,
+        &virtio_nodes,
+        pci_spec.as_ref(),
+    ) {
+        Ok(patched) => dtb_data = patched,
+        Err(err) => {
+            error!(target: "boot", "failed to patch DTB: {err}");
             std::process::exit(1);
         }
-        info!(target: "boot", "  Initrd  @ 0x{:08X}  ({} bytes)", initrd_addr, data.len());
     }
 
     info!(target: "boot", "Boot layout:");
     info!(target: "boot", "  DRAM    @ 0x{:08X}  ({} MiB)", dram_base, dram_size / (1024 * 1024));
     info!(target: "boot", "  CLINT   @ 0x{:08X}  ({} harts)", clint_base, clint_harts);
     info!(target: "boot", "  PLIC    @ 0x{:08X}  ({} sources, {} contexts)", plic_base, plic_sources, plic_contexts);
-    info!(target: "boot", "  HARTs   {}", num_harts);
+    match dtb_harts {
+        Some(dtb_harts) => info!(target: "boot", "  HARTs   {} (DTB {})", num_harts, dtb_harts),
+        None => info!(target: "boot", "  HARTs   {}", num_harts),
+    }
+    info!(target: "boot", "  TEST    @ 0x{:08X}  (poweroff/reboot)", SIFIVE_TEST_BASE);
+    if net_kind.is_some() {
+        info!(target: "boot", "  NET     @ 0x{:08X}  (IRQ {})", net_base, net_irq);
+    }
+    if pci_spec.is_some() {
+        info!(
+            target: "boot",
+            "  PCIe    @ 0x{:08X}  (ECAM), MMIO @ 0x{:08X}  (IRQ {})",
+            PCI_ECAM_BASE, PCI_MMIO_BASE, PCI_INTX_IRQ_BASE
+        );
+    }
 
-    let dram = Arc::new(rhetsim_mem_dram::Dram::with_base(
-        &dram_desc.id,
-        dram_size,
-        dram_base,
-    ));
-    let clint = Arc::new(rhetsim_intc_clint::Clint::new(
-        &clint_desc.id,
-        clint_harts,
-        clint_base,
-    ));
-    let plic = Arc::new(rhetsim_intc_plic::Plic::new(
-        &plic_desc.id,
-        plic_sources,
-        plic_contexts,
-        plic_base,
-    ));
+    let max_reboots = parse_opt(args, "--max-reboots", 0);
+
+    // MTTCG policy is static across reboots; the per-boot mode is recomputed
+    // once the DRAM buffer exists.
+    let jit_disabled = diag.trace_enabled(TraceCategory::Exec)
+        || diag.trace_enabled(TraceCategory::Cpu)
+        || args.iter().any(|a| a == "--no-jit");
+    let mttcg_active = mttcg.enabled
+        && num_harts > 1
+        && !diag.trace_enabled(TraceCategory::Exec)
+        && !diag.trace_enabled(TraceCategory::Cpu);
+    if mttcg.enabled && !mttcg_active {
+        warn!(
+            target: "boot",
+            "MTTCG requires at least two harts and no exec/cpu trace; using the sequential loop"
+        );
+    }
+
     let uart = Arc::new(rhetsim_io_uart::Uart::new("uart0"));
-
     let uart_base = find_target_base(manifest, "uart0").unwrap_or(0x1000_0000);
-
-    let mut bus = MemBus::new("sys-bus");
-    bus.map(
-        dram.clone() as Arc<dyn MemTarget>,
-        dram_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-    bus.map(
-        clint.clone() as Arc<dyn MemTarget>,
-        clint_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-    bus.map(
-        plic.clone() as Arc<dyn MemTarget>,
-        plic_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-    bus.map(
-        uart.clone() as Arc<dyn MemTarget>,
-        uart_base,
-        MemAttrs::rw(),
-        None,
-    )
-    .unwrap();
-    let bus = Arc::new(bus);
-
-    // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
-    // M-mode output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
-    uart.set_irq_line(IrqLine::new(
-        plic.clone() as Arc<dyn IrqSink>,
-        UART_PLIC_IRQ,
-    ));
-
-    let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);
-    for (hart, desc) in cpu_descs.iter().enumerate() {
-        let hart_mem_base = cfg_u64(&desc.config, "mem_base", dram_base);
-        let cpu_type = match cfg_riscv_cpu_type(&desc.config) {
-            Ok(cpu_type) => cpu_type,
-            Err(err) => {
-                error!(target: "boot", "{}", err);
-                std::process::exit(1);
-            }
-        };
-        let mut cpu = rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
-            &desc.id,
-            bus.clone(),
-            hart_mem_base,
-            cpu_type,
-        );
-        cpu.set_hartid(hart as u64);
-        cpu.set_irq_line(
-            RiscvIrqLine::MTimer,
-            Arc::new(ClintLine::new(clint.clone(), hart, true)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::MSoft,
-            Arc::new(ClintLine::new(clint.clone(), hart, false)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::MExt,
-            Arc::new(PlicContextLine::new(plic.clone(), hart * 2)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::SExt,
-            Arc::new(PlicContextLine::new(plic.clone(), hart * 2 + 1)),
-        );
-        cpus.push(cpu);
-    }
-
-    // Per-instruction trace must not run through cached JIT basic blocks.
-    if diag.trace_enabled(TraceCategory::Exec) || diag.trace_enabled(TraceCategory::Cpu) {
-        info!(target: "boot", "instruction trace enabled; JIT disabled");
-        for cpu in &mut cpus {
-            cpu.set_jit_enabled(false);
-        }
-    }
-    if args.iter().any(|a| a == "--no-jit") {
-        info!(target: "boot", "JIT disabled by --no-jit");
-        for cpu in &mut cpus {
-            cpu.set_jit_enabled(false);
-        }
-    }
-
-    // Firmware, kernel and DTB are shared in DRAM; load them through hart 0.
-    let fw_result = load_image(&mut cpus[0], &fw_data, fw_addr, dram_base, "Firmware");
-    let _kernel_result = load_image(&mut cpus[0], &kernel_data, kernel_addr, dram_base, "Kernel");
-    cpus[0].load_binary(&dtb_data, dtb_addr - dram_base);
-    info!(target: "loader", "  DTB       {:>8} bytes -> 0x{:08X} (raw)", dtb_data.len(), dtb_addr);
-    trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", dtb_addr), size = dtb_data.len(), "load dtb raw");
-
-    if let Some(data) = initrd_data.as_ref() {
-        cpus[0].load_binary(data, initrd_addr - dram_base);
-        info!(target: "loader", "  Initrd    {:>8} bytes -> 0x{:08X} (raw)", data.len(), initrd_addr);
-        trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", initrd_addr), size = data.len(), "load initrd raw");
-    }
-
-    let entry_pc = fw_result.entry.unwrap_or(fw_addr);
-
-    let (dram_ptr, dram_host_base, dram_sz) = dram.host_info();
-    for (hart, cpu) in cpus.iter_mut().enumerate() {
-        cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
-        cpu.set_reg(10, hart as u64); // a0 = hartid
-        cpu.set_reg(11, dtb_addr); // a1 = DTB
-        cpu.set_pc(entry_pc);
-    }
-    info!(target: "boot", "  Entry PC  0x{:08X} ({} harts)", entry_pc, num_harts);
-
-    let _raw_guard = if interactive {
-        info!(target: "boot", "Booting interactive (Ctrl-A X to quit)...");
-        uart.set_console(true);
-        Some(RawTermGuard::enter())
-    } else {
-        info!(target: "boot", "Booting... (max {} steps)", max_steps);
-        None
-    };
 
     // Guest console: a data path, separate from simulator logs. In batch mode
     // stream UART bytes as they are produced (stdout or --uart-log file);
@@ -470,18 +1307,26 @@ fn boot_riscv_linux(
         Some(Box::new(std::io::stdout()))
     };
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let _raw_guard = if interactive {
+        info!(target: "boot", "Booting interactive (Ctrl-A X to quit)...");
+        uart.set_console(true);
+        Some(RawTermGuard::enter())
+    } else {
+        None
+    };
+
+    // The stdin reader outlives individual boots. Ctrl-A X raises the current
+    // boot's stop flag, so a rebooted guest keeps its console.
+    let stop_slot: Arc<Mutex<Arc<AtomicBool>>> =
+        Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
     let stdin_thread = if interactive {
         let uart_ref = uart.clone();
-        let stop_ref = stop.clone();
+        let slot_ref = stop_slot.clone();
         Some(std::thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 64];
             let mut ctrl_a = false;
             loop {
-                if stop_ref.load(Ordering::Relaxed) {
-                    break;
-                }
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
@@ -489,7 +1334,9 @@ fn boot_riscv_linux(
                             if ctrl_a {
                                 ctrl_a = false;
                                 if b == b'x' || b == b'X' {
-                                    stop_ref.store(true, Ordering::Relaxed);
+                                    if let Ok(stop) = slot_ref.lock() {
+                                        stop.store(true, Ordering::Relaxed);
+                                    }
                                     return;
                                 }
                                 uart_ref.push_input(&[0x01, b]);
@@ -510,88 +1357,604 @@ fn boot_riscv_linux(
         None
     };
 
-    let batch = 10_000u64;
-    let mut total_steps = 0u64;
     let mut all_output = Vec::new();
-    let mut idle_batches = 0u32;
-    let mut last_uart_len = 0usize;
+    let mut steps_total = 0u64;
+    let mut idle_ticks_total = 0u64;
+    let mut reboots = 0u64;
+    let mut poweroff = false;
+    let mut guest_failure = false;
+    let mut reset_exhausted = false;
+    // Always overwritten after the first boot; the loop runs at least once.
+    #[allow(unused_assignments)]
+    let mut last_pc = fw_addr;
+    #[allow(unused_assignments)]
+    let mut last_mode = 0u8;
+    #[allow(unused_assignments)]
+    let mut last_halted = false;
 
-    while cpus.iter().any(|c| !c.is_halted())
-        && total_steps < max_steps
-        && !stop.load(Ordering::Relaxed)
-    {
-        clint.tick(batch);
-
-        for cpu in cpus.iter_mut() {
-            cpu.exec(batch).unwrap();
+    loop {
+        let boot_stop = Arc::new(AtomicBool::new(false));
+        if interactive {
+            if let Ok(mut slot) = stop_slot.lock() {
+                *slot = boot_stop.clone();
+            }
         }
-        total_steps += batch * num_harts as u64;
+        let finisher = Arc::new(SiFiveTest::with_stop(boot_stop.clone()));
 
-        if !interactive {
-            let out = uart.take_output();
-            if !out.is_empty() {
-                if let Some(writer) = console_out.as_mut() {
-                    writer.write_all(&out).unwrap_or_else(|e| {
-                        error!(target: "console", "Failed to write UART output: {e}");
-                        std::process::exit(1);
-                    });
-                    let _ = writer.flush();
+        let dram = Arc::new(rhetsim_mem_dram::Dram::with_base(
+            &dram_desc.id,
+            dram_size,
+            dram_base,
+        ));
+        let clint = Arc::new(rhetsim_intc_clint::Clint::new(
+            &clint_desc.id,
+            clint_harts,
+            clint_base,
+        ));
+        let plic = Arc::new(rhetsim_intc_plic::Plic::new(
+            &plic_desc.id,
+            plic_sources,
+            plic_contexts,
+            plic_base,
+        ));
+        let mut bus = MemBus::new("sys-bus");
+        bus.map(
+            dram.clone() as Arc<dyn MemTarget>,
+            dram_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            clint.clone() as Arc<dyn MemTarget>,
+            clint_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            plic.clone() as Arc<dyn MemTarget>,
+            plic_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            uart.clone() as Arc<dyn MemTarget>,
+            uart_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            finisher.clone() as Arc<dyn MemTarget>,
+            SIFIVE_TEST_BASE,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+
+        for device in &devices {
+            let backend = match VirtioBlk::from_path(Path::new(&device.disk)) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    error!(
+                        target: "boot",
+                        "cannot open virtio-blk disk '{}': {err}", device.disk
+                    );
+                    std::process::exit(1);
                 }
-                all_output.extend_from_slice(&out);
+            };
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, device.irq);
+            let mmio = Arc::new(VirtioMmio::new(
+                device.base,
+                device.size,
+                Box::new(backend),
+                guest_mem,
+                irq,
+            ));
+            bus.map(
+                mmio as Arc<dyn MemTarget>,
+                device.base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(
+                target: "boot",
+                "  virtio-blk @ 0x{:08X} (IRQ {}) <- {}",
+                device.base, device.irq, device.disk
+            );
+        }
+
+        let mut net_mmios: Vec<Arc<VirtioMmio>> = Vec::new();
+        if let Some(kind) = net_kind.clone() {
+            let backend = match VirtioNet::with_kind(VIRTIO_NET_MAC, kind, Arc::new(NullKicker)) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    error!(target: "boot", "cannot create virtio-net backend: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, net_irq);
+            let mmio = Arc::new(VirtioMmio::new(
+                net_base,
+                VIRTIO_MMIO_SIZE,
+                Box::new(backend),
+                guest_mem,
+                irq,
+            ));
+            bus.map(
+                mmio.clone() as Arc<dyn MemTarget>,
+                net_base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            net_mmios.push(mmio);
+            info!(target: "boot", "  virtio-net @ 0x{:08X} (IRQ {})", net_base, net_irq);
+        }
+
+        let mut pci_host: Option<Arc<Mutex<PciHost>>> = None;
+        if !pci_devices.is_empty() {
+            let pci = Arc::new(Mutex::new(PciHost::with_ecam_base(PCI_ECAM_BASE)));
+            for (index, spec) in pci_devices.iter().enumerate() {
+                let bdf = match pci.lock() {
+                    Ok(mut host) => match host.next_bdf() {
+                        Some(bdf) => bdf,
+                        None => {
+                            error!(target: "boot", "no free PCIe root port");
+                            std::process::exit(1);
+                        }
+                    },
+                    Err(_) => {
+                        error!(target: "boot", "PCI host bridge lock poisoned");
+                        std::process::exit(1);
+                    }
+                };
+                let guest_mem: Arc<dyn GuestMem> =
+                    Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+                let irq_base = PCI_INTX_IRQ_BASE + index as u32 * PCI_INTX_LINES_PER_PORT;
+                let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq_base);
+                let (label, backend): (&str, Box<dyn VirtioBackend>) = match spec {
+                    PciDeviceSpec::Blk { disk } => {
+                        let blk = match VirtioBlk::from_path(Path::new(disk)) {
+                            Ok(blk) => blk,
+                            Err(err) => {
+                                error!(
+                                    target: "boot",
+                                    "cannot open PCIe virtio-blk disk '{disk}': {err}"
+                                );
+                                std::process::exit(1);
+                            }
+                        };
+                        ("virtio-blk", Box::new(blk))
+                    }
+                    PciDeviceSpec::Net { kind } => {
+                        let net = match VirtioNet::with_kind(
+                            VIRTIO_PCI_NET_MAC,
+                            kind.clone(),
+                            Arc::new(NullKicker),
+                        ) {
+                            Ok(net) => net,
+                            Err(err) => {
+                                error!(
+                                    target: "boot",
+                                    "cannot create PCIe virtio-net backend: {err}"
+                                );
+                                std::process::exit(1);
+                            }
+                        };
+                        ("virtio-net", Box::new(net))
+                    }
+                };
+                let mut device = VirtioPci::new(bdf, backend, guest_mem, Arc::new(NullMsiSender));
+                device.set_intx_line(irq);
+                match pci.lock() {
+                    Ok(mut host) => {
+                        if let Err(err) = host.add_device(Box::new(device)) {
+                            error!(target: "boot", "cannot attach PCIe {label}: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(_) => {
+                        error!(target: "boot", "PCI host bridge lock poisoned");
+                        std::process::exit(1);
+                    }
+                }
+                info!(
+                    target: "boot",
+                    "  pci {label} @ {:02x}:{:02x}.{} (INTx IRQ {})",
+                    bdf.0, bdf.1, bdf.2, irq_base
+                );
             }
-            if all_output
-                .windows(INIT_OK_MARKER.len())
-                .any(|w| w == INIT_OK_MARKER)
-            {
-                info!(target: "boot", "initramfs /init reached; stopping early");
-                break;
+            bus.map(
+                Arc::new(PciEcamTarget {
+                    pci: pci.clone(),
+                    base: PCI_ECAM_BASE,
+                    size: PCI_ECAM_SIZE,
+                }) as Arc<dyn MemTarget>,
+                PCI_ECAM_BASE,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            bus.map(
+                Arc::new(PciMmioTarget {
+                    pci: pci.clone(),
+                    base: PCI_MMIO_BASE,
+                    size: PCI_MMIO_SIZE,
+                }) as Arc<dyn MemTarget>,
+                PCI_MMIO_BASE,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            pci_host = Some(pci);
+        }
+        let bus = Arc::new(bus);
+
+        // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
+        // M-mode output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
+        uart.set_irq_line(IrqLine::new(
+            plic.clone() as Arc<dyn IrqSink>,
+            UART_PLIC_IRQ,
+        ));
+
+        let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);
+        for (hart, desc) in cpu_descs.iter().enumerate() {
+            let hart_mem_base = cfg_u64(&desc.config, "mem_base", dram_base);
+            let cpu_type = match cfg_riscv_cpu_type(&desc.config) {
+                Ok(cpu_type) => cpu_type,
+                Err(err) => {
+                    error!(target: "boot", "{}", err);
+                    std::process::exit(1);
+                }
+            };
+            let mut cpu = rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
+                &desc.id,
+                bus.clone(),
+                hart_mem_base,
+                cpu_type,
+            );
+            let time_clint = clint.clone();
+            cpu.set_time_source(Arc::new(move || time_clint.mtime()));
+            cpu.set_hartid(hart as u64);
+            cpu.set_irq_line(
+                RiscvIrqLine::MTimer,
+                Arc::new(ClintLine::new(clint.clone(), hart, true)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MSoft,
+                Arc::new(ClintLine::new(clint.clone(), hart, false)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MExt,
+                Arc::new(PlicContextLine::new(plic.clone(), hart * 2)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::SExt,
+                Arc::new(PlicContextLine::new(plic.clone(), hart * 2 + 1)),
+            );
+            cpus.push(cpu);
+        }
+
+        // Per-instruction trace must not run through cached JIT basic blocks.
+        if diag.trace_enabled(TraceCategory::Exec) || diag.trace_enabled(TraceCategory::Cpu) {
+            info!(target: "boot", "instruction trace enabled; JIT disabled");
+            for cpu in &mut cpus {
+                cpu.set_jit_enabled(false);
+            }
+        }
+        if args.iter().any(|a| a == "--no-jit") {
+            info!(target: "boot", "JIT disabled by --no-jit");
+            for cpu in &mut cpus {
+                cpu.set_jit_enabled(false);
             }
         }
 
+        let mut mttcg_mode = if mttcg_active {
+            mttcg.effective_mode(!jit_disabled)
+        } else {
+            mttcg::MttcgMode::Safe
+        };
+        if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast && !cfg!(target_arch = "x86_64") {
+            warn!(
+                target: "boot",
+                "MTTCG fast mode is only validated on x86-64; using safe mode"
+            );
+            mttcg_mode = mttcg::MttcgMode::Safe;
+        }
+
+        // Firmware, kernel and DTB are shared in DRAM; load them through hart 0.
+        let fw_result = load_image(&mut cpus[0], &fw_data, fw_addr, dram_base, "Firmware");
+        let _kernel_result =
+            load_image(&mut cpus[0], &kernel_data, kernel_addr, dram_base, "Kernel");
+        cpus[0].load_binary(&dtb_data, dtb_addr - dram_base);
+        info!(target: "loader", "  DTB       {:>8} bytes -> 0x{:08X} (raw)", dtb_data.len(), dtb_addr);
+        trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", dtb_addr), size = dtb_data.len(), "load dtb raw");
+
+        if let Some(data) = initrd_data.as_ref() {
+            cpus[0].load_binary(data, initrd_addr - dram_base);
+            info!(target: "loader", "  Initrd    {:>8} bytes -> 0x{:08X} (raw)", data.len(), initrd_addr);
+            trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", initrd_addr), size = data.len(), "load initrd raw");
+        }
+
+        let entry_pc = fw_result.entry.unwrap_or(fw_addr);
+
+        // MTTCG safe mode routes every guest access through the locked bus, so
+        // the direct-DRAM fast path is disabled there. Fast mode uses a raw
+        // shared DRAM buffer plus the direct pointer.
+        if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
+            match dram.enable_mttcg_raw() {
+                Some(dm) => info!(
+                    target: "boot",
+                    "MTTCG fast mode: raw DRAM at 0x{:08X} ({} MiB)",
+                    dm.base(),
+                    dm.size() / (1024 * 1024)
+                ),
+                None => {
+                    warn!(
+                        target: "boot",
+                        "DRAM buffer is not 8-byte aligned; falling back to MTTCG safe mode"
+                    );
+                    mttcg_mode = mttcg::MttcgMode::Safe;
+                }
+            }
+        }
+        let use_direct_dram = !mttcg_active || mttcg_mode == mttcg::MttcgMode::Fast;
+        let direct_dram = if use_direct_dram {
+            Some(dram.host_info())
+        } else {
+            None
+        };
+        for (hart, cpu) in cpus.iter_mut().enumerate() {
+            if let Some((dram_ptr, dram_host_base, dram_sz)) = direct_dram {
+                cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
+            }
+            cpu.set_reg(10, hart as u64); // a0 = hartid
+            cpu.set_reg(11, dtb_addr); // a1 = DTB
+            cpu.set_pc(entry_pc);
+        }
+        info!(target: "boot", "  Entry PC  0x{:08X} ({} harts)", entry_pc, num_harts);
+
         if !interactive {
-            if total_steps.is_multiple_of(10_000_000) {
-                let cpu0 = &cpus[0];
-                debug!(target: "boot", steps = total_steps, harts = num_harts,
+            if reboots == 0 {
+                info!(target: "boot", "Booting... (max {} steps)", max_steps);
+            } else {
+                info!(target: "boot", "Rebooting... (max {} steps)", max_steps);
+            }
+        }
+
+        let mut boot_steps = 0u64;
+        let mut boot_idle_ticks = 0u64;
+
+        if mttcg_active {
+            let mut boot_output = Vec::new();
+            let poll_net = || {
+                for net in &net_mmios {
+                    net.poll_rx();
+                }
+                if let Some(pci) = &pci_host {
+                    if let Ok(mut host) = pci.lock() {
+                        host.poll_rx();
+                    }
+                }
+            };
+            let poll_io: Option<&dyn Fn()> = if net_mmios.is_empty() && pci_host.is_none() {
+                None
+            } else {
+                Some(&poll_net)
+            };
+            let stats = match mttcg::run_mttcg_boot(
+                &mut cpus,
+                clint.clone(),
+                plic.clone(),
+                uart.clone(),
+                boot_stop.clone(),
+                max_steps,
+                interactive,
+                &mttcg,
+                mttcg_mode,
+                &mut console_out,
+                &mut boot_output,
+                poll_io,
+            ) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    error!(target: "boot", "MTTCG failed: {err}");
+                    std::process::exit(1);
+                }
+            };
+            all_output.extend_from_slice(&boot_output);
+            boot_steps = stats.steps;
+            boot_idle_ticks = stats.idle_ticks;
+        } else {
+            let batch = 10_000u64;
+            let mut idle_rounds = 0u64;
+            let mut next_progress = 10_000_000u64;
+            let mut idle_batches = 0u32;
+            let output_base = all_output.len();
+            let mut last_uart_len = all_output.len();
+
+            while cpus.iter().any(|c| !c.is_halted())
+                && boot_steps < max_steps
+                && !boot_stop.load(Ordering::Relaxed)
+            {
+                // Parked harts must not execute the guest idle loop. When every
+                // non-halted hart is parked, advance virtual time to the next timer
+                // deadline (paced to real time interactively) or wait for input.
+                let all_idle = cpus
+                    .iter()
+                    .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
+                let mut tick_time = true;
+                if all_idle {
+                    let mtime_before = clint.mtime();
+                    let outcome = idle_wait(&clint, &mut cpus, interactive);
+                    boot_idle_ticks += clint.mtime() - mtime_before;
+                    match outcome {
+                        IdleOutcome::Woke => {
+                            // idle_wait advanced time to the wake event (or an
+                            // external IRQ woke a hart); do not tick again or a newly
+                            // armed timer deadline could be skipped into the past.
+                            tick_time = false;
+                        }
+                        IdleOutcome::Continue => {
+                            idle_rounds += 1;
+                            if !interactive && idle_rounds > IDLE_BATCH_ROUNDS {
+                                warn!(target: "boot", "all harts idle with no reachable timer; stopping");
+                                break;
+                            }
+                            continue;
+                        }
+                        IdleOutcome::NoSource => {
+                            // WFI is architecturally allowed to be a NOP.
+                            for cpu in cpus.iter_mut() {
+                                cpu.resume_from_wfi();
+                            }
+                        }
+                    }
+                }
+
+                if tick_time {
+                    clint.tick(batch);
+                    for cpu in cpus.iter_mut() {
+                        if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
+                            // Time passes for a parked hart; its timer may now fire.
+                            cpu.advance_idle_time(batch);
+                            cpu.wake_from_wfi();
+                        }
+                    }
+                }
+
+                let mut iter_steps = 0u64;
+                for cpu in cpus.iter_mut() {
+                    if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
+                        continue;
+                    }
+                    iter_steps += cpu.exec(batch).unwrap();
+                }
+                boot_steps += iter_steps;
+                idle_rounds = 0;
+
+                for net in &net_mmios {
+                    net.poll_rx();
+                }
+                if let Some(pci) = &pci_host {
+                    if let Ok(mut host) = pci.lock() {
+                        host.poll_rx();
+                    }
+                }
+
+                if !interactive {
+                    let out = uart.take_output();
+                    if !out.is_empty() {
+                        if let Some(writer) = console_out.as_mut() {
+                            writer.write_all(&out).unwrap_or_else(|e| {
+                                error!(target: "console", "Failed to write UART output: {e}");
+                                std::process::exit(1);
+                            });
+                            let _ = writer.flush();
+                        }
+                        all_output.extend_from_slice(&out);
+                    }
+                    if all_output[output_base..]
+                        .windows(INIT_OK_MARKER.len())
+                        .any(|w| w == INIT_OK_MARKER)
+                    {
+                        info!(target: "boot", "initramfs /init reached; stopping early");
+                        break;
+                    }
+                }
+
+                if !interactive {
+                    if boot_steps >= next_progress {
+                        let cpu0 = &mut cpus[0];
+                        cpu0.sync_interrupts();
+                        debug!(target: "boot", steps = boot_steps, harts = num_harts,
                     pc = format_args!("0x{:X}", cpu0.pc()),
                     mode = cpu0.priv_mode(), uart_bytes = all_output.len(),
                     mip = format_args!("0x{:X}", cpu0.csr().mip),
                     mie = format_args!("0x{:X}", cpu0.csr().mie),
+                    mideleg = format_args!("0x{:X}", cpu0.csr().mideleg),
                     mcause = format_args!("0x{:X}", cpu0.csr().mcause),
                     mtime = clint.mtime(),
+                    time = cpu0.time(),
+                    sstc = cpu0.csr().sstc_active,
+                    stimecmp = format_args!("0x{:X}", cpu0.csr().stimecmp),
                     timer_pending = clint.timer_pending(0),
                     "progress");
-                if let Some(cpu1) = cpus.get(1) {
-                    debug!(target: "boot", hart1_pc = format_args!("0x{:X}", cpu1.pc()),
-                        hart1_mode = cpu1.priv_mode(),
-                        hart1_mip = format_args!("0x{:X}", cpu1.csr().mip),
-                        "hart1");
+                        for (hart, cpu) in cpus.iter().enumerate().skip(1) {
+                            debug!(target: "boot", hart,
+                            pc = format_args!("0x{:X}", cpu.pc()),
+                            mode = cpu.priv_mode(),
+                            mip = format_args!("0x{:X}", cpu.csr().mip),
+                            "hart state");
+                        }
+                        next_progress += 10_000_000;
+                    }
+
+                    if num_harts == 1
+                        && all_output.len() > 1000
+                        && cpus[0].priv_mode() == csr::PRV_M
+                        && all_output.len() == last_uart_len
+                    {
+                        idle_batches += 1;
+                        if idle_batches > 100 {
+                            warn!(target: "boot", "CPU idle in M-mode for 100 idle polls, stopping.");
+                            break;
+                        }
+                    } else {
+                        idle_batches = 0;
+                    }
+                    last_uart_len = all_output.len();
                 }
             }
+        }
 
-            if num_harts == 1
-                && all_output.len() > 1000
-                && cpus[0].priv_mode() == csr::PRV_M
-                && all_output.len() == last_uart_len
-            {
-                idle_batches += 1;
-                if idle_batches > 100 {
-                    warn!(target: "boot", "CPU idle in M-mode for {}K steps, stopping.", idle_batches * 10);
+        steps_total += boot_steps;
+        idle_ticks_total += boot_idle_ticks;
+
+        let request = finisher.take_request();
+        last_pc = cpus[0].pc();
+        last_mode = cpus[0].priv_mode();
+        last_halted = cpus.iter().all(|c| c.is_halted());
+
+        match request {
+            Some(ResetRequest::PowerOff) => {
+                info!(target: "boot", "guest poweroff requested");
+                poweroff = true;
+                break;
+            }
+            Some(ResetRequest::Failure) => {
+                error!(target: "boot", "guest reported failure via the SiFive test finisher");
+                guest_failure = true;
+                break;
+            }
+            Some(ResetRequest::Reset) => {
+                if reboots >= max_reboots {
+                    warn!(target: "boot", "guest reset requested but --max-reboots ({max_reboots}) is exhausted");
+                    reset_exhausted = true;
                     break;
                 }
-            } else {
-                idle_batches = 0;
+                reboots += 1;
+                info!(target: "boot", "guest reset: rebooting ({reboots}/{max_reboots})");
+                continue;
             }
-            last_uart_len = all_output.len();
+            None => break,
         }
     }
 
     drop(_raw_guard);
-    if let Some(t) = stdin_thread {
-        let _ = t.join();
-    }
+    drop(stdin_thread);
 
     if interactive {
-        info!(target: "boot", "Exited ({} steps, {} harts)", total_steps, num_harts);
+        info!(target: "boot", "Exited ({} steps, {} harts, {} idle ticks)", steps_total, num_harts, idle_ticks_total);
+        if guest_failure {
+            std::process::exit(1);
+        }
     } else {
         if let Some(mut writer) = console_out.take() {
             let _ = writer.flush();
@@ -600,17 +1963,32 @@ fn boot_riscv_linux(
             info!(target: "console", "UART output written to {} ({} bytes)", path, all_output.len());
         }
 
-        info!(target: "boot", steps = total_steps, harts = num_harts,
-            halted = cpus.iter().all(|c| c.is_halted()),
-            pc = format_args!("0x{:X}", cpus[0].pc()), mode = cpus[0].priv_mode(),
+        info!(target: "boot", steps = steps_total, harts = num_harts,
+            idle_ticks = idle_ticks_total,
+            halted = last_halted,
+            pc = format_args!("0x{:X}", last_pc), mode = last_mode,
             "simulation finished");
 
+        if guest_failure {
+            std::process::exit(1);
+        }
+        if poweroff {
+            info!(target: "boot", "Boot SUCCESS: guest powered off");
+            return;
+        }
+        if reset_exhausted {
+            return;
+        }
+
         let output_str = String::from_utf8_lossy(&all_output);
-        if output_str.contains("Run /init as init process") {
-            info!(target: "boot", "Boot SUCCESS: Linux reached /init");
+        // The kernel prints "Run <init> as init process" once it execs the
+        // configured init; a distribution boot with init=/bin/bash is as much
+        // a success as the platform initramfs' /init.
+        if output_str.contains("as init process") {
+            info!(target: "boot", "Boot SUCCESS: Linux started its init process");
         } else {
-            warn!(target: "boot", "Boot INCOMPLETE: did not reach /init ({} bytes output in {} steps)",
-                all_output.len(), total_steps);
+            warn!(target: "boot", "Boot INCOMPLETE: Linux never started an init process ({} bytes output in {} steps)",
+                all_output.len(), steps_total);
             std::process::exit(1);
         }
     }
@@ -626,136 +2004,6 @@ fn resolve_opt_path(
         return Some(cli_val);
     }
     manifest_val.map(|name| manifest_dir.join(name).to_string_lossy().into_owned())
-}
-
-fn fdt_be32(data: &[u8], off: usize) -> Result<u32, String> {
-    data.get(off..off + 4)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| "truncated FDT".to_string())
-}
-
-fn fdt_cstr(data: &[u8], start: usize, end: usize) -> Result<String, String> {
-    if start >= end || end > data.len() {
-        return Err("bad FDT string range".to_string());
-    }
-    let bytes = &data[start..end];
-    let len = bytes
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| "unterminated FDT string".to_string())?;
-    std::str::from_utf8(&bytes[..len])
-        .map(|s| s.to_string())
-        .map_err(|e| format!("invalid FDT string: {e}"))
-}
-
-/// Write the initrd range into /chosen's linux,initrd-start/end properties.
-/// The DTB must be compiled from a DTS that already contains both properties.
-fn patch_dtb_initrd(dtb: &mut [u8], start: u64, end: u64) -> Result<(), String> {
-    const FDT_MAGIC: u32 = 0xd00d_feed;
-    if dtb.len() < 40 {
-        return Err("DTB too small".to_string());
-    }
-    if fdt_be32(dtb, 0)? != FDT_MAGIC {
-        return Err("bad DTB magic".to_string());
-    }
-    let off_struct = fdt_be32(dtb, 8)? as usize;
-    let off_strings = fdt_be32(dtb, 12)? as usize;
-    let size_strings = fdt_be32(dtb, 32)? as usize;
-    let size_struct = fdt_be32(dtb, 36)? as usize;
-    let end_struct = off_struct
-        .checked_add(size_struct)
-        .ok_or_else(|| "bad FDT structure range".to_string())?;
-    let end_strings = off_strings
-        .checked_add(size_strings)
-        .ok_or_else(|| "bad FDT strings range".to_string())?;
-    if end_struct > dtb.len() || end_strings > dtb.len() {
-        return Err("FDT block exceeds file".to_string());
-    }
-
-    let mut pos = off_struct;
-    let mut depth = 0usize;
-    let mut in_chosen = false;
-    let mut found_start = false;
-    let mut found_end = false;
-
-    while pos + 4 <= end_struct {
-        let token = fdt_be32(dtb, pos)?;
-        pos += 4;
-        match token {
-            1 => {
-                // FDT_BEGIN_NODE
-                let name_start = pos;
-                while pos < end_struct && dtb[pos] != 0 {
-                    pos += 1;
-                }
-                if pos >= end_struct {
-                    return Err("unterminated FDT node name".to_string());
-                }
-                let name = std::str::from_utf8(&dtb[name_start..pos]).unwrap_or("");
-                pos += 1;
-                pos = (pos + 3) & !3;
-                depth += 1;
-                if depth == 2 && name == "chosen" {
-                    in_chosen = true;
-                }
-            }
-            2 => {
-                // FDT_END_NODE
-                if in_chosen && depth == 2 {
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-            }
-            3 => {
-                // FDT_PROP
-                let len = fdt_be32(dtb, pos)? as usize;
-                pos += 4;
-                let nameoff = fdt_be32(dtb, pos)? as usize;
-                pos += 4;
-                let value_off = pos;
-                if value_off + len > end_struct {
-                    return Err("FDT property exceeds structure block".to_string());
-                }
-                if in_chosen && depth == 2 {
-                    let name_start = off_strings
-                        .checked_add(nameoff)
-                        .ok_or_else(|| "bad FDT property name offset".to_string())?;
-                    let name = fdt_cstr(dtb, name_start, end_strings)?;
-                    let (is_start, is_end) = match name.as_str() {
-                        "linux,initrd-start" => (true, false),
-                        "linux,initrd-end" => (false, true),
-                        _ => (false, false),
-                    };
-                    if is_start || is_end {
-                        if len != 8 {
-                            return Err(format!(
-                                "{name} must be 2 address cells (8 bytes), got {len}"
-                            ));
-                        }
-                        let value = if is_start { start } else { end };
-                        dtb[value_off..value_off + 8].copy_from_slice(&value.to_be_bytes());
-                        if is_start {
-                            found_start = true;
-                        }
-                        if is_end {
-                            found_end = true;
-                        }
-                    }
-                }
-                pos += (len + 3) & !3;
-            }
-            4 => {}     // FDT_NOP
-            9 => break, // FDT_END
-            other => return Err(format!("unknown FDT token 0x{other:x}")),
-        }
-    }
-
-    if !found_start || !found_end {
-        return Err(
-            "DTB lacks /chosen linux,initrd-start/end; rebuild it from the updated DTS".to_string(),
-        );
-    }
-    Ok(())
 }
 
 fn resolve_path(
@@ -802,94 +2050,156 @@ fn parse_str_opt(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// Collect every occurrence of `flag`, accepting both `--flag value` and
+/// `--flag=value` forms.
+pub(crate) fn parse_str_all(args: &[String], flag: &str) -> Vec<String> {
+    let prefix = format!("{flag}=");
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == flag {
+            if let Some(value) = args.get(index + 1) {
+                values.push(value.clone());
+                index += 2;
+                continue;
+            }
+        } else if let Some(value) = arg.strip_prefix(&prefix) {
+            values.push(value.to_string());
+        }
+        index += 1;
+    }
+    values
+}
+
 // ── Generic scheduler path ────────────────────────────────────
 
-fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
+pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
     args.windows(2)
         .find(|w| w[0] == flag)
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(default)
 }
 
-const KNOWN_KINDS: &[&str] = &[
-    "rhetsim-cpu-riscv",
-    "rhetsim-cpu-arm",
-    "rhetsim-cpu-mock",
-    "rhetsim-mem-dram",
-    "rhetsim-mem-sram",
-    "rhetsim-mem-gddr",
-    "rhetsim-accel-gpgpu",
-    "rhetsim-io-uart",
-    "rhetsim-io-dma",
-    "rhetsim-io-virtio",
-    "rhetsim-intc-clint",
-    "rhetsim-intc-plic",
-    "rhetsim-intc-gicv3",
-    "rhetsim-io-pcie",
-];
+/// 组件注册表：CLI 是组合根，把具体组件接入通用 Realizer。
+fn component_registry() -> ComponentRegistry {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut registry = ComponentRegistry::new();
+
+    let timed_fidelity = [
+        FidelityLevel::Functional,
+        FidelityLevel::Analytical,
+        FidelityLevel::Loose,
+        FidelityLevel::Approximate,
+    ];
+    for kind in ["rhetsim-mem-dram", "rhetsim-mem-sram", "rhetsim-mem-gddr"] {
+        let desc = if kind == "rhetsim-mem-dram" {
+            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE).with_fidelity(&timed_fidelity)
+        } else {
+            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE)
+        };
+        registry.register_memory(desc, Box::new(create_mem_target));
+    }
+
+    for kind in [
+        "rhetsim-cpu-riscv",
+        "rhetsim-cpu-arm",
+        "rhetsim-cpu-x86",
+        "rhetsim-cpu-mock",
+        "rhetsim-accel-gpgpu",
+    ] {
+        let desc = if kind == "rhetsim-accel-gpgpu" {
+            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE).with_fidelity(&timed_fidelity)
+        } else {
+            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE)
+        };
+        registry.register_unit(desc, Box::new(create_unit));
+    }
+
+    for kind in [
+        "rhetsim-io-uart",
+        "rhetsim-intc-clint",
+        "rhetsim-intc-plic",
+        "rhetsim-intc-gicv3",
+    ] {
+        registry.register_unit(
+            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE),
+            Box::new(create_unit),
+        );
+    }
+
+    registry
+}
 
 type UnitArc = Arc<Mutex<Box<dyn Unit>>>;
 
-fn build_platform(manifest: &Manifest) -> Result<Vec<(String, String, UnitArc)>, String> {
-    // Phase 1: Create memory targets for bus mapping
-    let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
-    for desc in &manifest.units {
-        if let Some(target) = create_mem_target(desc)? {
-            mem_targets.insert(desc.id.clone(), target);
-        }
-    }
-
-    // Phase 2: Build MemBuses and map targets into them
-    let mut buses: HashMap<String, Arc<MemBus>> = HashMap::new();
-    for bus_desc in &manifest.buses {
-        if let BusDesc::Mem { id, targets, .. } = bus_desc {
-            let mut bus = MemBus::new(id);
-            for target_desc in targets {
-                if let Some(target) = mem_targets.get(&target_desc.unit) {
-                    if let Err(e) =
-                        bus.map(Arc::clone(target), target_desc.base, MemAttrs::rw(), None)
-                    {
-                        warn!(target: "platform", "Failed to map {} into {}: {}", target_desc.unit, id, e);
-                    }
-                }
-            }
-            buses.insert(id.clone(), Arc::new(bus));
-        }
-    }
-
-    // Phase 3: Create executable units (CPUs, GPGPUs, peripherals)
-    let mut exec_units: Vec<(String, String, UnitArc)> = Vec::new();
-
-    for desc in &manifest.units {
-        if is_memory(&desc.kind) {
-            continue;
-        }
-        match create_unit(desc, &buses, &manifest.buses) {
-            Ok(Some(unit)) => {
-                let unit_ref: &dyn Unit = unit.as_ref();
-                let id = unit_ref.id().as_str().to_string();
-                let kind = unit_ref.kind().to_string();
-                let caps = unit_ref.caps();
-                if caps.contains(UnitCaps::EXECUTABLE) {
-                    exec_units.push((id, kind, Arc::new(Mutex::new(unit))));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => warn!(target: "platform", "Skipping unit '{}': {}", desc.id, e),
-        }
-    }
-
-    Ok(exec_units)
+struct BuiltPlatform {
+    units: Vec<UnitArc>,
+    exec_units: Vec<(String, String, UnitArc)>,
+    sync_buses: Vec<SyncBus>,
+    checker: Option<Arc<MemChecker>>,
 }
 
-fn is_memory(kind: &str) -> bool {
-    matches!(
-        kind,
-        "rhetsim-mem-dram" | "rhetsim-mem-sram" | "rhetsim-mem-gddr"
-    )
+fn build_platform(
+    manifest: &Manifest,
+    manifest_dir: &Path,
+    checker_mode: CheckerMode,
+) -> Result<BuiltPlatform, String> {
+    let realizer = Realizer::new(Arc::new(component_registry()));
+    let platform = realizer
+        .realize_with_dir(manifest, manifest_dir)
+        .map_err(|error| error.to_string())?;
+
+    let checker = if checker_mode == CheckerMode::Off {
+        None
+    } else {
+        Some(Arc::new(MemChecker::new(checker_mode)))
+    };
+    if let Some(checker) = &checker {
+        for bus in platform.buses.mem_buses.values() {
+            bus.set_checker(Arc::clone(checker) as Arc<dyn Checker>);
+        }
+    }
+
+    for warning in &platform.warnings {
+        warn!(target: "platform", "{warning}");
+    }
+    for (id, actual) in &platform.fidelity {
+        let requested = platform
+            .requested_fidelity
+            .get(id)
+            .and_then(|request| *request)
+            .map(FidelityRequest::name)
+            .unwrap_or("default");
+        info!(
+            target: "platform",
+            "fidelity {id}: requested={requested} actual={}",
+            actual.name()
+        );
+    }
+
+    let units = platform.unit_reg.all_units();
+    let mut exec_units = Vec::new();
+    for unit in platform.unit_reg.executable_units() {
+        let guard = unit
+            .lock()
+            .map_err(|_| "unit registry mutex poisoned".to_string())?;
+        let id = guard.id().as_str().to_string();
+        let kind = guard.kind().to_string();
+        drop(guard);
+        exec_units.push((id, kind, Arc::clone(&unit)));
+    }
+    let sync_buses = platform.buses.sync_buses.into_values().collect();
+    Ok(BuiltPlatform {
+        units,
+        exec_units,
+        sync_buses,
+        checker,
+    })
 }
 
-fn create_mem_target(desc: &UnitDesc) -> Result<Option<Arc<dyn MemTarget>>, String> {
+fn create_mem_target(ctx: &UnitBuildCtx<'_>) -> OmniResult<Arc<dyn MemTarget>> {
+    let desc = ctx.desc;
     match desc.kind.as_str() {
         "rhetsim-mem-dram" => {
             let size = cfg_usize(
@@ -898,16 +2208,27 @@ fn create_mem_target(desc: &UnitDesc) -> Result<Option<Arc<dyn MemTarget>>, Stri
                 cfg_usize(&desc.config, "size_mb", 64) * 1024 * 1024,
             );
             let base = cfg_u64(&desc.config, "base", 0);
-            Ok(Some(Arc::new(rhetsim_mem_dram::Dram::with_base(
-                &desc.id, size, base,
-            ))))
+            if ctx.fidelity != FidelityLevel::Functional {
+                let timing = MemoryTiming::new(
+                    cfg_u64(&desc.config, "latency_ns", 80),
+                    cfg_u64(&desc.config, "bandwidth_gbps", 25),
+                    cfg_u64(&desc.config, "queue_depth", 16) as u32,
+                );
+                Ok(Arc::new(rhetsim_mem_dram::Dram::with_timing(
+                    &desc.id, size, base, timing,
+                )))
+            } else {
+                Ok(Arc::new(rhetsim_mem_dram::Dram::with_base(
+                    &desc.id, size, base,
+                )))
+            }
         }
         "rhetsim-mem-sram" => {
             let size = cfg_usize(&desc.config, "size", 4096);
             let base = cfg_u64(&desc.config, "base", 0);
-            Ok(Some(Arc::new(rhetsim_mem_sram::Sram::with_base(
+            Ok(Arc::new(rhetsim_mem_sram::Sram::with_base(
                 &desc.id, size, base,
-            ))))
+            )))
         }
         "rhetsim-mem-gddr" => {
             let size = cfg_usize(
@@ -916,103 +2237,162 @@ fn create_mem_target(desc: &UnitDesc) -> Result<Option<Arc<dyn MemTarget>>, Stri
                 cfg_usize(&desc.config, "size_mb", 64) * 1024 * 1024,
             );
             let base = cfg_u64(&desc.config, "base", 0);
-            Ok(Some(Arc::new(rhetsim_mem_gddr::Gddr::with_base(
+            Ok(Arc::new(rhetsim_mem_gddr::Gddr::with_base(
                 &desc.id, size, base,
-            ))))
+            )))
         }
-        _ => Ok(None),
+        other => Err(OmniError::InvalidConfig(format!(
+            "'{other}' is not a registered memory kind"
+        ))),
     }
 }
 
-fn create_unit(
-    desc: &UnitDesc,
-    buses: &HashMap<String, Arc<MemBus>>,
-    bus_descs: &[BusDesc],
-) -> Result<Option<Box<dyn Unit>>, String> {
-    let bus = find_bus_for_initiator(&desc.id, buses, bus_descs);
+fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
+    let desc = ctx.desc;
+    let bus = ctx.mem_bus.clone();
+    let manifest_dir = ctx.manifest_dir;
 
     match desc.kind.as_str() {
         "rhetsim-cpu-riscv" => {
             let mem_base = cfg_u64(&desc.config, "mem_base", 0x8000_0000);
-            let cpu_type = cfg_riscv_cpu_type(&desc.config)?;
+            let cpu_type = cfg_riscv_cpu_type(&desc.config).map_err(OmniError::InvalidConfig)?;
             if let Some(bus) = bus {
-                Ok(Some(Box::new(rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
+                Ok(Box::new(rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
                     &desc.id, bus, mem_base, cpu_type,
-                ))))
+                )))
             } else {
                 let mem_size = cfg_usize(&desc.config, "mem_size", 64 * 1024);
-                Ok(Some(Box::new(rhetsim_cpu_riscv::RiscvCpu::new_with_type(
+                Ok(Box::new(rhetsim_cpu_riscv::RiscvCpu::new_with_type(
                     &desc.id, mem_size, mem_base, cpu_type,
-                ))))
+                )))
             }
         }
         "rhetsim-cpu-arm" => {
             let mem_base = cfg_u64(&desc.config, "mem_base", 0);
             if let Some(bus) = bus {
-                Ok(Some(Box::new(rhetsim_cpu_arm::cpu::ArmCpu::with_bus(
+                Ok(Box::new(rhetsim_cpu_arm::cpu::ArmCpu::with_bus(
                     &desc.id, bus, mem_base,
-                ))))
+                )))
             } else {
-                Err(format!(
+                Err(OmniError::InvalidConfig(format!(
                     "ARM CPU '{}' requires a MemBus (no flat-memory mode)",
                     desc.id
-                ))
+                )))
             }
         }
-        "rhetsim-cpu-mock" => Ok(Some(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id)))),
+        #[cfg(target_arch = "x86_64")]
+        "rhetsim-cpu-x86" => {
+            crate::x86_manifest::create(desc, manifest_dir, bus).map_err(OmniError::InvalidConfig)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        "rhetsim-cpu-x86" => Err(OmniError::InvalidConfig(format!(
+            "x86 CPU '{}': KVM execution is only supported on x86_64 hosts",
+            desc.id
+        ))),
+        "rhetsim-cpu-mock" => Ok(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id))),
         "rhetsim-accel-gpgpu" => {
             let vram_size = cfg_usize(&desc.config, "vram_size", 64 * 1024);
-            Ok(Some(Box::new(rhetsim_accel_gpgpu::Gpgpu::new(
-                &desc.id, vram_size,
-            ))))
+            if ctx.fidelity != FidelityLevel::Functional {
+                let timing = rhetsim_accel_gpgpu::GpgpuTiming {
+                    clock_hz: cfg_u64(&desc.config, "clock_hz", 1_000_000_000),
+                    sm_count: cfg_u64(&desc.config, "sm_count", 2) as u32,
+                    ipc_per_sm: cfg_u64(&desc.config, "ipc_per_sm", 1) as u32,
+                    memory: MemoryTiming::new(
+                        cfg_u64(&desc.config, "latency_ns", 80),
+                        cfg_u64(&desc.config, "bandwidth_gbps", 25),
+                        cfg_u64(&desc.config, "queue_depth", 16) as u32,
+                    ),
+                    overlap: ctx.fidelity != FidelityLevel::Approximate,
+                };
+                Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::with_timing(
+                    &desc.id, vram_size, timing,
+                )))
+            } else {
+                Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::new(
+                    &desc.id, vram_size,
+                )))
+            }
         }
-        "rhetsim-io-uart" => Ok(Some(Box::new(rhetsim_io_uart::Uart::new(&desc.id)))),
+        "rhetsim-io-uart" => Ok(Box::new(rhetsim_io_uart::Uart::new(&desc.id))),
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);
             let base = cfg_u64(&desc.config, "base", 0x0200_0000);
-            Ok(Some(Box::new(rhetsim_intc_clint::Clint::new(
+            Ok(Box::new(rhetsim_intc_clint::Clint::new(
                 &desc.id, num_harts, base,
-            ))))
+            )))
         }
         "rhetsim-intc-plic" => {
             let num_sources = cfg_usize(&desc.config, "num_sources", 64);
             let num_contexts = cfg_usize(&desc.config, "num_contexts", 2);
             let base = cfg_u64(&desc.config, "base", 0x0C00_0000);
-            Ok(Some(Box::new(rhetsim_intc_plic::Plic::new(
+            Ok(Box::new(rhetsim_intc_plic::Plic::new(
                 &desc.id,
                 num_sources,
                 num_contexts,
                 base,
-            ))))
+            )))
         }
         "rhetsim-intc-gicv3" => {
             let num_cpus = cfg_usize(&desc.config, "num_cpus", 1);
             let num_spis = cfg_usize(&desc.config, "num_irqs", 64);
             let base = cfg_u64(&desc.config, "base", 0x0800_0000);
-            Ok(Some(Box::new(rhetsim_intc_gicv3::Gicv3::new(
+            Ok(Box::new(rhetsim_intc_gicv3::Gicv3::new(
                 &desc.id, num_cpus, num_spis, base,
-            ))))
+            )))
         }
-        _ => {
-            info!(target: "platform", "Unknown unit kind '{}', skipping '{}'", desc.kind, desc.id);
-            Ok(None)
-        }
+        other => Err(OmniError::InvalidConfig(format!(
+            "unsupported unit kind '{other}'"
+        ))),
     }
 }
 
-fn find_bus_for_initiator(
-    unit_id: &str,
-    buses: &HashMap<String, Arc<MemBus>>,
-    bus_descs: &[BusDesc],
-) -> Option<Arc<MemBus>> {
-    for desc in bus_descs {
-        if let BusDesc::Mem { id, initiators, .. } = desc {
-            if initiators.iter().any(|i| i == unit_id) {
-                return buses.get(id).cloned();
-            }
-        }
+fn report_checker(checker: Option<&Arc<MemChecker>>) {
+    let Some(checker) = checker else {
+        return;
+    };
+    let violations = checker.violations();
+    if violations.is_empty() {
+        info!(target: "checker", "no access violations");
+        return;
     }
-    None
+    warn!(
+        target: "checker",
+        "{} access violation(s)",
+        violations.len()
+    );
+    for violation in violations.iter().take(20) {
+        warn!(target: "checker", "{violation}");
+    }
+    if violations.len() > 20 {
+        warn!(
+            target: "checker",
+            "{} more violation(s) suppressed",
+            violations.len() - 20
+        );
+    }
+}
+
+fn parse_checker(value: &str) -> Option<CheckerMode> {
+    match value {
+        "off" => Some(CheckerMode::Off),
+        "warn" => Some(CheckerMode::Warn),
+        "fail" => Some(CheckerMode::Fail),
+        _ => None,
+    }
+}
+
+fn parse_fidelity(value: &str) -> Option<FidelityRequest> {
+    match value {
+        "fast" => Some(FidelityRequest::Fast),
+        "balanced" => Some(FidelityRequest::Balanced),
+        "accurate" => Some(FidelityRequest::Accurate),
+        "functional" => Some(FidelityRequest::Functional),
+        "analytical" => Some(FidelityRequest::Analytical),
+        "loose" => Some(FidelityRequest::Loose),
+        "approximate" => Some(FidelityRequest::Approximate),
+        "cycle_accurate" => Some(FidelityRequest::CycleAccurate),
+        _ => None,
+    }
 }
 
 fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String> {
@@ -1020,7 +2400,7 @@ fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String
         .get("cpu_type")
         .and_then(|v| v.as_str())
         .or_else(|| config.get("isa").and_then(|v| v.as_str()))
-        .unwrap_or("rhetsim-rv64imac");
+        .unwrap_or_else(|| RiscvCpuType::default().name());
     let cpu_type = RiscvCpuType::parse(name)?;
     cpu_type.ensure_implemented()?;
     Ok(cpu_type)
@@ -1051,6 +2431,10 @@ impl RawTermGuard {
             libc::tcgetattr(libc::STDIN_FILENO, &mut orig);
             let mut raw = orig;
             libc::cfmakeraw(&mut raw);
+            // Keep output newline translation: cfmakeraw() clears OPOST, which
+            // would make every simulator log and guest "\n" continue at the
+            // previous column instead of returning to the left margin.
+            raw.c_oflag |= libc::OPOST | libc::ONLCR;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
             Self { orig }
         }

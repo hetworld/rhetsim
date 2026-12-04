@@ -5,6 +5,7 @@
 
 pub mod backend;
 pub mod bus;
+pub mod checker;
 pub mod coherence;
 pub mod dataflow;
 pub mod diag;
@@ -16,15 +17,18 @@ pub mod registry;
 pub mod security;
 pub mod snapshot;
 pub mod unit;
+pub mod wake;
 
 /// 常用类型重导出
 pub mod prelude {
     pub use crate::backend::execution::ExecutionBackend;
     pub use crate::backend::timing::{TimingKind, TimingModel};
+    pub use crate::backend::transaction::{Completion, CompletionStatus, Request, RequestOp};
+    pub use crate::checker::{Checker, CheckerMode, MemChecker, Violation};
     pub use crate::dataflow::{DataDesc, DataEndpoint, DataOp};
     pub use crate::error::{OmniError, OmniResult};
     pub use crate::irq::{IrqLine, IrqLineSource, IrqSink, IrqSource, MsiSender};
-    pub use crate::mem::{MemAccess, MemAccessSize, MemAttrs, MemSpace, MemTarget};
+    pub use crate::mem::{MemAccess, MemAccessSize, MemAttrs, MemSpace, MemTarget, MemoryTiming};
     pub use crate::registry::UnitRegistry;
     pub use crate::snapshot::{PlatformSnapshot, UnitSnapshot};
     pub use crate::unit::{BootStep, RealizeCtx, Unit, UnitCaps, UnitId};

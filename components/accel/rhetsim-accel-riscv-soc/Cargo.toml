@@ -1,0 +1,15 @@
+[package]
+name = "rhetsim-accel-riscv-soc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { workspace = true }
+rhetsim-core = { workspace = true }
+rhetsim-fdt = { workspace = true }
+rhetsim-bus-pci = { path = "../../bus/rhetsim-bus-pci" }
+rhetsim-cpu-riscv = { path = "../../cpu/rhetsim-cpu-riscv" }
+rhetsim-intc-clint = { path = "../../intc/rhetsim-intc-clint" }
+rhetsim-intc-plic = { path = "../../intc/rhetsim-intc-plic" }
+rhetsim-io-uart = { path = "../../io/rhetsim-io-uart" }
+rhetsim-mem-dram = { path = "../../memory/rhetsim-mem-dram" }

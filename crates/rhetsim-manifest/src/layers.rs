@@ -1,0 +1,315 @@
+//! SoC / Board / Machine composition.
+//!
+//! A machine names one board; the board names the SoC it contains. The loader
+//! merges the three layers and the machine's boot description into the same
+//! flat [`Manifest`] the rest of the simulator already consumes: there are no
+//! runtime topology objects, and a flat manifest keeps working unchanged.
+//!
+//! A machine may also name the SoC directly (`soc = ...` in the machine file)
+//! for older two-layer compositions; naming a SoC in both the machine and the
+//! board is an error.
+//!
+//! Layer files use the flat schema minus `[boot]`; the machine owns firmware,
+//! kernel, initrd, DTB and bootargs. SoC and board layers may both contribute
+//! units and buses. A bus with the same id in both layers is merged field by
+//! field (for example the SoC contributes the initiators and interrupt
+//! controllers, while the board maps DRAM and external devices into it).
+
+use crate::manifest::{BootDesc, BusDesc, Manifest, UnitDesc};
+use rhetsim_core::error::{OmniError, OmniResult};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+/// A machine composes one board (which contains its SoC) and owns the boot
+/// assets. Older two-layer machines may name the SoC directly instead.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineDef {
+    pub name: String,
+    #[serde(default)]
+    pub soc: Option<PathBuf>,
+    pub board: PathBuf,
+    #[serde(default)]
+    pub boot: BootDesc,
+}
+
+/// One declarative layer: chip (SoC) or board.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerDef {
+    pub name: String,
+    /// SoC contained by this board layer (relative to the board file).
+    #[serde(default)]
+    pub soc: Option<PathBuf>,
+    /// ISA string the layer expects the board DTB to advertise.
+    #[serde(default)]
+    pub isa: Option<String>,
+    /// CPU profile every `cpu_type` in this layer must use.
+    #[serde(default)]
+    pub cpu_profile: Option<String>,
+    /// Board device-tree source (relative to the layer file). Optional.
+    #[serde(default)]
+    pub dts: Option<String>,
+    #[serde(default)]
+    pub templates: Vec<UnitDesc>,
+    #[serde(default)]
+    pub units: Vec<UnitDesc>,
+    #[serde(default)]
+    pub buses: Vec<BusDesc>,
+}
+
+/// Layers loaded from disk plus the flat manifest they resolve to.
+pub struct ResolvedLayers {
+    pub manifest: Manifest,
+    pub soc: LayerDef,
+    pub board: LayerDef,
+    pub machine: MachineDef,
+    /// Merged ISA declaration from the SoC and board layers.
+    pub isa: Option<String>,
+    /// Merged CPU-profile declaration from the SoC and board layers.
+    pub cpu_profile: Option<String>,
+    /// Directory of the machine file; `boot.dtb` is resolved against it.
+    pub base_dir: PathBuf,
+    /// Directory of the board layer file; `dts` is resolved against it.
+    pub board_dir: PathBuf,
+}
+
+/// True when a parsed TOML document is a machine composition rather than a
+/// flat manifest.
+pub fn is_layered_toml(value: &toml::Value) -> bool {
+    value.get("soc").is_some() || value.get("board").is_some()
+}
+
+pub fn load_layered(path: &Path) -> OmniResult<ResolvedLayers> {
+    let text = std::fs::read_to_string(path)?;
+    let machine: MachineDef = toml::from_str(&text)
+        .map_err(|e| OmniError::InvalidConfig(format!("{}: {e}", path.display())))?;
+
+    let base_dir = parent_dir(path);
+    let board_path = resolve(&base_dir, &machine.board);
+    let board = load_layer(&board_path)?;
+    let board_dir = parent_dir(&board_path);
+    let soc_path = match (&machine.soc, &board.soc) {
+        (Some(path), None) => resolve(&base_dir, path),
+        (None, Some(path)) => resolve(&board_dir, path),
+        (Some(_), Some(_)) => {
+            return Err(OmniError::InvalidConfig(format!(
+                "{}: the machine and its board both name a SoC; keep one",
+                path.display()
+            )))
+        }
+        (None, None) => {
+            return Err(OmniError::InvalidConfig(format!(
+                "{}: neither the machine nor its board names a SoC",
+                path.display()
+            )))
+        }
+    };
+    let soc = load_layer(&soc_path)?;
+
+    let isa = merged_declaration("isa", &soc.isa, &board.isa)?;
+    let cpu_profile = merged_declaration("cpu_profile", &soc.cpu_profile, &board.cpu_profile)?;
+    let manifest = merge(&machine, &soc, &board)?;
+
+    Ok(ResolvedLayers {
+        manifest,
+        soc,
+        board,
+        machine,
+        isa,
+        cpu_profile,
+        base_dir,
+        board_dir,
+    })
+}
+
+fn load_layer(path: &Path) -> OmniResult<LayerDef> {
+    let text = std::fs::read_to_string(path)?;
+    toml::from_str(&text).map_err(|e| OmniError::InvalidConfig(format!("{}: {e}", path.display())))
+}
+
+fn parent_dir(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new(".")).to_path_buf()
+}
+
+fn resolve(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn merged_declaration(
+    field: &str,
+    soc: &Option<String>,
+    board: &Option<String>,
+) -> OmniResult<Option<String>> {
+    match (soc, board) {
+        (Some(a), Some(b)) if a != b => Err(OmniError::InvalidConfig(format!(
+            "SoC and board layers disagree on '{field}': '{a}' vs '{b}'"
+        ))),
+        (Some(a), _) => Ok(Some(a.clone())),
+        (_, Some(b)) => Ok(Some(b.clone())),
+        _ => Ok(None),
+    }
+}
+
+fn merge(machine: &MachineDef, soc: &LayerDef, board: &LayerDef) -> OmniResult<Manifest> {
+    let mut buses = soc.buses.clone();
+    for bus in &board.buses {
+        merge_bus(&mut buses, bus)?;
+    }
+
+    Ok(Manifest {
+        name: machine.name.clone(),
+        templates: soc
+            .templates
+            .iter()
+            .chain(board.templates.iter())
+            .cloned()
+            .collect(),
+        units: soc
+            .units
+            .iter()
+            .chain(board.units.iter())
+            .cloned()
+            .collect(),
+        buses,
+        boot: machine.boot.clone(),
+    })
+}
+
+fn merge_bus(buses: &mut Vec<BusDesc>, incoming: &BusDesc) -> OmniResult<()> {
+    let Some(index) = buses.iter().position(|bus| bus.id() == incoming.id()) else {
+        buses.push(incoming.clone());
+        return Ok(());
+    };
+
+    match (&mut buses[index], incoming) {
+        (
+            BusDesc::Mem {
+                initiators,
+                overlap,
+                targets,
+                ..
+            },
+            BusDesc::Mem {
+                initiators: new_initiators,
+                overlap: new_overlap,
+                targets: new_targets,
+                ..
+            },
+        ) => {
+            union(initiators, new_initiators);
+            *overlap = *overlap || *new_overlap;
+            targets.extend(new_targets.iter().cloned());
+        }
+        (
+            BusDesc::Irq { connections, .. },
+            BusDesc::Irq {
+                connections: new_connections,
+                ..
+            },
+        ) => connections.extend(new_connections.iter().cloned()),
+        (
+            BusDesc::Reset { connections, .. },
+            BusDesc::Reset {
+                connections: new_connections,
+                ..
+            },
+        ) => connections.extend(new_connections.iter().cloned()),
+        (
+            BusDesc::Power { connections, .. },
+            BusDesc::Power {
+                connections: new_connections,
+                ..
+            },
+        ) => connections.extend(new_connections.iter().cloned()),
+        (
+            BusDesc::Data {
+                producers,
+                consumers,
+                ..
+            },
+            BusDesc::Data {
+                producers: new_producers,
+                consumers: new_consumers,
+                ..
+            },
+        ) => {
+            union(producers, new_producers);
+            union(consumers, new_consumers);
+        }
+        (
+            BusDesc::Sync {
+                participants,
+                time_quantum_ns,
+                ..
+            },
+            BusDesc::Sync {
+                participants: new_participants,
+                time_quantum_ns: new_quantum,
+                ..
+            },
+        ) => {
+            union(participants, new_participants);
+            *time_quantum_ns = (*time_quantum_ns).max(*new_quantum);
+        }
+        (
+            BusDesc::Pcie {
+                root_complex,
+                endpoints,
+                ..
+            },
+            BusDesc::Pcie {
+                root_complex: new_root,
+                endpoints: new_endpoints,
+                ..
+            },
+        ) => {
+            if root_complex != new_root {
+                return Err(OmniError::InvalidConfig(format!(
+                    "bus '{}' has conflicting PCIe root complexes: '{root_complex}' vs '{new_root}'",
+                    incoming.id()
+                )));
+            }
+            endpoints.extend(new_endpoints.iter().cloned());
+        }
+        (
+            BusDesc::Interconnect {
+                addr_mode, nodes, ..
+            },
+            BusDesc::Interconnect {
+                addr_mode: new_mode,
+                nodes: new_nodes,
+                ..
+            },
+        ) => {
+            if addr_mode != new_mode {
+                return Err(OmniError::InvalidConfig(format!(
+                    "bus '{}' has conflicting interconnect address modes: '{addr_mode}' vs '{new_mode}'",
+                    incoming.id()
+                )));
+            }
+            union(nodes, new_nodes);
+        }
+        (existing, _) => {
+            return Err(OmniError::InvalidConfig(format!(
+                "bus '{}' is declared as both '{}' and '{}'",
+                incoming.id(),
+                existing.kind_name(),
+                incoming.kind_name()
+            )))
+        }
+    }
+    Ok(())
+}
+
+fn union(values: &mut Vec<String>, new_values: &[String]) {
+    for value in new_values {
+        if !values.contains(value) {
+            values.push(value.clone());
+        }
+    }
+}

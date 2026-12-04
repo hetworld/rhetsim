@@ -90,7 +90,10 @@ Fault(FaultKind),
 
 ### 4.2  TimingModel — 时序模型
 
-与 ExecutionBackend 正交。描述 Unit 如何参与全局时间推进，是 SyncBus 协调混合精度仿真的基础。
+与 ExecutionBackend 正交。Unit 通过 `Unit::timing_model()` 暴露可选的
+TimingModel。SyncBus 按 Unit id 绑定参与者，推进到最小的 `next_event_ns`，
+并在该时间通知所有已绑定模型。只有存在非 Untimed 参与者时，Scheduler 才进入
+事件驱动模式；否则保持原量子循环。
 
 ```rust
 // rhetsim-core/src/backend/timing.rs
@@ -103,9 +106,9 @@ pub enum TimingKind {
 /// 适用：功能仿真 CPU、UART、简单外设
 Untimed,
 
-/// 事务级时序；exec() 处理一批事务后上报消耗时间
+/// 事务级时序；事件推进模型
 /// 适用：Cache、DDR、NPU 性能模型
-LooseTiming,
+Loose,
 
 /// 周期精确；每个时钟周期都必须与 SyncBus 同步
 /// 适用：RTL on FPGA，是 SyncBus 的节拍器
@@ -113,27 +116,72 @@ CycleAccurate,
 }
 
 pub trait TimingModel: Send + Sync {
-fn timing_kind(&self) -> TimingKind;
-
-/// 当前仿真时间（纳秒）
-fn now_ns(&self) -> u64;
-
-/// SyncBus 调用：请推进到 target_ns
-/// Untimed: 直接更新内部时钟
-/// LooseTiming: 处理积压事务，更新时钟，返回实际到达时间
-/// CycleAccurate: 驱动 FPGA 执行到对应周期数
-fn advance_to(&mut self, target_ns: u64) -> OmniResult<u64>;
-
-/// 下一个需要 SyncBus 关注的事件时间
-/// None 表示无待处理事件
+/// 下一个事件的绝对时间；None 表示无待处理事件
 fn next_event_ns(&self) -> Option<u64>;
 
-/// 时钟频率（Hz），CycleAccurate 必须实现
-fn clock_hz(&self) -> Option<u64> { None }
+/// SyncBus 推进到 now_ns 时调用
+fn advance(&mut self, now_ns: u64) -> OmniResult<()>;
+
+fn timing_kind(&self) -> TimingKind;
 }
 ```
 
-### 4.3  MemTarget / MemSpace — 内存子系统
+### 4.3  事务/完成接口 — Transaction / Completion
+
+memory、DMA、中断投递和加速器 kernel 共用的提交/完成语义。L0 组件保留同步
+快路径；完成结果把状态、建模时间和功能工作单元分开报告，避免把 SIMT
+step 数静默当成纳秒。
+
+```rust
+// rhetsim-core/src/backend/transaction.rs
+```
+
+```rust
+pub type TransactionId = u64;
+
+pub enum RequestOp {
+    MemRead  { addr: u64, size: MemAccessSize, initiator: u32 },
+    MemWrite { addr: u64, size: MemAccessSize, value: u64, initiator: u32 },
+    DmaCopy  { src: u64, dst: u64, len: u64 },
+    Irq      { level: bool },
+    Accel    { opcode: u32, args: [u64; 4] },
+    Kernel   { entry: u64, grid: [u32; 3], block: [u32; 3], args: u64 },
+}
+
+pub struct Request {
+    pub op: RequestOp,
+    pub submit_time_ns: u64,
+}
+
+pub struct Completion {
+    pub id: TransactionId,
+    pub status: CompletionStatus,   // Ok | Error(TransactionError)
+    pub submit_time_ns: u64,
+    pub time_ns: u64,               // submit_time_ns + duration_ns
+    pub duration_ns: u64,           // 建模服务时间
+    pub work_units: u64,            // 字节 / 元素 / SIMT step
+    pub value: u64,                 // 读数据 / 结果 / 关联值
+}
+
+pub trait TransactionEngine: Send + Sync {
+    /// 同步快路径：立即执行并返回完成结果。
+    fn submit(&self, request: Request) -> OmniResult<Completion>;
+
+    /// 同一份工作进入异步队列，供轮询（L0 可能提前完成）。
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId>;
+    fn poll_completion(&self) -> Option<Completion>;
+    fn pending(&self) -> usize;
+}
+```
+
+L0 参考适配器：`MemTransaction`（基于 `MemBus`）和 `IrqTransaction`
+（基于 `IrqLine`）。`DmaEngine`、`Gpgpu` 实现 `TransactionEngine`；
+`Unit::as_transaction_engine()` 提供通用访问入口。
+
+> L0 兼容性：功能级引擎暂时按“一个工作单元 = 一纳秒”输出占位时间，保持
+> 现有 scheduler 统计不变；L1+ 模型只替换 `duration_ns`，不改变本接口。
+
+### 4.4  MemTarget / MemSpace — 内存子系统
 
 ```rust
 // rhetsim-core/src/mem.rs
@@ -247,7 +295,7 @@ fn flush_tlb(&mut self, asid: Option<u64>);
 }
 ```
 
-### 4.4  IrqLine / IrqSink / IrqSource — 中断子系统
+### 4.5  IrqLine / IrqSink / IrqSource — 中断子系统
 
 ```rust
 // rhetsim-core/src/irq.rs
@@ -297,7 +345,7 @@ fn send_msi(&self, desc: &MsiDesc) -> OmniResult<()>;
 }
 ```
 
-### 4.5  Unit Trait — 核心组合接口
+### 4.6  Unit Trait — 核心组合接口
 
 所有硬件实体的统一抽象。ARM CPU、NPU、DPU、UART 在框架层面通过此 trait 完全对等。
 
@@ -337,6 +385,10 @@ const COMPOSITE   = 0x10;
 const DEBUGGABLE  = 0x20;
 /// 支持快照
 const SNAPSHOTTABLE = 0x40;
+/// 支持事务/完成接口
+const TRANSACTIONAL = 0x80;
+/// 参与 SyncBus 时序推进（实现 TimingModel）
+const TIMED         = 0x100;
 }
 }
 
@@ -364,6 +416,9 @@ fn execution_backend(&mut self)
 
 fn timing_model(&mut self)
 -> Option<&mut dyn TimingModel> { None }
+
+fn as_transaction_engine(&self)
+-> Option<&dyn TransactionEngine> { None }
 
 fn as_mem_target(&self)
 -> Option<&dyn MemTarget> { None }
@@ -421,7 +476,7 @@ pub kind:    IrqKind,
 pub enum IrqKind { LevelSensitive, EdgeTriggered, Msi }
 ```
 
-### 4.6  Dataflow 接口 — 高带宽数据流
+### 4.7  Dataflow 接口 — 高带宽数据流
 
 用于 NPU/DPU 等加速器与内存之间的大块数据传输，与 MemBus 分离以避免 MMIO 路径的开销。
 
@@ -462,7 +517,7 @@ Custom(u32),
 }
 ```
 
-### 4.7  UnitRegistry — 全局单元注册表
+### 4.8  UnitRegistry — 全局单元注册表
 
 ```rust
 // rhetsim-core/src/registry.rs
@@ -496,7 +551,7 @@ pub fn executable_units(&self)
 }
 ```
 
-### 4.8 安全执行接口（P0 预留，P2 实现）
+### 4.9 安全执行接口（P0 预留，P2 实现）
 
 为支持 TrustZone（场景十二）和机密虚拟化（场景十三，P2），在 rhetsim-core 预留安全相关接口。P0 阶段接口存在但不产生实际隔离效果（no-op），P2 阶段实现真正的安全域检查。
 
@@ -587,7 +642,7 @@ Ok(())   // P2 实现真正的隔离检查
 }
 ```
 
-### 4.9 CoherenceDomain — 缓存一致性域（P2 接口占位）
+### 4.10 CoherenceDomain — 缓存一致性域（P2 接口占位）
 
 为支持 CXL.cache（场景八，P2），预留缓存一致性域接口。CXL.cache 允许设备缓存 Host 内存，需要一致性协议（snoop/invalidate）支持。P2 之前只定义接口，不接入 MemBus。
 
@@ -625,7 +680,7 @@ pub members:  Vec<UnitId>,
 }
 ```
 
-### 4.10 AddressTranslator Stage-2 扩展（P1）
+### 4.11 AddressTranslator Stage-2 扩展（P1）
 
 为支持嵌套虚拟化（场景十一），AddressTranslator 扩展 Stage-2 地址转换接口（IPA → PA）。Stage-2 由 Hypervisor（EL2）控制，用于隔离不同 VM 的物理地址空间。
 
@@ -1561,6 +1616,12 @@ pub signature:  Option<String>,
 }
 ```
 
+`fidelity` 接受用户预设（`fast` -> functional、`balanced` -> loose、
+`accurate` -> approximate）或显式等级（`functional`、`analytical`、`loose`、
+`approximate`、`cycle_accurate`）。缺省使用组件默认等级；请求组件不支持的
+等级会报错并列出支持集合。`Platform` 同时报告请求值和解析后的实际等级。
+CLI `--fidelity fast|balanced|accurate` 在 manifest 模式下覆盖所有单元。
+
 ### 6.2  UnitDesc — Unit 声明
 
 ```
@@ -1579,6 +1640,10 @@ pub template: Option<String>,
 pub backend:  BackendKind,
 #[serde(default)]
 pub timing:   TimingKind,
+/// 请求的保真度：预设（fast/balanced/accurate）或显式等级；
+/// None 使用组件默认值
+#[serde(default)]
+pub fidelity: Option<FidelityRequest>,
 
 // ── 组件特定配置（由各组件定义 schema）───────────────
 #[serde(default)]
@@ -1985,6 +2050,53 @@ static SCHEMA_JSON: &str = r#"{
 }"#;
 ```
 
+### 6.8  SoC / Board / Machine 分层组合
+
+扁平 Manifest 仍是运行时格式：Realizer、CLI 和所有组件依然只消费一个
+`Manifest`。分层组合只是一种编写格式，在加载时解析成该扁平 Manifest。
+
+```toml
+# platforms/reference/embedded/riscv-virt/machine.toml
+name = "riscv-virt"
+board = "board.toml"
+
+[boot]
+dtb = "soc/riscv-virt.dtb"
+```
+
+- **SoC**（`soc/<profile>.toml`）— 芯片级单元（CPU 核、CLINT、PLIC）、芯片侧
+  地址映射，以及 CPU 配置档/ISA 声明。
+- **Board**（`board.toml`）— DRAM、外部设备和板级地址窗口；通过
+  `soc = "soc/riscv-virt.toml"` 指定它包含的 SoC，可选声明板级 `dts`。
+- **Machine**（`machine.toml`）— 选择一块 board，并持有 firmware、kernel、
+  initrd、DTB 和 bootargs。
+
+语义层级是 machine ⊃ board ⊃ soc：machine 指定 board，board 指定 SoC。兼容
+旧的二层写法：machine 可以直接 `soc = ...`；同时在 machine 和 board 指定 SoC
+会报错。
+
+board 和 SoC 层都可以贡献 units 和 buses。两层中 `id` 相同的 bus 会合并：initiators/
+participants 取并集，targets/connections 依次追加；必须一致的字（PCIe root
+complex、interconnect 地址模式）会做校验。
+
+加载器会对合并后的 Manifest 做校验：
+
+1. unit、bus、template 的 id 唯一（`count` 展开后）。
+2. 所有 bus、IRQ、reset、power、PCIe、interconnect 引用都能解析到 unit；
+   接受 `soc.uart.tx`、`host.pcie-rc.perst#` 这类信号后缀。
+3. `MemBus` 上的内存 target 地址不重叠（除非 `overlap = true`）；范围来自
+   target 的 `size` 或内存单元的 `size`/`size_mb`。
+4. SoC 中所有 `cpu_type` 与声明的 `cpu_profile` 一致。
+5. SoC 声明的 ISA 与 machine 的 DTB 中 `riscv,isa` 一致（没有 DTB 时退回
+   board DTS）；`g`、`b` 别名会展开。
+
+扁平 Manifest 跳过第 4、5 条，保持完全兼容。参考 machine 位于
+`platforms/reference/embedded/`（`riscv-virt`、`k230`、`visionfive2`）、
+`platforms/reference/server/`（`riscv-virt-advanced`）和
+`platforms/reference/hetero/arm-riscv-gpgpu/`。每个机器目录有自己的
+board 和 `soc/` 目录；内置 board 刻意不共享，跨 machine 复用属于用户侧配置
+选择。可用 `rhetsim-cli <machine.toml> --flatten` 生成扁平运行时形式。
+
 ## 7  rhetsim-runtime — 运行时与调度层
 
 ```
@@ -2302,6 +2414,13 @@ TCG 通过 IrqLine 发出中断，不直接调用 IrqSink
 TCG IR 是内部实现细节，不暴露给其他 crate
 移植自 QEMU TCG，但接口边界完全重新定义
 ```
+
+> 当前实现：`TcgEngine` 负责 TB cache、分层编译和 dispatch
+> （`rhetsim-tcg/src/engine.rs`）；Cranelift RISC-V 与 ARM 前端分别位于
+> `frontends/riscv/` 和 `frontends/arm/`（ARM 前端覆盖核心整数子集，已接入
+> AArch64 CPU，未覆盖的指令回退解释器），宿主后端位于
+> `host_backends/x86_64/`。下面的接口是后续前端/后端的公共
+> 边界；自研 TCG IR 仍为计划中。
 
 ### 8.1  TcgEngine — TCG 引擎主接口
 
@@ -2765,9 +2884,6 @@ rhetsim-intc-gicv3/
 │   ├── gicr.rs         // Redistributor × N（Leaf Unit）
 │   ├── gicc.rs         // CPU Interface（Leaf Unit）
 │   └── schema.json     // 组件 config JSON Schema
-└── tests/
-├── unit_test.rs    // 单元测试（MockBackend + MockMemTarget）
-└── integ_test.rs   // 集成测试（最小 Platform）
 ```
 
 ### 10.2  Leaf Unit 标准模式
@@ -3049,7 +3165,7 @@ rhetsim/
 │   │       ├── engine.rs           # TcgEngine<F,B>
 │   │       ├── frontend.rs         # TcgFrontend trait / CpuState trait
 │   │       ├── host_backend.rs     # TcgHostBackend trait
-│   │       ├── ir.rs               # TcgIrBlock / TcgOp
+│   │       ├── ir.rs               # TcgBlock / CompiledBlock
 │   │       ├── optimizer.rs        # 常量折叠 / 死代码消除
 │   │       ├── tb_cache.rs         # TbCache
 │   │       ├── frontends/
@@ -3099,8 +3215,7 @@ rhetsim/
 │   │   ├── rhetsim-io-mailbox/     # 片上 Mailbox（双向中断）
 │   │   └── rhetsim-io-virtio/      # Virtio 总线 + 设备（blk/net/console）
 │   └── accel/
-│       ├── rhetsim-accel-gpgpu/    # GPGPU（SM + L2 + VRAM，Composite）
-│       └── rhetsim-accel-dpu/      # DPU（网络处理器，Composite）
+│       └── rhetsim-accel-gpgpu/    # GPGPU（SM + L2 + VRAM，Composite）
 │
 ├── platforms/                       # 预置 Platform Profile
 │   ├── embedded/                   # 嵌入式 SoC（RISC-V）
@@ -3108,31 +3223,9 @@ rhetsim/
 │   ├── hetero/                     # 异构加速平台
 │   └── extended/                   # 扩展版本功能接口占位（TimingBackend / RTL 协同等）
 │
-├── tools/
-│   ├── rhetsim-cli/                   # 命令行入口（注册所有组件）
-│   └── rhetsim-dbg/                   # GDB stub
-│
-└── tests/
-├── common/                     # 测试工具（MinimalPlatform / MockBackend）
-├── system/                     # 系统级测试入口（调用各子 crate 测试）
-├── integration/
-│   ├── scenario01_arm_riscv.rs    # 场景一：片上异构双核
-│   ├── scenario02_pcie_gpgpu.rs   # 场景二：PCIe GPGPU
-│   ├── scenario03_pcie_dpu.rs     # 场景三：PCIe DPU
-│   ├── scenario04_multi_gpu.rs    # 场景四：多卡互联
-│   ├── scenario05_embedded_soc.rs # 场景五：嵌入式 SoC
-│   ├── scenario06_network_proc.rs # 场景六：网络处理器
-│   ├── scenario07_smart_ssd.rs    # 场景七：SmartSSD
-│   ├── scenario08_cxl.rs          # 场景八：CXL 设备
-│   ├── scenario09_numa_server.rs  # 场景九：多路服务器 NUMA
-│   ├── scenario10_soc_numa.rs     # 场景十：大内存 SoC NUMA
-│   ├── scenario11_nested_virt.rs  # 场景十一：嵌套虚拟化
-│   ├── scenario12_trustzone.rs    # 场景十二：TrustZone / TEE
-│   ├── scenario13_cvm.rs          # 场景十三：机密虚拟化（P2）
-│   ├── scenario14_ai_server.rs    # 场景十四：AI 服务器全栈
-│   ├── scenario15_hetero_mem.rs   # 场景十五：异构内存平台
-│   └── scenario16_numa_gpu.rs     # 场景十六：NUMA + 多卡混合
-└── fixtures/                   # 测试用 Manifest JSON/TOML
+└── tools/
+    ├── rhetsim-cli/                   # 命令行入口（注册所有组件）
+    └── rhetsim-dbg/                   # GDB stub
 ```
 
 ### 11.2  Cargo.toml 约定

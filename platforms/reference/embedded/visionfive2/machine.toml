@@ -1,0 +1,8 @@
+# VisionFive 2 (JH7110, SiFive U74) composed with the reference virt board.
+# The simulator reuses the virt device map; JH7110-specific board devices and a
+# JH7110 DTS are not modelled yet.
+name = "visionfive2"
+board = "board.toml"
+
+[boot]
+dtb = "soc/u74.dtb"

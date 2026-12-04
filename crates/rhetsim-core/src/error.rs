@@ -60,6 +60,10 @@ pub enum OmniError {
     #[error("timeout: {0}")]
     Timeout(String),
 
+    /// 访问检查器违例
+    #[error("checker violation: {0}")]
+    CheckerViolation(String),
+
     /// 配置非法
     #[error("invalid config: {0}")]
     InvalidConfig(String),
