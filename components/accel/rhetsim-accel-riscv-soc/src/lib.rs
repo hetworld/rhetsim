@@ -22,7 +22,8 @@ use rhetsim_bus_pci::{PciConfig, PciFunction};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::irq::{IrqLine, IrqSink, MsiSender};
+use rhetsim_core::iommu::{DeviceId, IrqRemapTable};
+use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_core::time::{ClockDomain, HostTimeBridge, TimelineHandle};
 use rhetsim_cpu_riscv::{AtomicMonitor, RiscvCpu, RiscvCpuType, RiscvIrqLine};
@@ -180,6 +181,10 @@ pub(crate) struct State {
     pub(crate) msi: Arc<dyn MsiSender>,
     pub(crate) dma: DmaRegs,
     pub(crate) whitelist: [u8; WHITELIST_BYTES],
+    /// PCI bus/device/function id used as the interrupt remap device id.
+    pub(crate) device_id: u32,
+    /// Host-side MSI-X remap table (E3); empty means "use the guest table".
+    pub(crate) irq_remap: IrqRemapTable,
 }
 
 /// A PCIe endpoint that embeds the four-hart RISC-V SoC.
@@ -270,6 +275,8 @@ impl RiscvSocDevice {
                 ..DmaRegs::default()
             },
             whitelist: [0u8; WHITELIST_BYTES],
+            device_id: (u32::from(bdf.0) << 8) | (u32::from(bdf.1) << 3) | u32::from(bdf.2),
+            irq_remap: IrqRemapTable::new(),
         }));
         let dram = Arc::new(Dram::with_base(
             "riscv-soc-dram",
@@ -466,6 +473,78 @@ impl RiscvSocDevice {
     /// Attach the E2 timeline; inner/outer bridge samples are then recorded.
     pub fn attach_timeline(&mut self, timeline: Option<TimelineHandle>) {
         self.timeline = timeline;
+    }
+
+    /// PCI bus/device/function id used as the interrupt remap device id.
+    pub fn device_id(&self) -> u32 {
+        self.state.lock().map(|state| state.device_id).unwrap_or(0)
+    }
+
+    /// Program a host-side MSI-X remap entry for this function.
+    ///
+    /// Once any entry exists, the remap table is authoritative for the
+    /// function: masks and missing vectors do not fall back to the guest
+    /// MSI-X table.
+    pub fn program_irq_remap(&self, vector: u32, desc: MsiDesc) -> OmniResult<()> {
+        if vector as usize >= MSIX_VECTORS {
+            return Err(OmniError::InvalidConfig(format!(
+                "MSI-X vector {vector} is out of range (max {})",
+                MSIX_VECTORS - 1
+            )));
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+        state
+            .irq_remap
+            .program(DeviceId(state.device_id), vector, desc)
+    }
+
+    /// Look up the programmed remap entry (diagnostics/tests).
+    pub fn irq_remap(&self, vector: u32) -> OmniResult<MsiDesc> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+        state.irq_remap.lookup(DeviceId(state.device_id), vector)
+    }
+
+    /// Inject one MSI-X vector from the host side (diagnostics/fault tests).
+    pub fn raise_msi_vector(&self, vector: u32) -> OmniResult<()> {
+        if vector as usize >= MSIX_VECTORS {
+            return Err(OmniError::InvalidConfig(format!(
+                "MSI-X vector {vector} is out of range (max {})",
+                MSIX_VECTORS - 1
+            )));
+        }
+        msix::queue_msi(&self.state, vector as usize);
+        Ok(())
+    }
+
+    /// Function-level reset (FLR): invalidate this function's interrupt
+    /// remaps and pending MSI-X bits.
+    pub fn reset_function(&self) -> OmniResult<()> {
+        let device = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+            state.irq_remap.invalidate_device(DeviceId(state.device_id));
+            state.msix_pending = 0;
+            state.device_id
+        };
+        if let Some(timeline) = &self.timeline {
+            if let Ok(mut timeline) = timeline.lock() {
+                timeline.record_observed(
+                    self.host_bridge.sim_now_ns(),
+                    ClockDomain::KvmHost,
+                    "soc.flr",
+                    format!("device={device}"),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Sample the inner clock against the host-driven outer clock.
@@ -998,6 +1077,49 @@ mod tests {
         assert!(timeline.domain_monotonic(ClockDomain::Inner));
         assert!(timeline.is_monotonic());
         assert!(timeline.events().iter().all(|event| event.observed));
+    }
+
+    #[test]
+    fn irq_remap_overrides_the_guest_table_and_flr_invalidates_it() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 9), recorder.clone()).expect("device");
+        program_msix(&mut device, 0, 0xFEE0_0000, 0xAA, false);
+        enable_msix(&mut device);
+
+        let remapped = MsiDesc {
+            addr: 0xFEED_0000,
+            data: 0xBB,
+            vector: 0,
+        };
+        device
+            .program_irq_remap(0, remapped)
+            .expect("program remap");
+        let entry = device.irq_remap(0).expect("lookup");
+        assert_eq!(
+            (entry.addr, entry.data, entry.vector),
+            (remapped.addr, remapped.data, remapped.vector)
+        );
+        assert!(device
+            .program_irq_remap(MSIX_VECTORS as u32, remapped)
+            .is_err());
+
+        device.raise_msi_vector(0).expect("raise remapped");
+        {
+            let sent = recorder.sent.lock().expect("sent");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                (sent[0].addr, sent[0].data, sent[0].vector),
+                (remapped.addr, remapped.data, remapped.vector)
+            );
+        }
+
+        device.reset_function().expect("FLR");
+        assert!(device.irq_remap(0).is_err());
+        device.raise_msi_vector(0).expect("raise fallback");
+        let sent = recorder.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].addr, 0xFEE0_0000);
+        assert_eq!(sent[1].data, 0xAA);
     }
 
     fn wait_until<F: FnMut() -> bool>(mut ready: F) {

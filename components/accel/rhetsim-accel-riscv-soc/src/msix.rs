@@ -6,6 +6,7 @@
 
 use crate::regs::MSIX_VECTORS;
 use crate::State;
+use rhetsim_core::iommu::DeviceId;
 use rhetsim_core::irq::MsiDesc;
 use std::sync::{Arc, Mutex};
 
@@ -48,7 +49,22 @@ pub(crate) fn queue_msi(state: &Arc<Mutex<State>>, vector: usize) {
             return;
         }
         guard.msix_pending &= !bit;
-        (Arc::clone(&guard.msi), entry_desc(&guard, vector))
+        let device = DeviceId(guard.device_id);
+        let desc = if guard.irq_remap.has_entries(device) {
+            match guard.irq_remap.lookup(device, vector as u32) {
+                Ok(desc) => desc,
+                Err(_) => {
+                    // A programmed remap table is authoritative: a missing or
+                    // masked vector stays pending instead of silently using
+                    // the guest table.
+                    guard.msix_pending |= bit;
+                    return;
+                }
+            }
+        } else {
+            entry_desc(&guard, vector)
+        };
+        (Arc::clone(&guard.msi), desc)
     };
     if sender.send_msi(&desc).is_err() {
         if let Ok(mut guard) = state.lock() {
