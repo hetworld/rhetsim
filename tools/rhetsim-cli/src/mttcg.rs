@@ -8,6 +8,7 @@ use crate::{
     TIMEBASE_HZ,
 };
 use rhetsim_core::backend::execution::ExecutionBackend;
+use rhetsim_core::time::{ClockDomain, TimelineHandle};
 use rhetsim_core::wake::WakeHook;
 use rhetsim_cpu_riscv::{csr, AtomicMonitor, RiscvCpu};
 use rhetsim_intc_clint::Clint;
@@ -483,6 +484,7 @@ pub(crate) fn run_mttcg_boot(
     console_out: &mut Option<Box<dyn IoWrite>>,
     all_output: &mut Vec<u8>,
     poll_io: Option<&dyn Fn()>,
+    timeline: Option<TimelineHandle>,
 ) -> Result<MttcgStats, String> {
     let num_harts = cpus.len();
     if num_harts < 2 {
@@ -526,6 +528,18 @@ pub(crate) fn run_mttcg_boot(
         mode.as_str(),
         clock_mode.as_str(),
         config.slice
+    );
+    record_mttcg(
+        &timeline,
+        0,
+        "mttcg.start",
+        format!(
+            "harts={} mode={} clock={} slice={}",
+            num_harts,
+            mode.as_str(),
+            clock_mode.as_str(),
+            config.slice
+        ),
     );
 
     let cpu_vec = std::mem::take(cpus);
@@ -631,6 +645,13 @@ pub(crate) fn run_mttcg_boot(
                         ));
                         if hub.idle_advance(advance, &statuses) {
                             idle_ticks += advance;
+                            let now = clock.load(Ordering::Acquire);
+                            record_mttcg_observed(
+                                &timeline,
+                                crate::clint_ticks_to_ns(now),
+                                "mttcg.idle_advance",
+                                format!("advance_ticks={advance} clock={now}"),
+                            );
                         }
                     } else {
                         hub.force_resume_all();
@@ -664,6 +685,13 @@ pub(crate) fn run_mttcg_boot(
                         }
                         if hub.idle_advance(advance, &statuses) {
                             idle_ticks += advance;
+                            let now = clock.load(Ordering::Acquire);
+                            record_mttcg_observed(
+                                &timeline,
+                                crate::clint_ticks_to_ns(now),
+                                "mttcg.idle_advance",
+                                format!("advance_ticks={advance} clock={now}"),
+                            );
                         }
                     }
                 }
@@ -709,6 +737,15 @@ pub(crate) fn run_mttcg_boot(
     uart.set_wake_hook(None);
     plic.set_smp_claim(false);
 
+    if let Err(error) = &loop_result {
+        let now = clock.load(Ordering::Acquire);
+        record_mttcg_observed(
+            &timeline,
+            crate::clint_ticks_to_ns(now),
+            "mttcg.error",
+            format!("error={error} clock={now}"),
+        );
+    }
     loop_result?;
     if let Some(msg) = worker_error {
         return Err(msg);
@@ -721,5 +758,33 @@ pub(crate) fn run_mttcg_boot(
         .iter()
         .map(|status| status.steps.load(Ordering::Relaxed))
         .sum();
+    let final_clock = clock.load(Ordering::Acquire);
+    record_mttcg_observed(
+        &timeline,
+        crate::clint_ticks_to_ns(final_clock),
+        "mttcg.stop",
+        format!("steps={steps} idle_ticks={idle_ticks} clock={final_clock}"),
+    );
     Ok(MttcgStats { steps, idle_ticks })
+}
+
+fn record_mttcg(timeline: &Option<TimelineHandle>, time_ns: u64, kind: &str, detail: String) {
+    if let Some(timeline) = timeline {
+        if let Ok(mut timeline) = timeline.lock() {
+            timeline.record(time_ns, ClockDomain::Mttcg, kind, detail);
+        }
+    }
+}
+
+fn record_mttcg_observed(
+    timeline: &Option<TimelineHandle>,
+    time_ns: u64,
+    kind: &str,
+    detail: String,
+) {
+    if let Some(timeline) = timeline {
+        if let Ok(mut timeline) = timeline.lock() {
+            timeline.record_observed(time_ns, ClockDomain::Mttcg, kind, detail);
+        }
+    }
 }

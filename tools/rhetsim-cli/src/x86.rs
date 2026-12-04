@@ -22,6 +22,48 @@ pub(crate) const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
 pub(crate) const DEBUG_EXIT_PORT: u16 = 0xf4;
 
 pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
+    let timeline_output = crate::timeline::from_args(args);
+    if let Some(output) = &timeline_output {
+        crate::timeline::record(
+            Some(output),
+            0,
+            rhetsim_core::time::ClockDomain::KvmHost,
+            "kvm.start",
+            format!(
+                "machine=x86-kvm kernel={}",
+                config.kernel.as_deref().unwrap_or("-")
+            ),
+        );
+    }
+    let bridge = rhetsim_core::time::HostTimeBridge::new(0);
+    let result = run_inner(config, args);
+    if let Some(output) = &timeline_output {
+        let (host_ns, sim_ns) = bridge.observe();
+        if let Ok(mut timeline) = output.handle.lock() {
+            let _ = timeline.record_observed_domain_sample(
+                sim_ns,
+                rhetsim_core::time::ClockDomain::KvmHost,
+                sim_ns,
+                "kvm.stop",
+                format!(
+                    "host_elapsed_ns={host_ns} sim_ns={sim_ns} ok={}",
+                    result.is_ok()
+                ),
+            );
+        }
+        crate::timeline::finish(output);
+    }
+    result
+}
+
+/// Attach the process-wide E2 timeline to a KVM CPU (and its inner SoC).
+pub(crate) fn attach_timeline(cpu: &mut KvmCpu) {
+    if let Some(handle) = crate::timeline::active() {
+        cpu.set_timeline(handle);
+    }
+}
+
+fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     if config.print_manifest || config.print_dtb || config.dtb_out.is_some() {
         return Err("x86-kvm mode does not generate manifests or DTBs".to_string());
     }
@@ -174,6 +216,7 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     }
 
     let mut cpu = KvmCpu::new_with_mode("cpu0", memory, mode).map_err(|error| error.to_string())?;
+    attach_timeline(&mut cpu);
     cpu.load(load_addr, &payload)
         .map_err(|error| error.to_string())?;
     cpu.set_entry(entry, stack)
@@ -351,6 +394,7 @@ fn build_bzimage_cpu(
         KvmCpu::new_with_irqchip("cpu0", memory, CpuMode::Protected32)
     }
     .map_err(|error| error.to_string())?;
+    attach_timeline(&mut cpu);
     cpu.set_max_exits(crate::parse_opt(args, "--max-exits", 0));
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
     let viot_iommu_bdf = if virtio_iommu {

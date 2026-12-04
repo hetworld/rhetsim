@@ -3,6 +3,7 @@
 mod logging;
 mod mttcg;
 mod quick;
+mod timeline;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -40,6 +41,11 @@ use std::time::Duration;
 const UART_PLIC_IRQ: u32 = 10;
 /// CLINT timebase of the reference platforms (DTB `timebase-frequency`).
 const TIMEBASE_HZ: u64 = 10_000_000;
+
+/// Convert CLINT mtime ticks to simulated nanoseconds.
+pub(crate) fn clint_ticks_to_ns(ticks: u64) -> u64 {
+    ticks.saturating_mul(1_000_000_000 / TIMEBASE_HZ)
+}
 /// Interactive idle advances virtual time in 10 ms slices for input latency.
 const IDLE_SLICE_TICKS: u64 = TIMEBASE_HZ / 100;
 /// Batch idle jumps at most this much virtual time per iteration.
@@ -158,6 +164,8 @@ fn print_usage() {
     eprintln!("  --log-file <path>    Write simulator logs to file (default: stderr)");
     eprintln!("  --trace <items>      Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all");
     eprintln!("  --trace-file <path>  Write execution trace to file (default: stderr)");
+    eprintln!("  --timeline <path>    Write the deterministic E2 event timeline (JSONL)");
+    eprintln!("  --seed <n>           Replay seed recorded in the timeline (default: 0)");
     eprintln!("  --no-jit             Disable the JIT (interpreter only; useful for debugging)");
     eprintln!("  --mttcg              Enable MTTCG (free-running hart threads; boot path only)");
     eprintln!(
@@ -372,6 +380,8 @@ fn main() {
     info!(target: "platform", "Units:    {}", manifest.units.len());
     info!(target: "platform", "Buses:    {}", manifest.buses.len());
 
+    let timeline_output = timeline::from_args(&args);
+
     let has_boot = manifest.boot.firmware.is_some() || parse_str_opt(&args, "--firmware").is_some();
     if has_boot {
         let interactive = !args.iter().any(|a| a == "--batch");
@@ -387,6 +397,7 @@ fn main() {
             max_steps,
             interactive,
             &diag,
+            timeline_output.as_ref(),
         );
         return;
     }
@@ -417,6 +428,7 @@ fn main() {
 
     let max_reboots = parse_opt(&args, "--max-reboots", 0);
     let mut reboots = 0u64;
+    let mut sim_now = 0u64;
     loop {
         let built = match build_platform(&manifest, manifest_dir, checker_mode) {
             Ok(r) => r,
@@ -433,12 +445,16 @@ fn main() {
         }
 
         let mut scheduler = Scheduler::new(quantum);
+        if let Some(output) = &timeline_output {
+            scheduler.attach_timeline(Arc::clone(&output.handle));
+        }
         for unit_arc in &built.units {
             scheduler.add_unit(Arc::clone(unit_arc));
         }
         for bus in built.sync_buses {
             scheduler.attach_sync_bus(bus);
         }
+        scheduler.set_now_ns(sim_now);
         for (id, kind, _) in &exec_units {
             info!(target: "sched", "  [exec] {id} ({kind})");
         }
@@ -451,16 +467,35 @@ fn main() {
             exec_units.len()
         );
 
+        let host_bridge = timeline_output
+            .as_ref()
+            .map(|_| rhetsim_core::time::HostTimeBridge::new(scheduler.now_ns()));
+
         match scheduler.run_default(run_time) {
             Ok(stats) => {
                 info!(target: "sched", "Simulation complete:");
                 info!(target: "sched", "  Quanta executed: {}", stats.quanta_executed);
                 info!(target: "sched", "  Total ns elapsed: {}", stats.total_ns_elapsed);
+                if let (Some(output), Some(bridge)) = (&timeline_output, &host_bridge) {
+                    let (host_ns, sim_ns) = bridge.observe();
+                    if let Ok(mut timeline) = output.handle.lock() {
+                        let _ = timeline.record_observed_domain_sample(
+                            sim_ns,
+                            rhetsim_core::time::ClockDomain::KvmHost,
+                            sim_ns,
+                            "kvm.host_sample",
+                            format!("host_elapsed_ns={host_ns} sim_ns={sim_ns}"),
+                        );
+                    }
+                }
                 report_checker(built.checker.as_ref());
             }
             Err(e) => {
                 report_checker(built.checker.as_ref());
                 error!(target: "sched", "Simulation error: {e}");
+                if let Some(output) = &timeline_output {
+                    timeline::finish(output);
+                }
                 std::process::exit(1);
             }
         }
@@ -470,6 +505,7 @@ fn main() {
                 .map(|unit| unit.reset_requested())
                 .unwrap_or(false)
         });
+        sim_now = scheduler.now_ns();
         if !reset {
             break;
         }
@@ -485,7 +521,18 @@ fn main() {
             target: "sched",
             "guest reset: rebooting ({reboots}/{max_reboots})"
         );
+        timeline::record(
+            timeline_output.as_ref(),
+            scheduler.now_ns(),
+            rhetsim_core::time::ClockDomain::Sim,
+            "sched.reboot",
+            format!("reboot={reboots}/{max_reboots}"),
+        );
         drop(scheduler);
+    }
+
+    if let Some(output) = &timeline_output {
+        timeline::finish(output);
     }
 }
 
@@ -1029,6 +1076,7 @@ pub(crate) fn boot_riscv_linux(
     max_steps: u64,
     interactive: bool,
     diag: &logging::Options,
+    timeline_output: Option<&timeline::TimelineOutput>,
 ) {
     let boot = &manifest.boot;
     let mttcg = match mttcg::MttcgConfig::from_args(args) {
@@ -1368,6 +1416,23 @@ pub(crate) fn boot_riscv_linux(
     let mut poweroff = false;
     let mut guest_failure = false;
     let mut reset_exhausted = false;
+    // Always overwritten after the first boot; the loop runs at least once.
+    #[allow(unused_assignments)]
+    let mut exit_time_ns = 0u64;
+    // A reboot recreates the devices, including CLINT time. Offset the
+    // timeline so the unified clock stays monotonic across reboots.
+    let mut timeline_base_ns = 0u64;
+
+    timeline::record(
+        timeline_output,
+        0,
+        rhetsim_core::time::ClockDomain::Sim,
+        "boot.start",
+        format!(
+            "manifest={} max_steps={} harts={}",
+            manifest.name, max_steps, num_harts
+        ),
+    );
     // Always overwritten after the first boot; the loop runs at least once.
     #[allow(unused_assignments)]
     let mut last_pc = fw_addr;
@@ -1800,6 +1865,7 @@ pub(crate) fn boot_riscv_linux(
                 &mut console_out,
                 &mut boot_output,
                 poll_io,
+                timeline_output.map(|output| Arc::clone(&output.handle)),
             ) {
                 Ok(stats) => stats,
                 Err(err) => {
@@ -1832,7 +1898,22 @@ pub(crate) fn boot_riscv_linux(
                 if all_idle {
                     let mtime_before = clint.mtime();
                     let outcome = idle_wait(&clint, &mut cpus, interactive);
-                    boot_idle_ticks += clint.mtime() - mtime_before;
+                    let mtime_after = clint.mtime();
+                    boot_idle_ticks += mtime_after - mtime_before;
+                    if mtime_after > mtime_before {
+                        timeline::record(
+                            timeline_output,
+                            timeline_base_ns.saturating_add(clint_ticks_to_ns(mtime_after)),
+                            rhetsim_core::time::ClockDomain::Sim,
+                            "boot.idle_advance",
+                            format!(
+                                "from_ns={} to_ns={} ticks={}",
+                                clint_ticks_to_ns(mtime_before),
+                                clint_ticks_to_ns(mtime_after),
+                                mtime_after - mtime_before
+                            ),
+                        );
+                    }
                     match outcome {
                         IdleOutcome::Woke => {
                             // idle_wait advanced time to the wake event (or an
@@ -1965,25 +2046,76 @@ pub(crate) fn boot_riscv_linux(
             Some(ResetRequest::PowerOff) => {
                 info!(target: "boot", "guest poweroff requested");
                 poweroff = true;
+                exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                timeline::record(
+                    timeline_output,
+                    exit_time_ns,
+                    rhetsim_core::time::ClockDomain::Sim,
+                    "boot.poweroff",
+                    format!("steps={boot_steps}"),
+                );
                 break;
             }
             Some(ResetRequest::Failure) => {
                 error!(target: "boot", "guest reported failure via the SiFive test finisher");
                 guest_failure = true;
+                exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                timeline::record(
+                    timeline_output,
+                    exit_time_ns,
+                    rhetsim_core::time::ClockDomain::Sim,
+                    "boot.failure",
+                    format!("steps={boot_steps}"),
+                );
                 break;
             }
             Some(ResetRequest::Reset) => {
                 if reboots >= max_reboots {
                     warn!(target: "boot", "guest reset requested but --max-reboots ({max_reboots}) is exhausted");
                     reset_exhausted = true;
+                    exit_time_ns =
+                        timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                    timeline::record(
+                        timeline_output,
+                        exit_time_ns,
+                        rhetsim_core::time::ClockDomain::Sim,
+                        "boot.reset_exhausted",
+                        format!("reboots={reboots} max_reboots={max_reboots}"),
+                    );
                     break;
                 }
                 reboots += 1;
                 info!(target: "boot", "guest reset: rebooting ({reboots}/{max_reboots})");
+                timeline::record(
+                    timeline_output,
+                    timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime())),
+                    rhetsim_core::time::ClockDomain::Sim,
+                    "boot.reboot",
+                    format!("reboot={reboots}/{max_reboots}"),
+                );
+                timeline_base_ns =
+                    timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
                 continue;
             }
-            None => break,
+            None => {
+                exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                break;
+            }
         }
+    }
+
+    timeline::record(
+        timeline_output,
+        exit_time_ns,
+        rhetsim_core::time::ClockDomain::Sim,
+        "boot.exit",
+        format!(
+            "steps={steps_total} idle_ticks={idle_ticks_total} poweroff={poweroff} \
+             failure={guest_failure} reset_exhausted={reset_exhausted}"
+        ),
+    );
+    if let Some(output) = timeline_output {
+        timeline::finish(output);
     }
 
     drop(_raw_guard);

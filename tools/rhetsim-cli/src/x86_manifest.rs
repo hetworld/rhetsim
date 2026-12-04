@@ -273,6 +273,7 @@ fn create_bzimage(
         KvmCpu::new_with_irqchip(&desc.id, memory, CpuMode::Protected32)
     }
     .map_err(|error| error.to_string())?;
+    crate::x86::attach_timeline(&mut cpu);
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
     let viot_iommu_bdf = if riscv_soc.iommu {
         Some(
@@ -438,6 +439,7 @@ fn create_firmware(
     }
     let mut cpu = KvmCpu::new_with_irqchip_firmware(&desc.id, memory, vcpus, &firmware)
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
+    crate::x86::attach_timeline(&mut cpu);
     if virtio_iommu {
         // The boot disk must stay outside the IOMMU: OVMF does not drive it.
         attach_virtio_disks(&mut cpu, desc, manifest_dir)?;
@@ -594,6 +596,7 @@ fn create_flat(
 
     let mut cpu =
         KvmCpu::new_with_mode(&desc.id, memory_size, mode).map_err(|error| error.to_string())?;
+    crate::x86::attach_timeline(&mut cpu);
     cpu.load(load_addr, image)
         .map_err(|error| error.to_string())?;
     cpu.set_entry(entry, stack)

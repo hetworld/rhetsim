@@ -258,7 +258,8 @@ pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
             | "--log-level" | "--log-file" | "--trace" | "--trace-file" | "--time"
             | "--quantum" | "--mttcg-mode" | "--mttcg-clock" | "--mttcg-slice" | "--load-addr"
             | "--entry" | "--stack" | "--max-exits" | "--mode" | "--boot-timeout"
-            | "--net-backend" | "--pci-net-backend" | "--pci-virtio-blk" | "--max-reboots" => {
+            | "--net-backend" | "--pci-net-backend" | "--pci-virtio-blk" | "--max-reboots"
+            | "--timeline" | "--seed" => {
                 if inline.is_none() {
                     index += 1;
                 }
@@ -728,6 +729,7 @@ fn try_run(args: &[String], diag: &crate::logging::Options) -> Result<(), String
     } else {
         crate::parse_opt(args, "--steps", 100_000_000)
     };
+    let timeline_output = crate::timeline::from_args(args);
     crate::boot_riscv_linux(
         &manifest,
         Path::new("."),
@@ -735,6 +737,7 @@ fn try_run(args: &[String], diag: &crate::logging::Options) -> Result<(), String
         max_steps,
         interactive,
         diag,
+        timeline_output.as_ref(),
     );
     drop(temp_dtb);
     Ok(())
