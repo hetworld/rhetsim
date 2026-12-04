@@ -1437,11 +1437,15 @@ pub(crate) fn boot_riscv_linux(
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x1000_1000);
             let npu_irq = find_irq_number(manifest, &desc.id).unwrap_or(11);
-            let mut npu = rhetsim_accel_npu::Npu::new(&desc.id, npu_base);
-            npu.attach_irq(IrqLine::new(
-                plic.clone() as Arc<dyn IrqSink>,
-                npu_irq,
-            ));
+            let fidelity = desc
+                .fidelity
+                .map(FidelityRequest::level)
+                .unwrap_or_default();
+            let mut npu = match npu_timing(fidelity, &desc.config) {
+                Some(timing) => rhetsim_accel_npu::Npu::with_timing(&desc.id, npu_base, timing),
+                None => rhetsim_accel_npu::Npu::new(&desc.id, npu_base),
+            };
+            npu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, npu_irq));
             let npu = Arc::new(npu);
             bus.map(
                 npu.clone() as Arc<dyn MemTarget>,
@@ -2176,10 +2180,13 @@ fn component_registry() -> ComponentRegistry {
         } else {
             UnitCaps::ADDRESSABLE
         };
-        registry.register_unit(
-            ComponentDesc::new(kind, version, caps),
-            Box::new(create_unit),
-        );
+        let desc = ComponentDesc::new(kind, version, caps);
+        let desc = if kind == "rhetsim-accel-npu" {
+            desc.with_fidelity(&timed_fidelity)
+        } else {
+            desc
+        };
+        registry.register_unit(desc, Box::new(create_unit));
     }
 
     registry
@@ -2370,7 +2377,12 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         "rhetsim-io-uart" => Ok(Box::new(rhetsim_io_uart::Uart::new(&desc.id))),
         "rhetsim-accel-npu" => {
             let base = cfg_u64(&desc.config, "base", 0x1000_1000);
-            Ok(Box::new(rhetsim_accel_npu::Npu::new(&desc.id, base)))
+            match npu_timing(ctx.fidelity, &desc.config) {
+                Some(timing) => Ok(Box::new(rhetsim_accel_npu::Npu::with_timing(
+                    &desc.id, base, timing,
+                ))),
+                None => Ok(Box::new(rhetsim_accel_npu::Npu::new(&desc.id, base))),
+            }
         }
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);
@@ -2474,6 +2486,31 @@ fn cfg_usize(config: &serde_json::Value, key: &str, default: usize) -> usize {
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
         .unwrap_or(default)
+}
+
+/// Analytical NPU timing for a fidelity level, with manifest config overrides.
+///
+/// `Functional` (L0) returns `None`; the other levels start from
+/// [`rhetsim_accel_npu::timing::NpuTiming::for_fidelity`] and override the
+/// model parameters under the unit's `config`.
+fn npu_timing(
+    level: FidelityLevel,
+    config: &serde_json::Value,
+) -> Option<rhetsim_accel_npu::timing::NpuTiming> {
+    let mut timing = rhetsim_accel_npu::timing::NpuTiming::for_fidelity(level)?;
+    timing.clock_hz = cfg_u64(config, "clock_hz", timing.clock_hz);
+    timing.macs_per_cycle =
+        cfg_u64(config, "macs_per_cycle", u64::from(timing.macs_per_cycle)) as u32;
+    timing.sram_bytes_per_ns = cfg_u64(config, "sram_bytes_per_ns", timing.sram_bytes_per_ns);
+    timing.dma_bytes_per_ns = cfg_u64(
+        config,
+        "dma_bytes_per_ns",
+        cfg_u64(config, "bandwidth_gbps", timing.dma_bytes_per_ns),
+    );
+    timing.dma_latency_ns = cfg_u64(config, "dma_latency_ns", timing.dma_latency_ns);
+    timing.queue_overhead_ns = cfg_u64(config, "queue_overhead_ns", timing.queue_overhead_ns);
+    timing.queue_depth = cfg_u64(config, "queue_depth", u64::from(timing.queue_depth)) as u32;
+    Some(timing)
 }
 
 // ── Raw terminal mode ─────────────────────────────────────────
