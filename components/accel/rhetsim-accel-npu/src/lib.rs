@@ -90,7 +90,7 @@ impl Default for NpuState {
 pub struct Npu {
     id: UnitId,
     base: u64,
-    bus: Option<Arc<MemBus>>,
+    bus: RwLock<Option<Arc<MemBus>>>,
     state: RwLock<NpuState>,
     irq_line: Option<IrqLine>,
 }
@@ -101,7 +101,7 @@ impl Npu {
         Self {
             id: UnitId::new(id),
             base,
-            bus: None,
+            bus: RwLock::new(None),
             state: RwLock::new(NpuState::default()),
             irq_line: None,
         }
@@ -112,10 +112,15 @@ impl Npu {
         Self {
             id: UnitId::new(id),
             base,
-            bus: Some(bus),
+            bus: RwLock::new(Some(bus)),
             state: RwLock::new(NpuState::default()),
             irq_line: None,
         }
+    }
+
+    /// Attach the DMA bus after the unit has been mapped (boot path).
+    pub fn set_bus(&self, bus: Arc<MemBus>) {
+        *self.bus.write().expect("npu bus lock poisoned") = Some(bus);
     }
 
     /// Attach the completion interrupt line.
@@ -356,7 +361,8 @@ impl Npu {
     }
 
     fn read_bytes(&self, addr: u64, len: u64) -> Result<Vec<u8>, u32> {
-        let Some(bus) = &self.bus else {
+        let bus = self.bus.read().expect("npu bus lock poisoned").clone();
+        let Some(bus) = bus else {
             return Err(completion::DEVICE_ERROR);
         };
         let Ok(len) = usize::try_from(len) else {
@@ -373,7 +379,8 @@ impl Npu {
     }
 
     fn write_u32(&self, addr: u64, value: u32) -> Result<(), u32> {
-        let Some(bus) = &self.bus else {
+        let bus = self.bus.read().expect("npu bus lock poisoned").clone();
+        let Some(bus) = bus else {
             return Err(completion::DEVICE_ERROR);
         };
         bus.write(addr, MemAccessSize::U32, u64::from(value), 0)
@@ -409,8 +416,8 @@ impl Unit for Npu {
     }
 
     fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
-        if self.bus.is_none() {
-            self.bus = ctx.mem_bus.clone();
+        if self.bus.read().expect("npu bus lock poisoned").is_none() {
+            *self.bus.write().expect("npu bus lock poisoned") = ctx.mem_bus.clone();
         }
         if self.irq_line.is_none() {
             if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {

@@ -1139,6 +1139,10 @@ pub(crate) fn boot_riscv_linux(
         .iter()
         .find(|u| u.kind == "rhetsim-intc-plic")
         .expect("boot requires a rhetsim-intc-plic unit");
+    let npu_desc = manifest
+        .units
+        .iter()
+        .find(|u| u.kind == "rhetsim-accel-npu");
     let cpu_descs: Vec<&UnitDesc> = manifest
         .units
         .iter()
@@ -1426,6 +1430,34 @@ pub(crate) fn boot_riscv_linux(
             None,
         )
         .unwrap();
+
+        let mut npu_unit = None;
+        if let Some(desc) = npu_desc {
+            let npu_base = find_target_base(manifest, &desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x1000_1000);
+            let npu_irq = find_irq_number(manifest, &desc.id).unwrap_or(11);
+            let mut npu = rhetsim_accel_npu::Npu::new(&desc.id, npu_base);
+            npu.attach_irq(IrqLine::new(
+                plic.clone() as Arc<dyn IrqSink>,
+                npu_irq,
+            ));
+            let npu = Arc::new(npu);
+            bus.map(
+                npu.clone() as Arc<dyn MemTarget>,
+                npu_base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(
+                target: "boot",
+                "  NPU     @ 0x{:08X}  (IRQ {})",
+                npu_base, npu_irq
+            );
+            npu_unit = Some(npu);
+        }
+
         bus.map(
             finisher.clone() as Arc<dyn MemTarget>,
             SIFIVE_TEST_BASE,
@@ -1595,6 +1627,9 @@ pub(crate) fn boot_riscv_linux(
             pci_host = Some(pci);
         }
         let bus = Arc::new(bus);
+        if let Some(npu) = &npu_unit {
+            npu.set_bus(Arc::clone(&bus));
+        }
 
         // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
         // M-mode output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
@@ -2031,6 +2066,19 @@ fn read_required(path: &str, label: &str) -> Vec<u8> {
             std::process::exit(1);
         }
     }
+}
+
+fn find_irq_number(manifest: &Manifest, unit_id: &str) -> Option<u32> {
+    for bus_desc in &manifest.buses {
+        if let BusDesc::Irq { connections, .. } = bus_desc {
+            for connection in connections {
+                if connection.from == unit_id {
+                    return connection.irq;
+                }
+            }
+        }
+    }
+    None
 }
 
 fn find_target_base(manifest: &Manifest, unit_id: &str) -> Option<u64> {
