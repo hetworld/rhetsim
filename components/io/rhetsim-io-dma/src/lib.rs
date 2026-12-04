@@ -10,8 +10,12 @@
 
 pub fn register() {}
 
+use rhetsim_core::backend::transaction::{
+    transaction_error, Completion, CompletionQueue, Request, RequestOp, TransactionEngine,
+    TransactionId,
+};
 use rhetsim_core::bus::mem_bus::MemBus;
-use rhetsim_core::error::OmniResult;
+use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::IrqLine;
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
@@ -33,6 +37,7 @@ pub struct DmaEngine {
     bus: Arc<MemBus>,
     state: RwLock<DmaState>,
     irq_line: Option<IrqLine>,
+    queue: CompletionQueue,
 }
 
 impl DmaEngine {
@@ -49,6 +54,7 @@ impl DmaEngine {
                 irq_en: 0,
             }),
             irq_line: None,
+            queue: CompletionQueue::new(),
         }
     }
 
@@ -66,8 +72,26 @@ impl DmaEngine {
             s.status = 0;
             (s.src_addr, s.dst_addr, s.length as u64)
         };
+        let request = Request::new(RequestOp::DmaCopy { src, dst, len });
+        let _ = self.submit(request);
+    }
 
-        let mut error = false;
+    fn execute(&self, id: TransactionId, request: Request) -> OmniResult<Completion> {
+        match request.op {
+            RequestOp::DmaCopy { src, dst, len } => self.execute_copy(id, request, src, dst, len),
+            _ => Err(OmniError::NotSupported("dma transaction op")),
+        }
+    }
+
+    fn execute_copy(
+        &self,
+        id: TransactionId,
+        request: Request,
+        src: u64,
+        dst: u64,
+        len: u64,
+    ) -> OmniResult<Completion> {
+        let mut error = None;
         let full_words = len / 8;
         let tail = len % 8;
 
@@ -75,38 +99,33 @@ impl DmaEngine {
             let off = i * 8;
             match self.bus.read(src + off, MemAccessSize::U64, 0) {
                 Ok(val) => {
-                    if self
-                        .bus
-                        .write(dst + off, MemAccessSize::U64, val, 0)
-                        .is_err()
-                    {
-                        error = true;
+                    if let Err(err) = self.bus.write(dst + off, MemAccessSize::U64, val, 0) {
+                        error = Some(transaction_error(&err));
                         break;
                     }
                 }
-                Err(_) => {
-                    error = true;
+                Err(err) => {
+                    error = Some(transaction_error(&err));
                     break;
                 }
             }
         }
 
-        if !error {
+        if error.is_none() {
             let base_off = full_words * 8;
             for i in 0..tail {
                 match self.bus.read(src + base_off + i, MemAccessSize::U8, 0) {
                     Ok(val) => {
-                        if self
-                            .bus
-                            .write(dst + base_off + i, MemAccessSize::U8, val, 0)
-                            .is_err()
+                        if let Err(err) =
+                            self.bus
+                                .write(dst + base_off + i, MemAccessSize::U8, val, 0)
                         {
-                            error = true;
+                            error = Some(transaction_error(&err));
                             break;
                         }
                     }
-                    Err(_) => {
-                        error = true;
+                    Err(err) => {
+                        error = Some(transaction_error(&err));
                         break;
                     }
                 }
@@ -115,7 +134,7 @@ impl DmaEngine {
 
         let irq_en = {
             let mut s = self.state.write().unwrap();
-            s.status = 1 | if error { 2 } else { 0 };
+            s.status = 1 | if error.is_some() { 2 } else { 0 };
             s.irq_en
         };
 
@@ -124,6 +143,33 @@ impl DmaEngine {
                 let _ = line.raise();
             }
         }
+
+        match error {
+            Some(error) => Ok(Completion::error(id, request, error)),
+            // L0 placeholder: one byte of functional work costs one simulated
+            // ns. L1+ memory models replace this duration.
+            None => Ok(Completion::ok(id, request, len, len, 0)),
+        }
+    }
+}
+
+impl TransactionEngine for DmaEngine {
+    fn submit(&self, request: Request) -> OmniResult<Completion> {
+        self.queue
+            .complete_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId> {
+        self.queue
+            .queue_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn poll_completion(&self) -> Option<Completion> {
+        self.queue.pop()
+    }
+
+    fn pending(&self) -> usize {
+        self.queue.pending()
     }
 }
 
@@ -135,10 +181,14 @@ impl Unit for DmaEngine {
         "dma-engine"
     }
     fn caps(&self) -> UnitCaps {
-        UnitCaps::ADDRESSABLE
+        UnitCaps::ADDRESSABLE | UnitCaps::TRANSACTIONAL
     }
 
     fn as_mem_target(&self) -> Option<&dyn MemTarget> {
+        Some(self)
+    }
+
+    fn as_transaction_engine(&self) -> Option<&dyn TransactionEngine> {
         Some(self)
     }
 
@@ -290,6 +340,52 @@ mod tests {
                 .read(dram_base + 0x200 + i, MemAccessSize::U8, 0)
                 .unwrap();
             assert_eq!(val, 0x10 + i, "byte {} mismatch", i);
+        }
+    }
+
+    #[test]
+    fn test_transaction_sync_and_async_match() {
+        let bus = make_bus_with_dram(0, 0x1000);
+        for i in 0u64..5 {
+            bus.write(i, MemAccessSize::U8, 0x40 + i, 0).unwrap();
+        }
+
+        let dma = DmaEngine::new("dma0", 0xF000_0000, bus.clone());
+
+        let sync = dma
+            .submit(
+                Request::new(RequestOp::DmaCopy {
+                    src: 0,
+                    dst: 0x200,
+                    len: 5,
+                })
+                .at(100),
+            )
+            .expect("sync dma");
+        assert!(sync.is_ok());
+        assert_eq!(sync.work_units, 5);
+        assert_eq!(sync.duration_ns, 5);
+        assert_eq!(sync.time_ns, 105);
+
+        let async_id = dma
+            .submit_async(
+                Request::new(RequestOp::DmaCopy {
+                    src: 0,
+                    dst: 0x300,
+                    len: 5,
+                })
+                .at(200),
+            )
+            .expect("async dma");
+        let async_completion = dma.poll_completion().expect("dma completion");
+        assert_eq!(async_completion.id, async_id);
+        assert_eq!(async_completion.work_units, sync.work_units);
+        assert_eq!(async_completion.duration_ns, sync.duration_ns);
+        assert_eq!(async_completion.time_ns, 205);
+
+        for i in 0u64..5 {
+            assert_eq!(bus.read(0x200 + i, MemAccessSize::U8, 0).unwrap(), 0x40 + i);
+            assert_eq!(bus.read(0x300 + i, MemAccessSize::U8, 0).unwrap(), 0x40 + i);
         }
     }
 

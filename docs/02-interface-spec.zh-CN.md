@@ -133,7 +133,62 @@ fn clock_hz(&self) -> Option<u64> { None }
 }
 ```
 
-### 4.3  MemTarget / MemSpace — 内存子系统
+### 4.3  事务/完成接口 — Transaction / Completion
+
+memory、DMA、中断投递和加速器 kernel 共用的提交/完成语义。L0 组件保留同步
+快路径；完成结果把状态、建模时间和功能工作单元分开报告，避免把 SIMT
+step 数静默当成纳秒。
+
+```rust
+// rhetsim-core/src/backend/transaction.rs
+```
+
+```rust
+pub type TransactionId = u64;
+
+pub enum RequestOp {
+    MemRead  { addr: u64, size: MemAccessSize, initiator: u32 },
+    MemWrite { addr: u64, size: MemAccessSize, value: u64, initiator: u32 },
+    DmaCopy  { src: u64, dst: u64, len: u64 },
+    Irq      { level: bool },
+    Accel    { opcode: u32, args: [u64; 4] },
+    Kernel   { entry: u64, grid: [u32; 3], block: [u32; 3], args: u64 },
+}
+
+pub struct Request {
+    pub op: RequestOp,
+    pub submit_time_ns: u64,
+}
+
+pub struct Completion {
+    pub id: TransactionId,
+    pub status: CompletionStatus,   // Ok | Error(TransactionError)
+    pub submit_time_ns: u64,
+    pub time_ns: u64,               // submit_time_ns + duration_ns
+    pub duration_ns: u64,           // 建模服务时间
+    pub work_units: u64,            // 字节 / 元素 / SIMT step
+    pub value: u64,                 // 读数据 / 结果 / 关联值
+}
+
+pub trait TransactionEngine: Send + Sync {
+    /// 同步快路径：立即执行并返回完成结果。
+    fn submit(&self, request: Request) -> OmniResult<Completion>;
+
+    /// 同一份工作进入异步队列，供轮询（L0 可能提前完成）。
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId>;
+    fn poll_completion(&self) -> Option<Completion>;
+    fn pending(&self) -> usize;
+}
+```
+
+L0 参考适配器：`MemTransaction`（基于 `MemBus`）和 `IrqTransaction`
+（基于 `IrqLine`）。`DmaEngine`、`Gpgpu` 实现 `TransactionEngine`；
+`Unit::as_transaction_engine()` 提供通用访问入口。
+
+> L0 兼容性：功能级引擎暂时按“一个工作单元 = 一纳秒”输出占位时间，保持
+> 现有 scheduler 统计不变；L1+ 模型只替换 `duration_ns`，不改变本接口。
+
+### 4.4  MemTarget / MemSpace — 内存子系统
 
 ```rust
 // rhetsim-core/src/mem.rs
@@ -247,7 +302,7 @@ fn flush_tlb(&mut self, asid: Option<u64>);
 }
 ```
 
-### 4.4  IrqLine / IrqSink / IrqSource — 中断子系统
+### 4.5  IrqLine / IrqSink / IrqSource — 中断子系统
 
 ```rust
 // rhetsim-core/src/irq.rs
@@ -297,7 +352,7 @@ fn send_msi(&self, desc: &MsiDesc) -> OmniResult<()>;
 }
 ```
 
-### 4.5  Unit Trait — 核心组合接口
+### 4.6  Unit Trait — 核心组合接口
 
 所有硬件实体的统一抽象。ARM CPU、NPU、DPU、UART 在框架层面通过此 trait 完全对等。
 
@@ -337,6 +392,8 @@ const COMPOSITE   = 0x10;
 const DEBUGGABLE  = 0x20;
 /// 支持快照
 const SNAPSHOTTABLE = 0x40;
+/// 支持事务/完成接口
+const TRANSACTIONAL = 0x80;
 }
 }
 
@@ -364,6 +421,9 @@ fn execution_backend(&mut self)
 
 fn timing_model(&mut self)
 -> Option<&mut dyn TimingModel> { None }
+
+fn as_transaction_engine(&self)
+-> Option<&dyn TransactionEngine> { None }
 
 fn as_mem_target(&self)
 -> Option<&dyn MemTarget> { None }
@@ -421,7 +481,7 @@ pub kind:    IrqKind,
 pub enum IrqKind { LevelSensitive, EdgeTriggered, Msi }
 ```
 
-### 4.6  Dataflow 接口 — 高带宽数据流
+### 4.7  Dataflow 接口 — 高带宽数据流
 
 用于 NPU/DPU 等加速器与内存之间的大块数据传输，与 MemBus 分离以避免 MMIO 路径的开销。
 
@@ -462,7 +522,7 @@ Custom(u32),
 }
 ```
 
-### 4.7  UnitRegistry — 全局单元注册表
+### 4.8  UnitRegistry — 全局单元注册表
 
 ```rust
 // rhetsim-core/src/registry.rs
@@ -496,7 +556,7 @@ pub fn executable_units(&self)
 }
 ```
 
-### 4.8 安全执行接口（P0 预留，P2 实现）
+### 4.9 安全执行接口（P0 预留，P2 实现）
 
 为支持 TrustZone（场景十二）和机密虚拟化（场景十三，P2），在 rhetsim-core 预留安全相关接口。P0 阶段接口存在但不产生实际隔离效果（no-op），P2 阶段实现真正的安全域检查。
 
@@ -587,7 +647,7 @@ Ok(())   // P2 实现真正的隔离检查
 }
 ```
 
-### 4.9 CoherenceDomain — 缓存一致性域（P2 接口占位）
+### 4.10 CoherenceDomain — 缓存一致性域（P2 接口占位）
 
 为支持 CXL.cache（场景八，P2），预留缓存一致性域接口。CXL.cache 允许设备缓存 Host 内存，需要一致性协议（snoop/invalidate）支持。P2 之前只定义接口，不接入 MemBus。
 
@@ -625,7 +685,7 @@ pub members:  Vec<UnitId>,
 }
 ```
 
-### 4.10 AddressTranslator Stage-2 扩展（P1）
+### 4.11 AddressTranslator Stage-2 扩展（P1）
 
 为支持嵌套虚拟化（场景十一），AddressTranslator 扩展 Stage-2 地址转换接口（IPA → PA）。Stage-2 由 Hypervisor（EL2）控制，用于隔离不同 VM 的物理地址空间。
 

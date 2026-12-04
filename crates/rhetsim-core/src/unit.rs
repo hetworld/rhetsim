@@ -1,6 +1,7 @@
 //! Unit trait / UnitId / UnitCaps / RealizeCtx — 核心组合接口
 
 use crate::backend::execution::ExecutionBackend;
+use crate::backend::transaction::TransactionEngine;
 use crate::dataflow::DataEndpoint;
 use crate::error::OmniResult;
 use crate::irq::{IrqSink, IrqSourceDesc};
@@ -60,6 +61,8 @@ bitflags! {
         const DEBUGGABLE    = 1 << 5;
         /// 支持快照
         const SNAPSHOTTABLE = 1 << 6;
+        /// 支持事务/完成接口（实现 TransactionEngine）
+        const TRANSACTIONAL = 1 << 7;
     }
 }
 
@@ -182,6 +185,10 @@ pub trait Unit: Send + Sync {
     }
     /// 以执行后端视图访问此 Unit
     fn execution_backend(&mut self) -> Option<&mut dyn ExecutionBackend> {
+        None
+    }
+    /// 以事务引擎视图访问此 Unit
+    fn as_transaction_engine(&self) -> Option<&dyn TransactionEngine> {
         None
     }
 

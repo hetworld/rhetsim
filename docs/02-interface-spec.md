@@ -133,7 +133,64 @@ pub trait TimingModel: Send + Sync {
 }
 ```
 
-### 1.3  MemTarget / MemSpace — Memory Subsystem
+### 1.3  Transaction / Completion — Transaction and Completion Interface
+
+Unified submit/completion semantics for memory, DMA, interrupt delivery and
+accelerator kernels. L0 components keep their synchronous fast paths; a
+completion reports status, modeled time and functional work units separately,
+so a SIMT step count is never silently treated as nanoseconds.
+
+```rust
+// rhetsim-core/src/backend/transaction.rs
+```
+
+```rust
+pub type TransactionId = u64;
+
+pub enum RequestOp {
+    MemRead  { addr: u64, size: MemAccessSize, initiator: u32 },
+    MemWrite { addr: u64, size: MemAccessSize, value: u64, initiator: u32 },
+    DmaCopy  { src: u64, dst: u64, len: u64 },
+    Irq      { level: bool },
+    Accel    { opcode: u32, args: [u64; 4] },
+    Kernel   { entry: u64, grid: [u32; 3], block: [u32; 3], args: u64 },
+}
+
+pub struct Request {
+    pub op: RequestOp,
+    pub submit_time_ns: u64,
+}
+
+pub struct Completion {
+    pub id: TransactionId,
+    pub status: CompletionStatus,   // Ok | Error(TransactionError)
+    pub submit_time_ns: u64,
+    pub time_ns: u64,               // submit_time_ns + duration_ns
+    pub duration_ns: u64,           // modeled service time
+    pub work_units: u64,            // bytes / elements / SIMT steps
+    pub value: u64,                 // read data / result / correlation
+}
+
+pub trait TransactionEngine: Send + Sync {
+    /// Synchronous fast path: execute now and return the completion.
+    fn submit(&self, request: Request) -> OmniResult<Completion>;
+
+    /// Queue the same work for asynchronous polling (L0 may complete early).
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId>;
+    fn poll_completion(&self) -> Option<Completion>;
+    fn pending(&self) -> usize;
+}
+```
+
+Reference L0 adapters: `MemTransaction` (over `MemBus`) and `IrqTransaction`
+(over `IrqLine`). `DmaEngine` and `Gpgpu` implement `TransactionEngine`;
+`Unit::as_transaction_engine()` exposes the interface generically.
+
+> L0 compatibility: functional engines use a placeholder of one work unit per
+> simulated nanosecond so existing scheduler statistics stay stable. L1+ models
+> replace `duration_ns` without changing this interface.
+
+### 1.4  MemTarget / MemSpace — Memory Subsystem
 
 ```rust
 // rhetsim-core/src/mem.rs
@@ -247,7 +304,7 @@ pub trait AddressTranslator: Send + Sync {
 }
 ```
 
-### 1.4  IrqLine / IrqSink / IrqSource — Interrupt Subsystem
+### 1.5  IrqLine / IrqSink / IrqSource — Interrupt Subsystem
 
 ```rust
 // rhetsim-core/src/irq.rs
@@ -297,7 +354,7 @@ pub trait MsiSender: Send + Sync {
 }
 ```
 
-### 1.5  Unit Trait — Core Composition Interface
+### 1.6  Unit Trait — Core Composition Interface
 
 The unified abstraction for all hardware entities. ARM CPUs, NPUs, DPUs, and UARTs are fully equal at the framework level through this trait.
 
@@ -337,6 +394,8 @@ bitflags::bitflags! {
         const DEBUGGABLE    = 0x20;
         /// Supports snapshots
         const SNAPSHOTTABLE = 0x40;
+        /// Supports the transaction/completion interface
+        const TRANSACTIONAL = 0x80;
     }
 }
 
@@ -364,6 +423,9 @@ pub trait Unit: Send + Sync {
 
     fn timing_model(&mut self)
         -> Option<&mut dyn TimingModel> { None }
+
+    fn as_transaction_engine(&self)
+        -> Option<&dyn TransactionEngine> { None }
 
     fn as_mem_target(&self)
         -> Option<&dyn MemTarget> { None }
@@ -421,7 +483,7 @@ pub struct IrqSourceDesc {
 pub enum IrqKind { LevelSensitive, EdgeTriggered, Msi }
 ```
 
-### 1.6  Dataflow Interface — High-Bandwidth Data Streams
+### 1.7  Dataflow Interface — High-Bandwidth Data Streams
 
 Used for large data transfers between accelerators (NPU/DPU) and memory; kept separate from MemBus to avoid MMIO path overhead.
 
@@ -462,7 +524,7 @@ pub enum DataOp {
 }
 ```
 
-### 1.7  UnitRegistry — Global Unit Registry
+### 1.8  UnitRegistry — Global Unit Registry
 
 ```rust
 // rhetsim-core/src/registry.rs
@@ -496,7 +558,7 @@ impl UnitRegistry {
 }
 ```
 
-### 1.8  Security Execution Interface (Reserved in P0, Implemented in P2)
+### 1.9  Security Execution Interface (Reserved in P0, Implemented in P2)
 
 To support TrustZone (Scenario 12) and confidential virtualization (Scenario 13, P2), security-related interfaces are reserved in rhetsim-core. In P0 the interfaces exist but produce no actual isolation (no-ops); P2 implements real security domain checks.
 
@@ -587,7 +649,7 @@ impl MemBus {
 }
 ```
 
-### 1.9  CoherenceDomain — Cache Coherence Domain (P2 Interface Placeholder)
+### 1.10  CoherenceDomain — Cache Coherence Domain (P2 Interface Placeholder)
 
 To support CXL.cache (Scenario 8, P2), cache coherence domain interfaces are reserved. CXL.cache allows devices to cache Host memory and requires coherence protocol (snoop/invalidate) support. Before P2, only the interface is defined; it is not connected to MemBus.
 
@@ -625,7 +687,7 @@ pub struct CoherenceDomain {
 }
 ```
 
-### 1.10  AddressTranslator Stage-2 Extension (P1)
+### 1.11  AddressTranslator Stage-2 Extension (P1)
 
 To support nested virtualization (Scenario 11), AddressTranslator is extended with a Stage-2 address translation interface (IPA → PA). Stage-2 is controlled by the Hypervisor (EL2) to isolate the physical address spaces of different VMs.
 

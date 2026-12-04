@@ -2,7 +2,10 @@
 
 use crate::sm::{SimtHart, StreamingMultiprocessor, Warp, DEFAULT_NUM_SMS, DEFAULT_WARP_SIZE};
 use crate::vram_ctrl::GpgpuVram;
-use rhetsim_core::error::OmniResult;
+use rhetsim_core::backend::transaction::{
+    Completion, CompletionQueue, Request, RequestOp, TransactionEngine, TransactionId,
+};
+use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -39,6 +42,7 @@ pub struct GpgpuCtrl {
     grid_dim: AtomicU32,
     block_dim: AtomicU32,
     vram: Arc<GpgpuVram>,
+    queue: CompletionQueue,
 }
 
 impl GpgpuCtrl {
@@ -55,6 +59,7 @@ impl GpgpuCtrl {
             grid_dim: AtomicU32::new(0),
             block_dim: AtomicU32::new(0),
             vram,
+            queue: CompletionQueue::new(),
         }
     }
 
@@ -67,28 +72,78 @@ impl GpgpuCtrl {
             return Ok(0);
         }
 
-        self.status.store(STATUS_BUSY, Ordering::Release);
-
-        let op = self.op.load(Ordering::Acquire);
-        let result = match op {
-            OP_VECTOR_ADD => self.exec_vector_op(true),
-            OP_VECTOR_MUL => self.exec_vector_op(false),
-            OP_KERNEL => self.exec_kernel(),
-            _ => 0,
-        };
-
+        let request = self.pending_request();
+        let id = self.queue.next_id();
+        let completion = self.execute(id, request)?;
         self.pending.store(0, Ordering::Release);
         self.status.store(STATUS_DONE, Ordering::Release);
-
-        Ok(result)
+        Ok(completion.duration_ns)
     }
 
-    fn exec_vector_op(&self, is_add: bool) -> u64 {
-        let len = self.len.load(Ordering::Acquire) as usize;
-        let src_a_off = self.src_a.load(Ordering::Acquire) as u64;
-        let src_b_off = self.src_b.load(Ordering::Acquire) as u64;
-        let dst_off = self.dst.load(Ordering::Acquire) as u64;
+    fn pending_request(&self) -> Request {
+        let op = self.op.load(Ordering::Acquire);
+        if op == OP_KERNEL {
+            Request::new(RequestOp::Kernel {
+                entry: self.kern_addr.load(Ordering::Acquire) as u64,
+                grid: [self.grid_dim.load(Ordering::Acquire), 1, 1],
+                block: [self.block_dim.load(Ordering::Acquire), 1, 1],
+                args: 0,
+            })
+        } else {
+            Request::new(RequestOp::Accel {
+                opcode: op,
+                args: [
+                    self.len.load(Ordering::Acquire) as u64,
+                    self.src_a.load(Ordering::Acquire) as u64,
+                    self.src_b.load(Ordering::Acquire) as u64,
+                    self.dst.load(Ordering::Acquire) as u64,
+                ],
+            })
+        }
+    }
 
+    fn execute(&self, id: TransactionId, request: Request) -> OmniResult<Completion> {
+        self.status.store(STATUS_BUSY, Ordering::Release);
+        let completion = match request.op {
+            RequestOp::Kernel {
+                entry, grid, block, ..
+            } => {
+                let steps = self.exec_kernel(entry, grid[0], block[0]);
+                // L0 placeholder: one SIMT step costs one simulated ns. L1+
+                // performance models replace this duration.
+                Completion::ok(id, request, steps, steps, 0)
+            }
+            RequestOp::Accel { opcode, args } => {
+                let len = self.exec_accel(opcode, args);
+                Completion::ok(id, request, len, len, 0)
+            }
+            _ => {
+                self.status.store(STATUS_DONE, Ordering::Release);
+                return Err(OmniError::NotSupported("gpgpu transaction op"));
+            }
+        };
+        self.status.store(STATUS_DONE, Ordering::Release);
+        Ok(completion)
+    }
+
+    fn exec_accel(&self, opcode: u32, args: [u64; 4]) -> u64 {
+        match opcode {
+            OP_VECTOR_ADD => self.exec_vector_op(true, args[0] as usize, args[1], args[2], args[3]),
+            OP_VECTOR_MUL => {
+                self.exec_vector_op(false, args[0] as usize, args[1], args[2], args[3])
+            }
+            _ => 0,
+        }
+    }
+
+    fn exec_vector_op(
+        &self,
+        is_add: bool,
+        len: usize,
+        src_a_off: u64,
+        src_b_off: u64,
+        dst_off: u64,
+    ) -> u64 {
         for i in 0..len {
             let off = (i as u64) * 4;
             let a = self.vram.read_u32(src_a_off + off).unwrap_or(0);
@@ -103,10 +158,7 @@ impl GpgpuCtrl {
         len as u64
     }
 
-    fn exec_kernel(&self) -> u64 {
-        let kern_addr = self.kern_addr.load(Ordering::Acquire) as u64;
-        let grid_dim = self.grid_dim.load(Ordering::Acquire);
-        let block_dim = self.block_dim.load(Ordering::Acquire);
+    fn exec_kernel(&self, kern_addr: u64, grid_dim: u32, block_dim: u32) -> u64 {
         let warp_size = DEFAULT_WARP_SIZE;
         let num_sms = DEFAULT_NUM_SMS;
 
@@ -143,6 +195,26 @@ impl GpgpuCtrl {
             }
         }
         total_steps
+    }
+}
+
+impl TransactionEngine for GpgpuCtrl {
+    fn submit(&self, request: Request) -> OmniResult<Completion> {
+        self.queue
+            .complete_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn submit_async(&self, request: Request) -> OmniResult<TransactionId> {
+        self.queue
+            .queue_now(request, |id, request| self.execute(id, request))
+    }
+
+    fn poll_completion(&self) -> Option<Completion> {
+        self.queue.pop()
+    }
+
+    fn pending(&self) -> usize {
+        self.queue.pending()
     }
 }
 
