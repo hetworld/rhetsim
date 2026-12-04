@@ -50,3 +50,16 @@ pub enum FidelityLevel {
     /// L4：周期精确。
     CycleAccurate,
 }
+
+impl FidelityLevel {
+    /// Stable name used in manifests, CLI flags and reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Functional => "functional",
+            Self::Analytical => "analytical",
+            Self::Loose => "loose",
+            Self::Approximate => "approximate",
+            Self::CycleAccurate => "cycle_accurate",
+        }
+    }
+}

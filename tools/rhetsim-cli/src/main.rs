@@ -10,6 +10,7 @@ mod x86_manifest;
 
 use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
+use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -179,6 +180,9 @@ fn print_usage() {
     eprintln!("  --print-manifest     Print the flat manifest and exit");
     eprintln!("  --print-dtb          Print the generated DTS and exit");
     eprintln!("  --list-units         List available unit kinds and exit");
+    eprintln!(
+        "  --fidelity <name>    Model fidelity: fast|balanced|accurate (or a level name; manifest mode)"
+    );
     eprintln!();
     eprintln!("x86 KVM quick mode (-machine x86-kvm):");
     eprintln!("  -kernel <path>       Flat payload or Linux bzImage (required)");
@@ -268,7 +272,17 @@ fn main() {
         let registry = component_registry();
         println!("Available unit kinds:");
         for kind in registry.known_kinds() {
-            println!("  {kind}");
+            let levels = registry
+                .describe(kind)
+                .map(|desc| {
+                    desc.fidelity
+                        .iter()
+                        .map(|level| level.name())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            println!("  {kind}  [{levels}]");
         }
         return;
     }
@@ -295,6 +309,22 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let mut manifest = manifest;
+    if let Some(raw) = parse_str_opt(&args, "--fidelity") {
+        let Some(level) = parse_fidelity(&raw) else {
+            error!(
+                target: "cli",
+                "unknown fidelity '{raw}' (expected fast, balanced, accurate or a level name)"
+            );
+            std::process::exit(2);
+        };
+        for unit in &mut manifest.units {
+            unit.fidelity = Some(level);
+        }
+        for template in &mut manifest.templates {
+            template.fidelity = Some(level);
+        }
+    }
 
     // A layered machine resolves to the flat manifest the rest of the
     // simulator consumes. `--flatten` exposes that result for tooling and
@@ -2080,6 +2110,9 @@ fn build_platform(
     for warning in &platform.warnings {
         warn!(target: "platform", "{warning}");
     }
+    for (id, level) in &platform.fidelity {
+        info!(target: "platform", "fidelity {id}: {}", level.name());
+    }
 
     let mut exec_units = Vec::new();
     for unit in platform.unit_reg.executable_units() {
@@ -2210,6 +2243,17 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         other => Err(OmniError::InvalidConfig(format!(
             "unsupported unit kind '{other}'"
         ))),
+    }
+}
+
+fn parse_fidelity(value: &str) -> Option<FidelityLevel> {
+    match value {
+        "fast" | "functional" => Some(FidelityLevel::Functional),
+        "analytical" => Some(FidelityLevel::Analytical),
+        "balanced" | "loose" => Some(FidelityLevel::Loose),
+        "approximate" => Some(FidelityLevel::Approximate),
+        "accurate" | "cycle_accurate" => Some(FidelityLevel::CycleAccurate),
+        _ => None,
     }
 }
 

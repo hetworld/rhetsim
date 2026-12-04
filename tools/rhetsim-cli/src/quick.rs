@@ -476,6 +476,7 @@ fn unit(id: &str, kind: &str, config: serde_json::Value) -> UnitDesc {
         template: None,
         backend: Default::default(),
         timing: Default::default(),
+        fidelity: None,
         config,
         sub_units: Vec::new(),
         count: None,

@@ -1561,6 +1561,10 @@ pub signature:  Option<String>,
 }
 ```
 
+`fidelity` 选择模型保真等级（L0 functional 到 L4 cycle accurate）。缺省使用
+组件默认等级；请求组件不支持的等级会报错并列出支持集合。CLI
+`--fidelity fast|balanced|accurate` 在 manifest 模式下覆盖所有单元。
+
 ### 6.2  UnitDesc — Unit 声明
 
 ```
@@ -1579,6 +1583,9 @@ pub template: Option<String>,
 pub backend:  BackendKind,
 #[serde(default)]
 pub timing:   TimingKind,
+/// 请求的模型保真等级（L0-L4）；None 使用组件默认值
+#[serde(default)]
+pub fidelity: Option<FidelityLevel>,
 
 // ── 组件特定配置（由各组件定义 schema）───────────────
 #[serde(default)]

@@ -341,7 +341,8 @@ irq = 7
     )
     .expect("parse manifest");
 
-    let platform = Realizer::new(Arc::new(registry))
+    let registry = Arc::new(registry);
+    let platform = Realizer::new(Arc::clone(&registry))
         .realize(&manifest)
         .expect("realize");
 
@@ -539,4 +540,48 @@ fn realize_reference_machine_wires_uart_to_plic() {
         .read(0x0c00_1000, MemAccessSize::U32, 0)
         .expect("plic pending");
     assert_eq!(pending & (1 << 10), 1 << 10);
+}
+
+#[test]
+fn realize_selects_and_rejects_fidelity() {
+    let mut registry = ComponentRegistry::new();
+    registry.register_unit(
+        ComponentDesc::new("probe", "0.1.0", UnitCaps::EXECUTABLE)
+            .with_fidelity(&[FidelityLevel::Functional, FidelityLevel::Loose]),
+        Box::new(mock_factory),
+    );
+
+    let manifest = load_from_str(
+        r#"
+name = "fidelity-selected"
+[[units]]
+id = "cpu0"
+kind = "probe"
+fidelity = "loose"
+"#,
+    )
+    .expect("parse manifest");
+    assert_eq!(manifest.units[0].fidelity, Some(FidelityLevel::Loose));
+
+    let registry = Arc::new(registry);
+    let platform = Realizer::new(Arc::clone(&registry))
+        .realize(&manifest)
+        .expect("realize");
+    assert_eq!(platform.fidelity.get("cpu0"), Some(&FidelityLevel::Loose));
+
+    let manifest = load_from_str(
+        r#"
+name = "fidelity-rejected"
+[[units]]
+id = "cpu0"
+kind = "probe"
+fidelity = "cycle_accurate"
+"#,
+    )
+    .expect("parse manifest");
+    let error = match Realizer::new(Arc::clone(&registry)).realize(&manifest) {
+        Ok(_) => panic!("unsupported fidelity should fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("supports: functional, loose"), "{error}");
 }

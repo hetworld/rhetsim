@@ -618,6 +618,7 @@ mod tests {
             template: None,
             backend: Default::default(),
             timing: Default::default(),
+            fidelity: None,
             config: serde_json::json!({
                 "disk": "disk.img",
                 "base": 0x1000_1000u64,

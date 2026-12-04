@@ -1,7 +1,7 @@
 //! Manifest / UnitDesc / BusDesc / BootDesc — 平台声明式描述
 
 use rhetsim_core::backend::execution::BackendKind;
-use rhetsim_core::backend::timing::TimingKind;
+use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +28,9 @@ pub struct UnitDesc {
     pub backend: BackendKind,
     #[serde(default)]
     pub timing: TimingKind,
+    /// Requested model fidelity; `None` uses the component's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<FidelityLevel>,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub config: serde_json::Value,
     #[serde(default)]

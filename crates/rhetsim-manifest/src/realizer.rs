@@ -26,7 +26,7 @@ use rhetsim_core::mem::{AtomicOp, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_core::registry::UnitRegistry;
 use rhetsim_core::snapshot::PlatformSnapshot;
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -260,6 +260,8 @@ pub struct Platform {
     pub irq_router: IrqRouter,
     pub boot: BootDesc,
     pub manifest: Manifest,
+    /// Unit id -> resolved model fidelity.
+    pub fidelity: BTreeMap<String, FidelityLevel>,
     /// 未实现或跳过的声明，供 CLI 记录。
     pub warnings: Vec<String>,
 }
@@ -319,6 +321,15 @@ impl Realizer {
         let expander = Expander::new();
         let expanded = expander.expand(manifest)?;
         let mut warnings = Vec::new();
+
+        // Resolve the requested fidelity for every declared unit. Unknown kinds
+        // are reported by the assembly phase below.
+        let mut fidelity = BTreeMap::new();
+        for desc in &expanded.units {
+            if let Some(component) = self.registry.describe(&desc.kind) {
+                fidelity.insert(desc.id.clone(), resolve_fidelity(desc, component)?);
+            }
+        }
 
         // 1. 内存目标。
         let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
@@ -521,6 +532,7 @@ impl Realizer {
             irq_router,
             boot: manifest.boot.clone(),
             manifest: manifest.clone(),
+            fidelity,
             warnings,
         };
 
@@ -622,6 +634,29 @@ impl MemTarget for UnitMemHandle {
 
     fn write_bulk(&self, offset: u64, buf: &[u8]) -> OmniResult<()> {
         self.with_target(|target| target.write_bulk(offset, buf))?
+    }
+}
+
+/// Resolve a unit's requested fidelity against the component's supported set.
+fn resolve_fidelity(desc: &UnitDesc, component: &ComponentDesc) -> OmniResult<FidelityLevel> {
+    match desc.fidelity {
+        Some(requested) if !component.fidelity.contains(&requested) => {
+            let supported = component
+                .fidelity
+                .iter()
+                .map(|level| level.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
+                "unit '{}' requests fidelity '{}' but component '{}' supports: {}",
+                desc.id,
+                requested.name(),
+                component.kind,
+                supported
+            )))
+        }
+        Some(requested) => Ok(requested),
+        None => Ok(component.default_fidelity()),
     }
 }
 
