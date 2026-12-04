@@ -254,7 +254,9 @@ impl RiscvSocDevice {
             sriov_vfs,
         } = options;
         if sriov_vfs > 0 {
-            config.enable_sriov(bdf, sriov_vfs, VF_DEVICE_ID, VF_BAR0_SIZE)?;
+            // Function 1 is the virtio-blk function, so place VF0 at
+            // function 2 and stride by two.
+            config.enable_sriov_with_layout(bdf, sriov_vfs, VF_DEVICE_ID, VF_BAR0_SIZE, 2, 2)?;
         }
         let os_mode = inner_os.is_some();
         let aperture_guest = if inner_virtio {
@@ -1198,7 +1200,7 @@ mod tests {
         assert_eq!(device.config_read(0x10e, 2), 1); // TotalVFs
         device.config_write(0x110, 2, 1); // NumVFs
         device.config_write(0x108, 2, 1); // VF Enable
-        assert_eq!(device.sriov_vf_bdf(0), Some((1, 0, 3)));
+        assert_eq!(device.sriov_vf_bdf(0), Some((1, 0, 4)));
 
         // VF config space: VF device ID and a writable command register.
         assert_eq!(

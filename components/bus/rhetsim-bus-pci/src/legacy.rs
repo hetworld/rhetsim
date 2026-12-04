@@ -395,6 +395,22 @@ impl PciConfig {
         vf_device_id: u16,
         vf_bar0_size: u32,
     ) -> OmniResult<()> {
+        self.enable_sriov_with_layout(pf_bdf, initial_vfs, vf_device_id, vf_bar0_size, 1, 1)
+    }
+
+    /// Enable SR-IOV with an explicit VF RID layout.
+    ///
+    /// VFs live at `PF RID + vf_offset + index * vf_stride`; a multifunction
+    /// PF with other functions uses an offset that skips them.
+    pub fn enable_sriov_with_layout(
+        &mut self,
+        pf_bdf: (u8, u8, u8),
+        initial_vfs: u16,
+        vf_device_id: u16,
+        vf_bar0_size: u32,
+        vf_offset: u16,
+        vf_stride: u16,
+    ) -> OmniResult<()> {
         let initial_vfs = initial_vfs.min(MAX_VFS as u16);
         if initial_vfs == 0 {
             return Err(OmniError::InvalidConfig(
@@ -406,6 +422,11 @@ impl PciConfig {
                 "invalid VF BAR0 size {vf_bar0_size:#x} (power of two, >= 0x1000)"
             )));
         }
+        if vf_offset == 0 || vf_stride == 0 {
+            return Err(OmniError::InvalidConfig(
+                "SR-IOV VF offset and stride must be non-zero".to_string(),
+            ));
+        }
         let base = SRIOV_CAP_OFFSET;
         self.data[base..base + 0x40].fill(0);
         let header = u32::from(SRIOV_CAP_ID) | (1 << 16); // version 1, next 0
@@ -413,8 +434,8 @@ impl PciConfig {
         self.data[base + 0x0c..base + 0x0e].copy_from_slice(&initial_vfs.to_le_bytes());
         self.data[base + 0x0e..base + 0x10].copy_from_slice(&initial_vfs.to_le_bytes());
         // Function Dependency Link stays 0 (the PF itself).
-        self.data[base + 0x14..base + 0x16].copy_from_slice(&1u16.to_le_bytes()); // VF Offset
-        self.data[base + 0x16..base + 0x18].copy_from_slice(&1u16.to_le_bytes()); // VF Stride
+        self.data[base + 0x14..base + 0x16].copy_from_slice(&vf_offset.to_le_bytes());
+        self.data[base + 0x16..base + 0x18].copy_from_slice(&vf_stride.to_le_bytes());
         self.data[base + 0x1a..base + 0x1c].copy_from_slice(&vf_device_id.to_le_bytes());
         // System Page Size is writable; Supported Page Size must advertise at
         // least 4 KiB or Linux's sriov_init() fails with -EIO.
@@ -444,8 +465,8 @@ impl PciConfig {
             initial_vfs,
             num_vfs: 0,
             vf_device_id,
-            vf_offset: 1,
-            vf_stride: 1,
+            vf_offset,
+            vf_stride,
             vf_bar0_size,
             vf_bar0_probing: false,
             vf_config,
