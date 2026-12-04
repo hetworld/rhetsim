@@ -190,6 +190,72 @@ impl DmaContext {
         self.cv.notify_all();
     }
 
+    /// Copy between an already-translated host PA and the inner DRAM.
+    ///
+    /// The caller (the per-VF IOMMU) validated the host IOVA; this helper
+    /// still enforces the inner bounds and reserved regions and returns a
+    /// DMA status code.
+    pub(crate) fn copy_translated(
+        &self,
+        host_pa: u64,
+        inner_addr: u64,
+        len: u32,
+        op: u32,
+    ) -> Result<(), u32> {
+        let Some(guest) = self.guest.as_ref() else {
+            return Err(STATUS_ENODEV);
+        };
+        if len == 0 {
+            return Err(STATUS_EINVAL);
+        }
+        if op > DMA_OP_COPY_D2H {
+            return Err(STATUS_EOPNOTSUPP);
+        }
+        let len64 = u64::from(len);
+        if host_pa
+            .checked_add(len64)
+            .is_none_or(|host_end| host_end > self.guest_size)
+        {
+            return Err(STATUS_ERANGE);
+        }
+        let inner_size = self
+            .state
+            .lock()
+            .map(|state| state.dma.inner_size)
+            .unwrap_or(0);
+        let inner_end = inner_addr.checked_add(len64).ok_or(STATUS_ERANGE)?;
+        if inner_addr < DMA_INNER_BASE
+            || inner_end > DMA_INNER_BASE + u64::from(inner_size)
+            || inner_reserved(inner_addr, len64)
+        {
+            return Err(STATUS_ERANGE);
+        }
+        let inner_off = inner_addr - INNER_DRAM_BASE;
+        let mut done = 0usize;
+        let mut buf = vec![0u8; DMA_CHUNK_BYTES];
+        while done < len as usize {
+            let n = (len as usize - done).min(DMA_CHUNK_BYTES);
+            let host = host_pa + done as u64;
+            let offset = inner_off + done as u64;
+            let result = if op == DMA_OP_COPY_H2D {
+                match guest.read_guest(host, n) {
+                    Ok(bytes) => self.dram.write_bulk(offset, &bytes).map_err(|_| inner_addr),
+                    Err(_) => Err(host),
+                }
+            } else {
+                match self.dram.read_bulk(offset, &mut buf[..n]) {
+                    Ok(()) => guest.write_guest(host, &buf[..n]).map_err(|_| host),
+                    Err(_) => Err(inner_addr),
+                }
+            };
+            match result {
+                Ok(()) => done += n,
+                Err(_) => return Err(STATUS_EIO),
+            }
+        }
+        Ok(())
+    }
+
     /// Validate the current registers and queue the job. Validation failures
     /// are terminal DMA completions (SEQ advances and vector 1 may fire).
     pub(crate) fn start(self: &Arc<Self>) {

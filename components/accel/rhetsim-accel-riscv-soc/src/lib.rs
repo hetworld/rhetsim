@@ -18,11 +18,12 @@
 //!   source 5 and echoes the host doorbell value;
 //! - job completions and DMA completions share MSI-X vector 1.
 
-use rhetsim_bus_pci::{PciConfig, PciFunction};
+use rhetsim_bus_pci::{PciConfig, PciFunction, MAX_VFS};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::checker::{Checker, CheckerMode, MemChecker, Violation};
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::iommu::{DeviceId, IrqRemapTable};
+use rhetsim_core::iommu::{DeviceId, DomainId, Iommu, IommuAccess, IommuPerms, IrqRemapTable};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_core::time::{ClockDomain, HostTimeBridge, TimelineHandle};
@@ -191,6 +192,11 @@ pub(crate) struct State {
     /// Last PF/VF mailbox status and response (D1).
     pub(crate) mbox_status: u32,
     pub(crate) mbox_rx: u32,
+    /// Per-VF IOMMU domains and their checker (D2).
+    pub(crate) vf_iommu: Iommu,
+    pub(crate) vf_checker: Arc<MemChecker>,
+    /// Device id each VF index is currently attached to, if any.
+    pub(crate) vf_attached: [Option<u32>; MAX_VFS],
 }
 
 /// A PCIe endpoint that embeds the four-hart RISC-V SoC.
@@ -276,6 +282,8 @@ impl RiscvSocDevice {
         } else {
             DMA_INNER_SIZE
         };
+        let vf_checker = Arc::new(MemChecker::new(CheckerMode::Warn));
+        let checker: Arc<dyn Checker> = Arc::clone(&vf_checker) as Arc<dyn Checker>;
         let state = Arc::new(Mutex::new(State {
             config,
             host_doorbell: 0,
@@ -288,9 +296,12 @@ impl RiscvSocDevice {
             },
             whitelist: [0u8; WHITELIST_BYTES],
             device_id: (u32::from(bdf.0) << 8) | (u32::from(bdf.1) << 3) | u32::from(bdf.2),
-            irq_remap: IrqRemapTable::new(),
+            irq_remap: IrqRemapTable::with_checker(Arc::clone(&checker)),
             mbox_status: 0,
             mbox_rx: 0,
+            vf_iommu: Iommu::with_checker(checker),
+            vf_checker,
+            vf_attached: [None; MAX_VFS],
         }));
         let dram = Arc::new(Dram::with_base(
             "riscv-soc-dram",
@@ -548,6 +559,10 @@ impl RiscvSocDevice {
             state.msix_pending = 0;
             state.mbox_status = 0;
             state.mbox_rx = 0;
+            // A PF FLR resets its VFs as well.
+            for vf in 0..MAX_VFS {
+                reset_vf_locked(&mut state, vf);
+            }
             state.device_id
         };
         if let Some(timeline) = &self.timeline {
@@ -561,6 +576,165 @@ impl RiscvSocDevice {
             }
         }
         Ok(())
+    }
+
+    /// FLR for one VF: detach its IOMMU domain and invalidate only its IRQs.
+    pub fn reset_vf(&self, vf: usize) -> OmniResult<()> {
+        let device = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+            reset_vf_locked(&mut state, vf)
+        };
+        if let Some(device) = device {
+            if let Some(timeline) = &self.timeline {
+                if let Ok(mut timeline) = timeline.lock() {
+                    timeline.record_observed(
+                        self.host_bridge.sim_now_ns(),
+                        ClockDomain::KvmHost,
+                        "soc.vf_flr",
+                        format!("vf={vf} device={device:#x}"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Program a mapping in a VF's private IOMMU domain.
+    pub fn program_vf_mapping(
+        &self,
+        vf: usize,
+        iova_start: u64,
+        iova_end: u64,
+        pa_start: u64,
+        perms: IommuPerms,
+    ) -> OmniResult<()> {
+        let device = self.ensure_vf_attached(vf)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+        state
+            .vf_iommu
+            .map(DomainId(device), iova_start, iova_end, pa_start, perms)
+    }
+
+    /// Run a DMA copy whose host address is an IOVA in the VF's domain.
+    ///
+    /// The IOMMU translation is default-deny and reports violations to the
+    /// per-VF checker; the inner address must still be inside the DMA window.
+    pub fn submit_vf_dma(
+        &self,
+        vf: usize,
+        host_iova: u64,
+        inner_addr: u64,
+        len: u32,
+        op: u32,
+    ) -> OmniResult<()> {
+        let device = self.ensure_vf_attached(vf)?;
+        let access = if op == DMA_OP_COPY_D2H {
+            IommuAccess::Write
+        } else {
+            IommuAccess::Read
+        };
+        let pa = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+            state
+                .vf_iommu
+                .translate(DeviceId(device), host_iova, u64::from(len), access)?
+        };
+        self.dma
+            .copy_translated(pa, inner_addr, len, op)
+            .map_err(|code| {
+                OmniError::Internal(format!("VF {vf} DMA failed with status code {code}"))
+            })
+    }
+
+    /// Program a host-side MSI-X remap entry for a VF.
+    pub fn program_vf_irq(&self, vf: usize, vector: u32, desc: MsiDesc) -> OmniResult<()> {
+        if vector as usize >= MSIX_VECTORS {
+            return Err(OmniError::InvalidConfig(format!(
+                "MSI-X vector {vector} is out of range (max {})",
+                MSIX_VECTORS - 1
+            )));
+        }
+        let device = self.ensure_vf_attached(vf)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+        state.irq_remap.program(DeviceId(device), vector, desc)
+    }
+
+    /// Look up a VF's remapped interrupt.
+    pub fn vf_irq(&self, vf: usize, vector: u32) -> OmniResult<MsiDesc> {
+        let device = self.vf_device_id(vf)?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+        state.irq_remap.lookup(DeviceId(device), vector)
+    }
+
+    /// Inject a VF interrupt through its remap entry.
+    pub fn raise_vf_msi(&self, vf: usize, vector: u32) -> OmniResult<()> {
+        let device = self.vf_device_id(vf)?;
+        let (sender, desc) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+            let desc = state.irq_remap.lookup(DeviceId(device), vector)?;
+            (Arc::clone(&state.msi), desc)
+        };
+        sender.send_msi(&desc)
+    }
+
+    /// Checker violations recorded by the per-VF IOMMU.
+    pub fn vf_iommu_violations(&self) -> Vec<Violation> {
+        self.state
+            .lock()
+            .map(|state| state.vf_checker.violations())
+            .unwrap_or_default()
+    }
+
+    /// Device id of an enabled VF (`(bus << 8) | (dev << 3) | fn`).
+    fn vf_device_id(&self, vf: usize) -> OmniResult<u32> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+        let bdf = state
+            .config
+            .sriov_vf_bdf(vf)
+            .ok_or_else(|| OmniError::InvalidConfig(format!("SR-IOV VF {vf} is not enabled")))?;
+        Ok(bdf_device_id(bdf))
+    }
+
+    /// Attach an enabled VF to its private IOMMU domain (default deny).
+    fn ensure_vf_attached(&self, vf: usize) -> OmniResult<u32> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
+        let bdf = state
+            .config
+            .sriov_vf_bdf(vf)
+            .ok_or_else(|| OmniError::InvalidConfig(format!("SR-IOV VF {vf} is not enabled")))?;
+        let device = bdf_device_id(bdf);
+        if state.vf_attached[vf] != Some(device) {
+            if let Some(old) = state.vf_attached[vf].take() {
+                state.vf_iommu.detach(DeviceId(old));
+            }
+            state.vf_iommu.attach(DeviceId(device), DomainId(device));
+            state.vf_attached[vf] = Some(device);
+        }
+        Ok(device)
     }
 
     /// Sample the inner clock against the host-driven outer clock.
@@ -703,6 +877,7 @@ impl RiscvSocDevice {
                         ),
                         MBOX_OP_RESET => {
                             state.config.sriov_vf_flr(vf);
+                            reset_vf_locked(&mut state, vf);
                             (MBOX_STATUS_ACK, 0)
                         }
                         _ => (MBOX_STATUS_ERROR, 0),
@@ -750,6 +925,27 @@ impl RiscvSocDevice {
             index += 4;
         }
     }
+}
+
+fn bdf_device_id((bus, device, function): (u8, u8, u8)) -> u32 {
+    (u32::from(bus) << 8) | (u32::from(device) << 3) | u32::from(function)
+}
+
+/// Reset a VF's IOMMU domain and interrupt remaps while `State` is locked.
+fn reset_vf_locked(state: &mut State, vf: usize) -> Option<u32> {
+    if vf >= MAX_VFS {
+        return None;
+    }
+    let device = state.vf_attached[vf]
+        .take()
+        .or_else(|| state.config.sriov_vf_bdf(vf).map(bdf_device_id));
+    if let Some(device) = device {
+        // Each VF owns a private domain; FLR clears its mappings and detaches
+        // the device instead of leaving stale translations behind.
+        state.vf_iommu.reset_domain(DomainId(device));
+        state.irq_remap.invalidate_device(DeviceId(device));
+    }
+    device
 }
 
 impl PciFunction for RiscvSocDevice {
@@ -809,7 +1005,7 @@ impl PciFunction for RiscvSocDevice {
                 .sriov_vf_config_write(index, offset, size, value)
         });
         if flr {
-            let _ = self.reset_function();
+            let _ = self.reset_vf(index);
         }
     }
 
@@ -1210,19 +1406,22 @@ mod tests {
         device.sriov_vf_config_write(0, 0x04, 2, 2);
         assert_eq!(device.sriov_vf_config_read(0, 0x04, 2), 2);
 
-        // FLR through the VF Device Control also invalidates E3 remaps.
-        device
-            .program_irq_remap(
-                0,
-                MsiDesc {
-                    addr: 0x1,
-                    data: 0x2,
-                    vector: 0,
-                },
-            )
-            .expect("remap");
+        // A VF FLR invalidates the VF's remap but not the PF's.
+        let pf_irq = MsiDesc {
+            addr: 0x1,
+            data: 0x2,
+            vector: 0,
+        };
+        let vf_irq = MsiDesc {
+            addr: 0x3,
+            data: 0x4,
+            vector: 0,
+        };
+        device.program_irq_remap(0, pf_irq).expect("pf remap");
+        device.program_vf_irq(0, 0, vf_irq).expect("vf remap");
         device.sriov_vf_config_write(0, 0x58, 2, 0x8000);
-        assert!(device.irq_remap(0).is_err());
+        assert!(device.vf_irq(0, 0).is_err());
+        assert!(device.irq_remap(0).is_ok());
         assert_eq!(device.sriov_vf_config_read(0, 0x04, 2), 0);
 
         // PF/VF mailbox: PING echoes, QUERY reports the VF count, bad VF errors.
@@ -1244,6 +1443,129 @@ mod tests {
         write_mmio(&mut device, MBOX_CMD_OFFSET, &MBOX_OP_RESET.to_le_bytes());
         assert_eq!(read_u32(&mut device, MBOX_STATUS_OFFSET), MBOX_STATUS_ACK);
         assert_eq!(device.sriov_vf_config_read(0, 0x04, 2), 0);
+    }
+
+    #[test]
+    fn per_vf_domains_isolate_dma() {
+        let recorder = Arc::new(Recorder::default());
+        let guest = MockGuest::new(0x10000);
+        let guest_mem: Arc<dyn GuestMem> = guest.clone();
+        let mut device = RiscvSocDevice::new_with_options(
+            (1, 0, 2),
+            recorder,
+            RiscvSocOptions {
+                guest_mem: Some(guest_mem),
+                guest_size: 0x10000,
+                sriov_vfs: 2,
+                ..RiscvSocOptions::default()
+            },
+        )
+        .expect("device");
+        device.config_write(0x110, 2, 2); // NumVFs
+        device.config_write(0x108, 2, 1); // VF Enable
+        device
+            .program_vf_mapping(0, 0x1000, 0x2000, 0x8000, IommuPerms::rw())
+            .expect("vf0 map");
+        device
+            .program_vf_mapping(1, 0x2000, 0x3000, 0x9000, IommuPerms::rw())
+            .expect("vf1 map");
+
+        guest.fill(0, |index| (index * 7 + 3) as u8);
+        let inner0 = DMA_INNER_BASE + 0x10_0000;
+        let inner1 = DMA_INNER_BASE + 0x20_0000;
+        device
+            .submit_vf_dma(0, 0x1000, inner0, 16, DMA_OP_COPY_H2D)
+            .expect("vf0 dma");
+        device
+            .submit_vf_dma(1, 0x2000, inner1, 16, DMA_OP_COPY_H2D)
+            .expect("vf1 dma");
+        let mut buf = [0u8; 16];
+        device
+            .dram
+            .read_bulk(inner0 - INNER_DRAM_BASE, &mut buf)
+            .expect("read vf0 inner");
+        assert_eq!(&buf[..], &guest.bytes(0x8000, 16)[..]);
+        device
+            .dram
+            .read_bulk(inner1 - INNER_DRAM_BASE, &mut buf)
+            .expect("read vf1 inner");
+        assert_eq!(&buf[..], &guest.bytes(0x9000, 16)[..]);
+
+        // VF0 cannot use VF1's IOVA; the checker records the violation.
+        assert!(device
+            .submit_vf_dma(0, 0x2000, inner0, 16, DMA_OP_COPY_H2D)
+            .is_err());
+        let violations = device.vf_iommu_violations();
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.rule == "iommu_unmapped"
+                    && violation.initiator == 0x104),
+            "expected a VF0 IOMMU violation, got {violations:?}"
+        );
+
+        // VF0 FLR clears its private domain; VF1 keeps working.
+        device.sriov_vf_config_write(0, 0x58, 2, 0x8000);
+        assert!(device
+            .submit_vf_dma(0, 0x1000, inner0, 16, DMA_OP_COPY_H2D)
+            .is_err());
+        device
+            .submit_vf_dma(1, 0x2000, inner1, 16, DMA_OP_COPY_H2D)
+            .expect("vf1 survives vf0 flr");
+        let violations = device.vf_iommu_violations();
+        assert!(
+            violations
+                .iter()
+                .filter(|violation| violation.initiator == 0x104)
+                .count()
+                >= 2,
+            "expected VF0 violations before and after FLR, got {violations:?}"
+        );
+    }
+
+    #[test]
+    fn vf_irq_remap_targets_the_right_vf_and_flr_is_per_vf() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new_with_options(
+            (1, 0, 2),
+            recorder.clone(),
+            RiscvSocOptions {
+                sriov_vfs: 2,
+                ..RiscvSocOptions::default()
+            },
+        )
+        .expect("device");
+        device.config_write(0x110, 2, 2);
+        device.config_write(0x108, 2, 1);
+        let desc0 = MsiDesc {
+            addr: 0x1000,
+            data: 0xA0,
+            vector: 0,
+        };
+        let desc1 = MsiDesc {
+            addr: 0x2000,
+            data: 0xB0,
+            vector: 0,
+        };
+        device.program_vf_irq(0, 0, desc0).expect("vf0 irq");
+        device.program_vf_irq(1, 0, desc1).expect("vf1 irq");
+        device.raise_vf_msi(0, 0).expect("raise vf0");
+        device.raise_vf_msi(1, 0).expect("raise vf1");
+        {
+            let sent = recorder.sent.lock().expect("sent");
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0].data, 0xA0);
+            assert_eq!(sent[1].data, 0xB0);
+        }
+
+        device.sriov_vf_config_write(0, 0x58, 2, 0x8000);
+        assert!(device.vf_irq(0, 0).is_err());
+        assert!(device.vf_irq(1, 0).is_ok());
+        device.raise_vf_msi(1, 0).expect("raise vf1 after flr");
+        assert_eq!(
+            recorder.sent.lock().expect("sent").last().unwrap().data,
+            0xB0
+        );
     }
 
     fn wait_until<F: FnMut() -> bool>(mut ready: F) {
