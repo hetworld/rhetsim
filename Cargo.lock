@@ -844,6 +844,7 @@ dependencies = [
  "log",
  "rhetsim-accel-gpgpu",
  "rhetsim-accel-npu",
+ "rhetsim-accel-riscv-soc",
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-cpu-arm",
@@ -860,6 +861,7 @@ dependencies = [
  "rhetsim-mem-sram",
  "rhetsim-virtio",
  "rhetsim-virtio-console",
+ "rhetsim-virtio-net",
  "tracing",
  "tracing-subscriber",
 ]
