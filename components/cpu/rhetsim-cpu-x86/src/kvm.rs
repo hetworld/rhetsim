@@ -37,6 +37,7 @@ use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemTarget};
+use rhetsim_core::time::TimelineHandle;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_mem_dram::Dram;
 use rhetsim_virtio::{VirtioBackend, VirtioDesc, VirtioPci};
@@ -785,6 +786,8 @@ pub struct KvmCpu {
     riscv_inner_uart_input: Option<PathBuf>,
     /// Bare-metal firmware for the inner SoC endpoint.
     riscv_soc_firmware: Option<Arc<Vec<u8>>>,
+    /// Optional E2 timeline; forwarded to the inner SoC for time bridging.
+    timeline: Option<TimelineHandle>,
     /// Host-side RX kick state for socket/TAP net backends.
     rx: Arc<RxKickerState>,
     /// In-kernel irqchip (PIC/IOAPIC/LAPIC) is available.
@@ -1111,6 +1114,7 @@ impl KvmCpu {
             viot_start_bus: 0,
             riscv_inner_uart_input: None,
             riscv_soc_firmware: None,
+            timeline: None,
             rx: Arc::new(RxKickerState::new()),
             irqchip,
             pit,
@@ -1286,6 +1290,12 @@ impl KvmCpu {
     /// The bundle is loaded into the inner 64 MiB DRAM before the four inner
     /// harts start; the inner UART is mirrored to `inner_uart_log` (stdout
     /// when the path is `None`).
+    /// Attach the E2 timeline. Inner-SoC bridge samples are recorded when the
+    /// SoC endpoint is created after this call.
+    pub fn set_timeline(&mut self, timeline: TimelineHandle) {
+        self.timeline = Some(timeline);
+    }
+
     pub fn add_riscv_soc_with_inner_os(
         &mut self,
         inner_os: Arc<InnerOsBundle>,
@@ -1356,6 +1366,7 @@ impl KvmCpu {
                 inner_virtio: virtio_inner,
             },
         )?;
+        soc.attach_timeline(self.timeline.clone());
         let sram = soc.virtio_sram();
         let service = if virtio_inner {
             soc.virtio_service()

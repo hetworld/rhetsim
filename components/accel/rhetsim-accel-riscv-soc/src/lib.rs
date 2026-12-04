@@ -24,6 +24,7 @@ use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
+use rhetsim_core::time::{ClockDomain, HostTimeBridge, TimelineHandle};
 use rhetsim_cpu_riscv::{AtomicMonitor, RiscvCpu, RiscvCpuType, RiscvIrqLine};
 use rhetsim_fdt::{patch_chosen_bytes, ChosenPatch};
 use rhetsim_intc_clint::{Clint, ClintLine};
@@ -189,9 +190,12 @@ pub struct RiscvSocDevice {
     virtio_sram: Arc<Dram>,
     virtio_service: Option<Arc<VirtioService>>,
     plic: Arc<Plic>,
+    clint: Arc<Clint>,
     stop: Arc<AtomicBool>,
     dma: Arc<DmaContext>,
     workers: Vec<JoinHandle<()>>,
+    host_bridge: HostTimeBridge,
+    timeline: Option<TimelineHandle>,
 }
 
 impl RiscvSocDevice {
@@ -440,10 +444,50 @@ impl RiscvSocDevice {
             virtio_sram,
             virtio_service,
             plic: context.plic.clone(),
+            clint: context.clint.clone(),
             stop: context.stop.clone(),
             dma,
             workers,
+            host_bridge: HostTimeBridge::new(0),
+            timeline: None,
         })
+    }
+
+    /// Inner SoC timebase in Hz (matches the inner device tree).
+    pub const INNER_TIMEBASE_HZ: u64 = 10_000_000;
+
+    /// Current inner SoC time in nanoseconds.
+    pub fn inner_time_ns(&self) -> u64 {
+        self.clint
+            .mtime()
+            .saturating_mul(1_000_000_000 / Self::INNER_TIMEBASE_HZ)
+    }
+
+    /// Attach the E2 timeline; inner/outer bridge samples are then recorded.
+    pub fn attach_timeline(&mut self, timeline: Option<TimelineHandle>) {
+        self.timeline = timeline;
+    }
+
+    /// Sample the inner clock against the host-driven outer clock.
+    ///
+    /// The observation is recorded on the E2 timeline (when attached) as a
+    /// non-canonical host observation. Inner time must be monotonic.
+    pub fn sample_time_bridge(&self, tag: &str) -> OmniResult<u64> {
+        let outer_ns = self.host_bridge.sim_now_ns();
+        let inner_ns = self.inner_time_ns();
+        if let Some(timeline) = &self.timeline {
+            let mut timeline = timeline
+                .lock()
+                .map_err(|_| OmniError::Internal("inner SoC timeline lock poisoned".to_string()))?;
+            timeline.record_observed_domain_sample(
+                outer_ns,
+                ClockDomain::Inner,
+                inner_ns,
+                "inner.sample",
+                format!("tag={tag} outer_ns={outer_ns} inner_ns={inner_ns}"),
+            )?;
+        }
+        Ok(inner_ns)
     }
 
     /// Endpoint-local SRAM used by an attached virtio-blk function.
@@ -551,9 +595,11 @@ impl RiscvSocDevice {
         }
         if start_dma {
             self.dma.start();
+            let _ = self.sample_time_bridge("dma_start");
         }
         if raise_legacy {
             let _ = self.plic.raise(PLIC_LEGACY_SOURCE);
+            let _ = self.sample_time_bridge("host_doorbell");
         }
         if flush {
             msix::flush_pending(&self.state);
@@ -883,6 +929,7 @@ fn hart_loop(context: Arc<HartContext>, hart: usize) {
 mod tests {
     use super::*;
     use rhetsim_core::irq::MsiDesc;
+    use rhetsim_core::time::{ClockDomain, Timeline};
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
@@ -929,6 +976,28 @@ mod tests {
         }
         eprintln!("SKIP {test}: set RHETSIM_RISCV_SOC_FIRMWARE to the platform firmware");
         true
+    }
+
+    #[test]
+    fn inner_time_bridge_is_monotonic() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 9), recorder).expect("device");
+        let timeline = Timeline::handle(0);
+        device.attach_timeline(Some(Arc::clone(&timeline)));
+
+        let mut previous = 0;
+        for step in 1..=3 {
+            device.clint.tick(10_000 * step);
+            let inner = device.sample_time_bridge("test").expect("time sample");
+            assert!(inner > previous, "inner time must advance");
+            previous = inner;
+        }
+
+        let timeline = timeline.lock().expect("timeline");
+        assert_eq!(timeline.len(), 3);
+        assert!(timeline.domain_monotonic(ClockDomain::Inner));
+        assert!(timeline.is_monotonic());
+        assert!(timeline.events().iter().all(|event| event.observed));
     }
 
     fn wait_until<F: FnMut() -> bool>(mut ready: F) {
