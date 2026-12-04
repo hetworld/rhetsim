@@ -2121,9 +2121,15 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-intc-clint",
         "rhetsim-intc-plic",
         "rhetsim-intc-gicv3",
+        "rhetsim-accel-npu",
     ] {
+        let caps = if kind == "rhetsim-accel-npu" {
+            UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
+        } else {
+            UnitCaps::ADDRESSABLE
+        };
         registry.register_unit(
-            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE),
+            ComponentDesc::new(kind, version, caps),
             Box::new(create_unit),
         );
     }
@@ -2314,6 +2320,10 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             }
         }
         "rhetsim-io-uart" => Ok(Box::new(rhetsim_io_uart::Uart::new(&desc.id))),
+        "rhetsim-accel-npu" => {
+            let base = cfg_u64(&desc.config, "base", 0x1000_1000);
+            Ok(Box::new(rhetsim_accel_npu::Npu::new(&desc.id, base)))
+        }
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);
             let base = cfg_u64(&desc.config, "base", 0x0200_0000);

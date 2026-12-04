@@ -50,7 +50,7 @@ fn platform() -> (Arc<MemBus>, Npu, Arc<Sink>) {
     )
     .expect("map dram");
     let bus = Arc::new(bus);
-    let mut npu = Npu::new("npu0", NPU_BASE, Arc::clone(&bus));
+    let mut npu = Npu::with_bus("npu0", NPU_BASE, Arc::clone(&bus));
     let sink = Arc::new(Sink {
         raises: AtomicU32::new(0),
     });

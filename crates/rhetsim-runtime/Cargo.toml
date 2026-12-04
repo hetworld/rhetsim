@@ -22,6 +22,7 @@ rhetsim-mem-sram   = { path = "../../components/memory/rhetsim-mem-sram" }
 rhetsim-mem-gddr   = { path = "../../components/memory/rhetsim-mem-gddr" }
 rhetsim-io-uart    = { path = "../../components/io/rhetsim-io-uart" }
 rhetsim-accel-gpgpu = { path = "../../components/accel/rhetsim-accel-gpgpu" }
+rhetsim-accel-npu = { path = "../../components/accel/rhetsim-accel-npu" }
 rhetsim-intc-clint  = { path = "../../components/intc/rhetsim-intc-clint" }
 rhetsim-intc-plic   = { path = "../../components/intc/rhetsim-intc-plic" }
 rhetsim-intc-gicv3  = { path = "../../components/intc/rhetsim-intc-gicv3" }

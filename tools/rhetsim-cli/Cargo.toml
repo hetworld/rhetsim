@@ -31,6 +31,7 @@ rhetsim-mem-gddr   = { path = "../../components/memory/rhetsim-mem-gddr" }
 rhetsim-io-uart    = { path = "../../components/io/rhetsim-io-uart" }
 rhetsim-misc-sifive-test = { path = "../../components/misc/rhetsim-misc-sifive-test" }
 rhetsim-accel-gpgpu = { path = "../../components/accel/rhetsim-accel-gpgpu" }
+rhetsim-accel-npu = { path = "../../components/accel/rhetsim-accel-npu" }
 serde_json         = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = "0.3"

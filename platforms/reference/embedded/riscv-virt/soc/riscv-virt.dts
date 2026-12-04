@@ -90,6 +90,14 @@
 			reg-shift = <0>;
 			reg-io-width = <1>;
 		};
+
+		npu@10001000 {
+			compatible = "rhetsim,npu-v0";
+			reg = <0x0 0x10001000 0x0 0x1000>;
+			interrupt-parent = <&plic>;
+			interrupts = <11>;
+			queue-size = <64>;
+		};
 	};
 	test: test@100000 {
 		compatible = "sifive,test1", "sifive,test0", "syscon";

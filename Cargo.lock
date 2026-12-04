@@ -620,6 +620,7 @@ dependencies = [
  "goblin",
  "libc",
  "rhetsim-accel-gpgpu",
+ "rhetsim-accel-npu",
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-cpu-arm",
@@ -840,6 +841,7 @@ version = "0.1.0"
 dependencies = [
  "log",
  "rhetsim-accel-gpgpu",
+ "rhetsim-accel-npu",
  "rhetsim-bus-pci",
  "rhetsim-core",
  "rhetsim-cpu-arm",

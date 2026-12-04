@@ -556,15 +556,16 @@ impl Realizer {
         let ids = platform.unit_reg.all_ids();
         for id in ids {
             if let Some(unit) = platform.unit_reg.get(&id) {
+                let mem_bus =
+                    find_bus_for_initiator(id.as_str(), &platform.buses.mem_buses, &expanded.buses);
                 let mut guard = unit.lock().map_err(|_| {
                     rhetsim_core::error::OmniError::RealizeFailed(format!(
                         "unit registry mutex poisoned while realizing '{id}'"
                     ))
                 })?;
                 let mut ctx = RealizeCtx {
-                    // Units receive their MemBus through UnitBuildCtx; MemSpace
-                    // injection lands with the bus-injection step.
                     mem_space: None,
+                    mem_bus,
                     irq_router: &mut platform.irq_router,
                     registry: &platform.unit_reg,
                 };

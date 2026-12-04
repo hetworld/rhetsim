@@ -90,18 +90,29 @@ impl Default for NpuState {
 pub struct Npu {
     id: UnitId,
     base: u64,
-    bus: Arc<MemBus>,
+    bus: Option<Arc<MemBus>>,
     state: RwLock<NpuState>,
     irq_line: Option<IrqLine>,
 }
 
 impl Npu {
-    /// Create an NPU at `base` with DMA access through `bus`.
-    pub fn new(id: &str, base: u64, bus: Arc<MemBus>) -> Self {
+    /// Create an NPU at `base`; the DMA bus is injected by `realize`.
+    pub fn new(id: &str, base: u64) -> Self {
         Self {
             id: UnitId::new(id),
             base,
-            bus,
+            bus: None,
+            state: RwLock::new(NpuState::default()),
+            irq_line: None,
+        }
+    }
+
+    /// Create an NPU with a pre-attached DMA bus (unit tests).
+    pub fn with_bus(id: &str, base: u64, bus: Arc<MemBus>) -> Self {
+        Self {
+            id: UnitId::new(id),
+            base,
+            bus: Some(bus),
             state: RwLock::new(NpuState::default()),
             irq_line: None,
         }
@@ -345,12 +356,15 @@ impl Npu {
     }
 
     fn read_bytes(&self, addr: u64, len: u64) -> Result<Vec<u8>, u32> {
+        let Some(bus) = &self.bus else {
+            return Err(completion::DEVICE_ERROR);
+        };
         let Ok(len) = usize::try_from(len) else {
             return Err(completion::OUT_OF_RANGE);
         };
         let mut data = Vec::with_capacity(len);
         for offset in 0..len {
-            match self.bus.read(addr + offset as u64, MemAccessSize::U8, 0) {
+            match bus.read(addr + offset as u64, MemAccessSize::U8, 0) {
                 Ok(value) => data.push(value as u8),
                 Err(_) => return Err(completion::BAD_ADDRESS),
             }
@@ -359,8 +373,10 @@ impl Npu {
     }
 
     fn write_u32(&self, addr: u64, value: u32) -> Result<(), u32> {
-        self.bus
-            .write(addr, MemAccessSize::U32, u64::from(value), 0)
+        let Some(bus) = &self.bus else {
+            return Err(completion::DEVICE_ERROR);
+        };
+        bus.write(addr, MemAccessSize::U32, u64::from(value), 0)
             .map_err(|_| completion::BAD_ADDRESS)
     }
 }
@@ -393,6 +409,9 @@ impl Unit for Npu {
     }
 
     fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
+        if self.bus.is_none() {
+            self.bus = ctx.mem_bus.clone();
+        }
         if self.irq_line.is_none() {
             if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {
                 self.irq_line = Some(line);

@@ -21,6 +21,12 @@ num_contexts = 4
 base         = 0x0c000000
 
 [[units]]
+id   = "npu0"
+kind = "rhetsim-accel-npu"
+[units.config]
+base = 0x10001000
+
+[[units]]
 id   = "rv-core0"
 kind = "rhetsim-cpu-riscv"
 [units.config]
@@ -37,7 +43,7 @@ cpu_type = "rhetsim-rv64imac"
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
-initiators = ["rv-core0", "rv-core1"]
+initiators = ["rv-core0", "rv-core1", "npu0"]
 
 [[buses.targets]]
 unit = "clint0"
@@ -49,6 +55,11 @@ unit = "plic0"
 base = 0x0c000000
 size = 0x4000000
 
+[[buses.targets]]
+unit = "npu0"
+base = 0x10001000
+size = 0x1000
+
 [[buses]]
 kind = "irq"
 id = "plic-irq"
@@ -57,3 +68,9 @@ from = "uart0"
 to = "plic0"
 port = "irq"
 irq = 10
+
+[[buses.connections]]
+from = "npu0"
+to = "plic0"
+port = "irq"
+irq = 11

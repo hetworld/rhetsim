@@ -73,6 +73,8 @@ bitflags! {
 pub struct RealizeCtx<'a> {
     /// 此 Unit 的地址空间视图
     pub mem_space: Option<MemSpace>,
+    /// 此 Unit 作为 initiator 的 MemBus（DMA/加速器访问客体内存）
+    pub mem_bus: Option<Arc<crate::bus::mem_bus::MemBus>>,
     /// 全局中断路由器引用
     pub irq_router: &'a mut crate::bus::irq_bus::IrqRouter,
     /// 全局 Unit 注册表引用
@@ -84,6 +86,7 @@ impl<'a> RealizeCtx<'a> {
     pub fn child_ctx(&mut self, _child_id: &UnitId) -> RealizeCtx<'_> {
         RealizeCtx {
             mem_space: None,
+            mem_bus: self.mem_bus.clone(),
             irq_router: self.irq_router,
             registry: self.registry,
         }
