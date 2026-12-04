@@ -7,13 +7,16 @@ use rhetsim_core::irq::{IrqKind, IrqLine, IrqSink, IrqSourceDesc};
 use rhetsim_core::mem::MemAccessSize;
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use rhetsim_cpu_mock::MockCpu;
-use rhetsim_manifest::{load_from_str, ComponentDesc, ComponentRegistry, Realizer};
+use rhetsim_manifest::{
+    load_from_str, ComponentDesc, ComponentRegistry, FidelityRequest, Realizer,
+};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 fn dram_factory(
-    desc: &rhetsim_manifest::UnitDesc,
+    ctx: &rhetsim_manifest::UnitBuildCtx<'_>,
 ) -> OmniResult<Arc<dyn rhetsim_core::mem::MemTarget>> {
+    let desc = ctx.desc;
     let size = desc
         .config
         .get("size")
@@ -561,13 +564,17 @@ fidelity = "loose"
 "#,
     )
     .expect("parse manifest");
-    assert_eq!(manifest.units[0].fidelity, Some(FidelityLevel::Loose));
+    assert_eq!(manifest.units[0].fidelity, Some(FidelityRequest::Loose));
 
     let registry = Arc::new(registry);
     let platform = Realizer::new(Arc::clone(&registry))
         .realize(&manifest)
         .expect("realize");
     assert_eq!(platform.fidelity.get("cpu0"), Some(&FidelityLevel::Loose));
+    assert_eq!(
+        platform.requested_fidelity.get("cpu0"),
+        Some(&Some(FidelityRequest::Loose))
+    );
 
     let manifest = load_from_str(
         r#"
@@ -584,4 +591,72 @@ fidelity = "cycle_accurate"
         Err(error) => error.to_string(),
     };
     assert!(error.contains("supports: functional, loose"), "{error}");
+}
+
+#[test]
+fn realize_resolves_fidelity_presets() {
+    let mut registry = ComponentRegistry::new();
+    registry.register_unit(
+        ComponentDesc::new("probe", "0.1.0", UnitCaps::EXECUTABLE).with_fidelity(&[
+            FidelityLevel::Functional,
+            FidelityLevel::Loose,
+            FidelityLevel::Approximate,
+        ]),
+        Box::new(mock_factory),
+    );
+    let registry = Arc::new(registry);
+
+    for (request, expected) in [
+        (FidelityRequest::Fast, FidelityLevel::Functional),
+        (FidelityRequest::Balanced, FidelityLevel::Loose),
+        (FidelityRequest::Accurate, FidelityLevel::Approximate),
+    ] {
+        let manifest = load_from_str(&format!(
+            "name = \"preset\"\n[[units]]\nid = \"cpu0\"\nkind = \"probe\"\nfidelity = \"{}\"\n",
+            request.name()
+        ))
+        .expect("parse preset manifest");
+        let platform = Realizer::new(Arc::clone(&registry))
+            .realize(&manifest)
+            .expect("realize preset");
+        assert_eq!(platform.fidelity.get("cpu0"), Some(&expected));
+        assert_eq!(
+            platform.requested_fidelity.get("cpu0"),
+            Some(&Some(request))
+        );
+    }
+}
+
+#[test]
+fn realize_passes_selected_fidelity_to_factories() {
+    let seen = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&seen);
+    let mut registry = ComponentRegistry::new();
+    registry.register_unit(
+        ComponentDesc::new("probe", "0.1.0", UnitCaps::EXECUTABLE)
+            .with_fidelity(&[FidelityLevel::Functional, FidelityLevel::Loose]),
+        Box::new(move |ctx| {
+            *slot.lock().expect("fidelity slot") = Some(ctx.fidelity);
+            Ok(Box::new(MockCpu::new(&ctx.desc.id)) as Box<dyn Unit>)
+        }),
+    );
+
+    let manifest = load_from_str(
+        r#"
+name = "fidelity-ctx"
+[[units]]
+id = "cpu0"
+kind = "probe"
+fidelity = "balanced"
+"#,
+    )
+    .expect("parse manifest");
+    Realizer::new(Arc::new(registry))
+        .realize(&manifest)
+        .expect("realize");
+
+    assert_eq!(
+        *seen.lock().expect("fidelity slot"),
+        Some(FidelityLevel::Loose)
+    );
 }

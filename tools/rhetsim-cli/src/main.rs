@@ -10,7 +10,6 @@ mod x86_manifest;
 
 use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
-use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
@@ -23,7 +22,7 @@ use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
 use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
-use rhetsim_manifest::{ComponentDesc, ComponentRegistry, Realizer, UnitBuildCtx};
+use rhetsim_manifest::{ComponentDesc, ComponentRegistry, FidelityRequest, Realizer, UnitBuildCtx};
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
 use rhetsim_runtime::scheduler::Scheduler;
 use rhetsim_virtio::{NullKicker, VirtioBackend, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
@@ -312,7 +311,7 @@ fn main() {
     };
     let mut manifest = manifest;
     if let Some(raw) = parse_str_opt(&args, "--fidelity") {
-        let Some(level) = parse_fidelity(&raw) else {
+        let Some(request) = parse_fidelity(&raw) else {
             error!(
                 target: "cli",
                 "unknown fidelity '{raw}' (expected fast, balanced, accurate or a level name)"
@@ -320,10 +319,10 @@ fn main() {
             std::process::exit(2);
         };
         for unit in &mut manifest.units {
-            unit.fidelity = Some(level);
+            unit.fidelity = Some(request);
         }
         for template in &mut manifest.templates {
-            template.fidelity = Some(level);
+            template.fidelity = Some(request);
         }
     }
 
@@ -2120,8 +2119,18 @@ fn build_platform(manifest: &Manifest, manifest_dir: &Path) -> Result<BuiltPlatf
     for warning in &platform.warnings {
         warn!(target: "platform", "{warning}");
     }
-    for (id, level) in &platform.fidelity {
-        info!(target: "platform", "fidelity {id}: {}", level.name());
+    for (id, actual) in &platform.fidelity {
+        let requested = platform
+            .requested_fidelity
+            .get(id)
+            .and_then(|request| *request)
+            .map(FidelityRequest::name)
+            .unwrap_or("default");
+        info!(
+            target: "platform",
+            "fidelity {id}: requested={requested} actual={}",
+            actual.name()
+        );
     }
 
     let units = platform.unit_reg.all_units();
@@ -2143,7 +2152,8 @@ fn build_platform(manifest: &Manifest, manifest_dir: &Path) -> Result<BuiltPlatf
     })
 }
 
-fn create_mem_target(desc: &UnitDesc) -> OmniResult<Arc<dyn MemTarget>> {
+fn create_mem_target(ctx: &UnitBuildCtx<'_>) -> OmniResult<Arc<dyn MemTarget>> {
+    let desc = ctx.desc;
     match desc.kind.as_str() {
         "rhetsim-mem-dram" => {
             let size = cfg_usize(
@@ -2262,13 +2272,16 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
     }
 }
 
-fn parse_fidelity(value: &str) -> Option<FidelityLevel> {
+fn parse_fidelity(value: &str) -> Option<FidelityRequest> {
     match value {
-        "fast" | "functional" => Some(FidelityLevel::Functional),
-        "analytical" => Some(FidelityLevel::Analytical),
-        "balanced" | "loose" => Some(FidelityLevel::Loose),
-        "approximate" => Some(FidelityLevel::Approximate),
-        "accurate" | "cycle_accurate" => Some(FidelityLevel::CycleAccurate),
+        "fast" => Some(FidelityRequest::Fast),
+        "balanced" => Some(FidelityRequest::Balanced),
+        "accurate" => Some(FidelityRequest::Accurate),
+        "functional" => Some(FidelityRequest::Functional),
+        "analytical" => Some(FidelityRequest::Analytical),
+        "loose" => Some(FidelityRequest::Loose),
+        "approximate" => Some(FidelityRequest::Approximate),
+        "cycle_accurate" => Some(FidelityRequest::CycleAccurate),
         _ => None,
     }
 }

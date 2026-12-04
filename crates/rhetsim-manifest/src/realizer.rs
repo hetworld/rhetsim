@@ -7,7 +7,7 @@
 //! component dependencies.
 
 use crate::expander::Expander;
-use crate::manifest::{BootDesc, BusDesc, Manifest, PcieEndpointDesc, UnitDesc};
+use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, PcieEndpointDesc, UnitDesc};
 use crate::validator::Validator;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -83,13 +83,16 @@ pub struct UnitBuildCtx<'a> {
     pub manifest_dir: &'a Path,
     /// 该单元作为 initiator 的 MemBus（若参与内存总线）。
     pub mem_bus: Option<Arc<MemBus>>,
+    /// Realizer 为该单元解析出的实际模型保真等级。
+    pub fidelity: FidelityLevel,
 }
 
 /// 可执行/可寻址单元的工厂。
 pub type UnitFactory = Box<dyn Fn(&UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> + Send + Sync>;
 
 /// 内存目标的工厂（DRAM/SRAM/GDDR 等）。
-pub type MemoryFactory = Box<dyn Fn(&UnitDesc) -> OmniResult<Arc<dyn MemTarget>> + Send + Sync>;
+pub type MemoryFactory =
+    Box<dyn Fn(&UnitBuildCtx<'_>) -> OmniResult<Arc<dyn MemTarget>> + Send + Sync>;
 
 /// PCIe Endpoint 的工厂。
 pub type PcieEndpointFactory =
@@ -262,6 +265,8 @@ pub struct Platform {
     pub manifest: Manifest,
     /// Unit id -> resolved model fidelity.
     pub fidelity: BTreeMap<String, FidelityLevel>,
+    /// Unit id -> raw requested fidelity (preset or level; None = default).
+    pub requested_fidelity: BTreeMap<String, Option<FidelityRequest>>,
     /// 未实现或跳过的声明，供 CLI 记录。
     pub warnings: Vec<String>,
 }
@@ -325,7 +330,9 @@ impl Realizer {
         // Resolve the requested fidelity for every declared unit. Unknown kinds
         // are reported by the assembly phase below.
         let mut fidelity = BTreeMap::new();
+        let mut requested_fidelity = BTreeMap::new();
         for desc in &expanded.units {
+            requested_fidelity.insert(desc.id.clone(), desc.fidelity);
             if let Some(component) = self.registry.describe(&desc.kind) {
                 fidelity.insert(desc.id.clone(), resolve_fidelity(desc, component)?);
             }
@@ -335,7 +342,13 @@ impl Realizer {
         let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
         for desc in &expanded.units {
             if let Some(registered) = self.registry.memory(&desc.kind) {
-                let target = (registered.factory)(desc)?;
+                let ctx = UnitBuildCtx {
+                    desc,
+                    manifest_dir,
+                    mem_bus: None,
+                    fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
+                };
+                let target = (registered.factory)(&ctx)?;
                 mem_targets.insert(desc.id.clone(), target);
             }
         }
@@ -353,6 +366,7 @@ impl Realizer {
                         desc,
                         manifest_dir,
                         mem_bus: None,
+                        fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
                     };
                     let unit = (registered.factory)(&ctx)?;
                     unit_reg.register(unit);
@@ -511,6 +525,7 @@ impl Realizer {
                 desc,
                 manifest_dir,
                 mem_bus,
+                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
             };
             let unit = (registered.factory)(&ctx)?;
             unit_reg.register(unit);
@@ -533,6 +548,7 @@ impl Realizer {
             boot: manifest.boot.clone(),
             manifest: manifest.clone(),
             fidelity,
+            requested_fidelity,
             warnings,
         };
 
@@ -640,22 +656,26 @@ impl MemTarget for UnitMemHandle {
 /// Resolve a unit's requested fidelity against the component's supported set.
 fn resolve_fidelity(desc: &UnitDesc, component: &ComponentDesc) -> OmniResult<FidelityLevel> {
     match desc.fidelity {
-        Some(requested) if !component.fidelity.contains(&requested) => {
-            let supported = component
-                .fidelity
-                .iter()
-                .map(|level| level.name())
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
-                "unit '{}' requests fidelity '{}' but component '{}' supports: {}",
-                desc.id,
-                requested.name(),
-                component.kind,
-                supported
-            )))
+        Some(request) => {
+            let level = request.level();
+            if !component.fidelity.contains(&level) {
+                let supported = component
+                    .fidelity
+                    .iter()
+                    .map(|level| level.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
+                    "unit '{}' requests fidelity '{}' ({}) but component '{}' supports: {}",
+                    desc.id,
+                    request.name(),
+                    level.name(),
+                    component.kind,
+                    supported
+                )));
+            }
+            Ok(level)
         }
-        Some(requested) => Ok(requested),
         None => Ok(component.default_fidelity()),
     }
 }

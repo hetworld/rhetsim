@@ -17,7 +17,8 @@ use rhetsim_mem_sram::Sram;
 use rhetsim_runtime::{Scheduler, SchedulerStats};
 use std::sync::Arc;
 
-fn memory_factory(desc: &rhetsim_manifest::UnitDesc) -> OmniResult<Arc<dyn MemTarget>> {
+fn memory_factory(ctx: &rhetsim_manifest::UnitBuildCtx<'_>) -> OmniResult<Arc<dyn MemTarget>> {
+    let desc = ctx.desc;
     let size_mb = desc
         .config
         .get("size_mb")

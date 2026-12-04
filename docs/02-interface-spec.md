@@ -1619,9 +1619,12 @@ pub struct ManifestMeta {
 }
 ```
 
-The `fidelity` field selects the model level (L0 functional through L4 cycle
-accurate). `None` uses the component's default; requesting a level the
-component does not support fails with the supported set. The CLI
+The `fidelity` field accepts a user-facing preset (`fast` -> functional,
+`balanced` -> loose, `accurate` -> approximate) or an explicit level
+(`functional`, `analytical`, `loose`, `approximate`, `cycle_accurate`). `None`
+uses the component default; requesting a level the component does not support
+fails with the supported set. `Platform` reports both the requested
+preset/level and the resolved actual level. The CLI
 `--fidelity fast|balanced|accurate` overrides every unit in manifest mode.
 
 ### 3.2  UnitDesc — Unit Declaration
@@ -1642,9 +1645,10 @@ pub struct UnitDesc {
     pub backend: BackendKind,
     #[serde(default)]
     pub timing:  TimingKind,
-    /// Requested model fidelity (L0-L4); None uses the component default.
+    /// Requested fidelity: a preset (fast/balanced/accurate) or an explicit
+    /// level; None uses the component default.
     #[serde(default)]
-    pub fidelity: Option<FidelityLevel>,
+    pub fidelity: Option<FidelityRequest>,
 
     // ── Component-specific configuration (schema defined by each component) ──
     #[serde(default)]

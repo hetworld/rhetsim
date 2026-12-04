@@ -17,6 +17,55 @@ pub struct Manifest {
     pub boot: BootDesc,
 }
 
+/// Requested model fidelity: a user-facing preset or an explicit level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FidelityRequest {
+    /// Preset: functional (L0) model.
+    Fast,
+    /// Preset: loose (L2) model.
+    Balanced,
+    /// Preset: approximate (L3) model.
+    Accurate,
+    /// Explicit L0.
+    Functional,
+    /// Explicit L1.
+    Analytical,
+    /// Explicit L2.
+    Loose,
+    /// Explicit L3.
+    Approximate,
+    /// Explicit L4.
+    CycleAccurate,
+}
+
+impl FidelityRequest {
+    /// Concrete fidelity level selected by this request.
+    pub fn level(self) -> FidelityLevel {
+        match self {
+            Self::Fast | Self::Functional => FidelityLevel::Functional,
+            Self::Balanced | Self::Loose => FidelityLevel::Loose,
+            Self::Accurate | Self::Approximate => FidelityLevel::Approximate,
+            Self::Analytical => FidelityLevel::Analytical,
+            Self::CycleAccurate => FidelityLevel::CycleAccurate,
+        }
+    }
+
+    /// Stable name used in manifests, CLI flags and reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Accurate => "accurate",
+            Self::Functional => "functional",
+            Self::Analytical => "analytical",
+            Self::Loose => "loose",
+            Self::Approximate => "approximate",
+            Self::CycleAccurate => "cycle_accurate",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnitDesc {
@@ -30,7 +79,7 @@ pub struct UnitDesc {
     pub timing: TimingKind,
     /// Requested model fidelity; `None` uses the component's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fidelity: Option<FidelityLevel>,
+    pub fidelity: Option<FidelityRequest>,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub config: serde_json::Value,
     #[serde(default)]
