@@ -146,7 +146,7 @@ pub(crate) const DMA_MAX_IN_FLIGHT: u32 = 1;
 
 /// DMA-safe inner range starts at the shared window; firmware code and the
 /// four per-hart stacks live in the low 1 MiB.
-pub(crate) const DMA_INNER_BASE: u64 = SHARED_WINDOW_BASE;
+pub const DMA_INNER_BASE: u64 = SHARED_WINDOW_BASE;
 pub(crate) const DMA_INNER_SIZE: u32 = (INNER_DRAM_SIZE as u64 - SHARED_DRAM_OFFSET) as u32; // 15 MiB
 /// In OpenSBI/Linux mode only the shared window is DMA-safe: the rest of the
 /// 64 MiB DRAM holds the OS images.
@@ -173,8 +173,8 @@ pub(crate) const DMA_STATUS_DONE: u32 = HETERO_DMA_STATUS_DONE as u32;
 pub(crate) const DMA_STATUS_ERROR: u32 = HETERO_DMA_STATUS_ERROR as u32;
 pub(crate) const DMA_STATUS_CODE_SHIFT: u32 = HETERO_DMA_STATUS_CODE_SHIFT as u32;
 
-pub(crate) const DMA_OP_COPY_H2D: u32 = HETERO_DMA_OP_COPY_H2D as u32;
-pub(crate) const DMA_OP_COPY_D2H: u32 = HETERO_DMA_OP_COPY_D2H as u32;
+pub const DMA_OP_COPY_H2D: u32 = HETERO_DMA_OP_COPY_H2D as u32;
+pub const DMA_OP_COPY_D2H: u32 = HETERO_DMA_OP_COPY_D2H as u32;
 
 // ── Inner job queue block ──────────────────────────────────────────────
 

@@ -33,7 +33,7 @@ use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::{Plic, PlicContextLine};
 use rhetsim_io_uart::Uart;
 use rhetsim_mem_dram::Dram;
-use rhetsim_virtio::VirtioPci;
+use rhetsim_virtio::{BackendStats, VirtioPci};
 use rhetsim_virtio_net::{NetBackendKind, NullKicker, RxKicker, VirtioNet};
 use std::ffi::CString;
 use std::fs::File;
@@ -57,8 +57,9 @@ use hostmem::HostMemWindow;
 use regs::*;
 
 pub use regs::{
-    DEVICE_ID, HART_COUNT, INNER_OS_DRAM_SIZE, INNER_OS_DTB_ADDR, INNER_OS_FW_ADDR,
-    INNER_OS_INITRD_ADDR, INNER_OS_KERNEL_ADDR, VENDOR_ID, VIRTIO_SRAM_BASE, VIRTIO_SRAM_SIZE,
+    DEVICE_ID, DMA_INNER_BASE, DMA_OP_COPY_D2H, DMA_OP_COPY_H2D, HART_COUNT, INNER_OS_DRAM_SIZE,
+    INNER_OS_DTB_ADDR, INNER_OS_FW_ADDR, INNER_OS_INITRD_ADDR, INNER_OS_KERNEL_ADDR, VENDOR_ID,
+    VIRTIO_SRAM_BASE, VIRTIO_SRAM_SIZE,
 };
 pub use virtio_service::{VirtioChainDesc, VirtioService};
 
@@ -765,6 +766,12 @@ impl RiscvSocDevice {
             .lock()
             .map(|state| state.vf_checker.violations())
             .unwrap_or_default()
+    }
+
+    /// Virtio-net data-plane counters for an enabled VF (D4 benchmarks).
+    pub fn vf_net_stats(&self, vf: usize) -> Option<BackendStats> {
+        let state = self.state.lock().ok()?;
+        state.vf_virtio.get(vf)?.as_ref()?.backend_stats()
     }
 
     /// Device id of an enabled VF (`(bus << 8) | (dev << 3) | fn`).

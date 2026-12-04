@@ -19,7 +19,9 @@
 
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::GuestMem;
-use rhetsim_virtio::{VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1, VIRTIO_NET_F_MAC};
+use rhetsim_virtio::{
+    BackendStats, VirtioBackend, VirtioDesc, VIRTIO_F_VERSION_1, VIRTIO_NET_F_MAC,
+};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Write};
@@ -42,6 +44,9 @@ pub use rhetsim_virtio::{NullKicker, RxKicker};
 
 mod user;
 pub use user::UserBackend;
+
+mod timing;
+pub use timing::NetTiming;
 
 /// Packet backend for the virtio-net device.
 pub trait NetBackend: Send {
@@ -423,6 +428,7 @@ fn push_frame(frames: &FrameQueue, frame: Vec<u8>) {
 pub struct VirtioNet {
     mac: [u8; 6],
     backend: Box<dyn NetBackend>,
+    stats: BackendStats,
 }
 
 impl VirtioNet {
@@ -431,6 +437,7 @@ impl VirtioNet {
         Self {
             mac,
             backend: Box::new(NullBackend),
+            stats: BackendStats::default(),
         }
     }
 
@@ -442,14 +449,28 @@ impl VirtioNet {
         Ok(Self {
             mac,
             backend: kind.build(kicker)?,
+            stats: BackendStats::default(),
         })
     }
 
     pub fn with_backend(mac: [u8; 6], backend: Box<dyn NetBackend>) -> Self {
-        Self { mac, backend }
+        Self {
+            mac,
+            backend,
+            stats: BackendStats::default(),
+        }
     }
 
-    fn transmit_packet(&mut self, chain: &[VirtioDesc], mem: &dyn GuestMem) -> OmniResult<()> {
+    /// Data-plane counters since the last device reset.
+    pub fn stats(&self) -> BackendStats {
+        self.stats
+    }
+
+    fn transmit_packet(
+        &mut self,
+        chain: &[VirtioDesc],
+        mem: &dyn GuestMem,
+    ) -> OmniResult<Option<usize>> {
         let mut packet = Vec::new();
         for desc in chain {
             if desc.flags & VIRTQ_DESC_F_WRITE != 0 {
@@ -469,9 +490,11 @@ impl VirtioNet {
             );
         }
         if packet.len() > VIRTIO_NET_HDR_LEN && packet[1] == 0 {
-            self.backend.transmit(&packet[VIRTIO_NET_HDR_LEN..]);
+            let frame = &packet[VIRTIO_NET_HDR_LEN..];
+            self.backend.transmit(frame);
+            return Ok(Some(frame.len()));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn receive_packet(
@@ -550,16 +573,33 @@ impl VirtioBackend for VirtioNet {
         mem: &dyn GuestMem,
     ) -> OmniResult<Option<u32>> {
         match queue {
-            0 => self.receive_packet(chain, mem),
+            0 => {
+                let written = self.receive_packet(chain, mem)?;
+                if let Some(written) = written {
+                    self.stats.frames_rx += 1;
+                    self.stats.bytes_rx +=
+                        u64::from(written.saturating_sub(VIRTIO_NET_HDR_LEN as u32));
+                }
+                Ok(written)
+            }
             1 => {
-                self.transmit_packet(chain, mem)?;
+                if let Some(bytes) = self.transmit_packet(chain, mem)? {
+                    self.stats.frames_tx += 1;
+                    self.stats.bytes_tx += bytes as u64;
+                }
                 Ok(Some(0))
             }
             _ => Ok(Some(0)),
         }
     }
 
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.stats = BackendStats::default();
+    }
+
+    fn stats(&self) -> Option<BackendStats> {
+        Some(self.stats)
+    }
 }
 
 #[cfg(test)]
@@ -644,6 +684,11 @@ mod tests {
             .unwrap();
         assert_eq!(&received[..VIRTIO_NET_HDR_LEN], &[0u8; VIRTIO_NET_HDR_LEN]);
         assert_eq!(&received[VIRTIO_NET_HDR_LEN..], frame);
+        let stats = net.stats();
+        assert_eq!(stats.frames_tx, 1);
+        assert_eq!(stats.bytes_tx, frame.len() as u64);
+        assert_eq!(stats.frames_rx, 1);
+        assert_eq!(stats.bytes_rx, frame.len() as u64);
     }
 
     #[test]

@@ -36,6 +36,19 @@ pub struct VirtioDesc {
     pub flags: u16,
 }
 
+/// Backend counters for benchmarks and evidence harnesses.
+///
+/// Transports never consume these; a device that wants to expose statistics
+/// overrides [`VirtioBackend::stats`] and reports the counters of successful
+/// data-plane operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendStats {
+    pub frames_tx: u64,
+    pub bytes_tx: u64,
+    pub frames_rx: u64,
+    pub bytes_rx: u64,
+}
+
 pub trait VirtioBackend: Send {
     fn device_type(&self) -> u16;
     fn class_code(&self) -> u32;
@@ -62,6 +75,11 @@ pub trait VirtioBackend: Send {
         mem: &dyn GuestMem,
     ) -> OmniResult<Option<u32>>;
     fn reset(&mut self);
+
+    /// Optional data-plane counters (benchmarks and evidence harnesses).
+    fn stats(&self) -> Option<BackendStats> {
+        None
+    }
 }
 
 struct Queue {
@@ -211,6 +229,11 @@ impl VirtioPci {
     /// kept for the driver to reprogram.
     pub fn reset_vf(&mut self) {
         self.reset_device();
+    }
+
+    /// Data-plane counters reported by the backend, if it exposes any.
+    pub fn backend_stats(&self) -> Option<BackendStats> {
+        self.backend.stats()
     }
 
     fn reset_device(&mut self) {
