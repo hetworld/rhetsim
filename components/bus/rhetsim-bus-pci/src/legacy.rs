@@ -436,6 +436,7 @@ impl PciConfig {
             vf.copy_from_slice(&self.data[..256]);
             vf[0x02..0x04].copy_from_slice(&vf_device_id.to_le_bytes());
             vf[0x04..0x06].copy_from_slice(&0u16.to_le_bytes());
+            vf[0x0e] = 0; // VFs are single-function Type 0 headers
             vf[0x10..0x14].fill(0);
         }
         self.sriov = Some(SriovState {
