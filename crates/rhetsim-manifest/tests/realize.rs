@@ -494,9 +494,23 @@ fn realize_reference_machine_wires_uart_to_plic() {
         .realize(&manifest)
         .expect("realize");
 
+    let bus = platform.buses.mem_buses.get("sys-bus").expect("sys-bus");
+
+    // Addressable units are mapped into the bus through UnitMemHandle.
+    let lsr = bus
+        .read(0x1000_0005, MemAccessSize::U8, 0)
+        .expect("uart0 LSR");
+    assert_eq!(lsr & 0x60, 0x60, "uart0 THRE/TEMT");
+
     let line = platform
         .irq_router
         .get_line(&UnitId::new("uart0"), "irq")
         .expect("uart0 irq line");
     line.raise().expect("raise through the PLIC sink");
+
+    // The PLIC pending word is visible through the same bus.
+    let pending = bus
+        .read(0x0c00_1000, MemAccessSize::U32, 0)
+        .expect("plic pending");
+    assert_eq!(pending & (1 << 10), 1 << 10);
 }

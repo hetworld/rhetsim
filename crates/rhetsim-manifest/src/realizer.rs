@@ -22,13 +22,13 @@ use rhetsim_core::bus::{
 };
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::IrqLine;
-use rhetsim_core::mem::{MemAttrs, MemTarget};
+use rhetsim_core::mem::{AtomicOp, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_core::registry::UnitRegistry;
 use rhetsim_core::snapshot::PlatformSnapshot;
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// 组件描述符：注册表向 Realizer、CLI 和测试暴露的元数据。
 #[derive(Debug, Clone)]
@@ -299,16 +299,58 @@ impl Realizer {
             }
         }
 
-        // 2. Mem 总线与映射。
+        // 2. 非可执行（addressable）单元。它们不依赖 MemBus，先建出来，
+        //    以便把 MemTarget 句柄映射进总线。
+        let mut unit_reg = UnitRegistry::new();
+        for desc in &expanded.units {
+            if self.registry.memory(&desc.kind).is_some() {
+                continue;
+            }
+            match self.registry.unit(&desc.kind) {
+                Some(registered) if !registered.desc.caps.contains(UnitCaps::EXECUTABLE) => {
+                    let ctx = UnitBuildCtx {
+                        desc,
+                        manifest_dir,
+                        mem_bus: None,
+                    };
+                    let unit = (registered.factory)(&ctx)?;
+                    unit_reg.register(unit);
+                }
+                Some(_) => {}
+                None => {
+                    // Endpoint-only components are not executable units.
+                    if self.registry.pcie_endpoint(&desc.kind).is_none() {
+                        warnings.push(format!(
+                            "unknown unit kind '{}' for '{}'",
+                            desc.kind, desc.id
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. Mem 总线：内存目标和 addressable 单元句柄。
         let mut buses = BusSet::new();
         for bus_desc in &expanded.buses {
             if let BusDesc::Mem { id, targets, .. } = bus_desc {
                 let mut bus = MemBus::new(id.clone());
                 for target_desc in targets {
-                    match mem_targets.get(&target_desc.unit) {
+                    let target = mem_targets.get(&target_desc.unit).cloned().or_else(|| {
+                        let unit = unit_reg.get(&UnitId::new(target_desc.unit.clone()))?;
+                        let addressable = unit
+                            .lock()
+                            .map(|guard| guard.as_mem_target().is_some())
+                            .unwrap_or(false);
+                        addressable.then(|| {
+                            Arc::new(UnitMemHandle {
+                                unit: Arc::clone(&unit),
+                            }) as Arc<dyn MemTarget>
+                        })
+                    });
+                    match target {
                         Some(target) => {
                             if let Err(error) =
-                                bus.map(Arc::clone(target), target_desc.base, MemAttrs::rw(), None)
+                                bus.map(Arc::clone(&target), target_desc.base, MemAttrs::rw(), None)
                             {
                                 warnings.push(format!(
                                     "mem bus '{id}': map '{}' at 0x{:x}: {error}",
@@ -317,7 +359,7 @@ impl Realizer {
                             }
                         }
                         None => warnings.push(format!(
-                            "mem bus '{id}': target '{}' is not a registered memory unit",
+                            "mem bus '{id}': target '{}' is not a registered memory or addressable unit",
                             target_desc.unit
                         )),
                     }
@@ -326,7 +368,7 @@ impl Realizer {
             }
         }
 
-        // 3. 其余总线。IRQ 总线在单元创建后接线；PCIe 端点通过注册表挂载。
+        // 4. 其余总线。IRQ 总线在单元创建后接线；PCIe 端点通过注册表挂载。
         let mut irq_router = IrqRouter::new();
         for bus_desc in &expanded.buses {
             match bus_desc {
@@ -399,37 +441,28 @@ impl Realizer {
             }
         }
 
-        // 4. 单元。
-        let mut unit_reg = UnitRegistry::new();
+        // 5. 可执行单元（需要 MemBus 注入）。
         for desc in &expanded.units {
             if self.registry.memory(&desc.kind).is_some() {
                 continue;
             }
-            match self.registry.unit(&desc.kind) {
-                Some(registered) => {
-                    let mem_bus =
-                        find_bus_for_initiator(&desc.id, &buses.mem_buses, &expanded.buses);
-                    let ctx = UnitBuildCtx {
-                        desc,
-                        manifest_dir,
-                        mem_bus,
-                    };
-                    let unit = (registered.factory)(&ctx)?;
-                    unit_reg.register(unit);
-                }
-                None => {
-                    // Endpoint-only components are not executable units.
-                    if self.registry.pcie_endpoint(&desc.kind).is_none() {
-                        warnings.push(format!(
-                            "unknown unit kind '{}' for '{}'",
-                            desc.kind, desc.id
-                        ));
-                    }
-                }
+            let Some(registered) = self.registry.unit(&desc.kind) else {
+                continue;
+            };
+            if !registered.desc.caps.contains(UnitCaps::EXECUTABLE) {
+                continue;
             }
+            let mem_bus = find_bus_for_initiator(&desc.id, &buses.mem_buses, &expanded.buses);
+            let ctx = UnitBuildCtx {
+                desc,
+                manifest_dir,
+                mem_bus,
+            };
+            let unit = (registered.factory)(&ctx)?;
+            unit_reg.register(unit);
         }
 
-        // 5. IRQ 接线（需要单元存在后取得 sink/source）。
+        // 6. IRQ 接线（需要单元存在后取得 sink/source）。
         wire_irq_buses(
             &expanded,
             &unit_reg,
@@ -448,7 +481,7 @@ impl Realizer {
             warnings,
         };
 
-        // 6. 让每个单元完成 realize。
+        // 7. 让每个单元完成 realize。
         let ids = platform.unit_reg.all_ids();
         for id in ids {
             if let Some(unit) = platform.unit_reg.get(&id) {
@@ -469,6 +502,83 @@ impl Realizer {
         }
 
         Ok(platform)
+    }
+}
+
+/// 把 addressable 单元的 `MemTarget` 视图包装成可放进 MemBus 的句柄。
+///
+/// 单元本身由 `UnitRegistry` 持有；句柄共享同一个 `Arc`，因此总线访问会
+/// 透传到组件实现的 `MemTarget`。
+struct UnitMemHandle {
+    unit: Arc<Mutex<Box<dyn Unit>>>,
+}
+
+impl UnitMemHandle {
+    fn with_target<R>(&self, f: impl FnOnce(&dyn MemTarget) -> R) -> OmniResult<R> {
+        let guard = self.unit.lock().map_err(|_| {
+            rhetsim_core::error::OmniError::Internal("unit registry mutex poisoned".into())
+        })?;
+        let target = guard.as_mem_target().ok_or_else(|| {
+            rhetsim_core::error::OmniError::Internal(format!(
+                "unit '{}' is not addressable",
+                guard.id()
+            ))
+        })?;
+        Ok(f(target))
+    }
+}
+
+impl MemTarget for UnitMemHandle {
+    fn target_id(&self) -> u32 {
+        self.with_target(|target| target.target_id()).unwrap_or(0)
+    }
+
+    fn base(&self) -> u64 {
+        self.with_target(|target| target.base()).unwrap_or(0)
+    }
+
+    fn size(&self) -> u64 {
+        self.with_target(|target| target.size()).unwrap_or(0)
+    }
+
+    fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
+        self.with_target(|target| target.read(offset, size))?
+    }
+
+    fn write(&self, offset: u64, size: MemAccessSize, value: u64) -> OmniResult<()> {
+        self.with_target(|target| target.write(offset, size, value))?
+    }
+
+    fn atomic_load(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
+        self.with_target(|target| target.atomic_load(offset, size))?
+    }
+
+    fn atomic_rmw(
+        &self,
+        offset: u64,
+        size: MemAccessSize,
+        op: AtomicOp,
+        src: u64,
+    ) -> OmniResult<u64> {
+        self.with_target(|target| target.atomic_rmw(offset, size, op, src))?
+    }
+
+    fn atomic_cas(
+        &self,
+        offset: u64,
+        size: MemAccessSize,
+        expected: u64,
+        new: u64,
+    ) -> OmniResult<u64> {
+        self.with_target(|target| target.atomic_cas(offset, size, expected, new))?
+    }
+
+    fn read_bulk(&self, offset: u64, buf: &mut [u8]) -> OmniResult<()> {
+        self.with_target(|target| target.read_bulk(offset, buf))?
+    }
+
+    fn write_bulk(&self, offset: u64, buf: &[u8]) -> OmniResult<()> {
+        self.with_target(|target| target.write_bulk(offset, buf))?
     }
 }
 
