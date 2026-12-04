@@ -13,6 +13,7 @@ use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::bus::sync_bus::SyncBus;
+use rhetsim_core::checker::{Checker, CheckerMode, MemChecker};
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
@@ -184,6 +185,7 @@ fn print_usage() {
     eprintln!(
         "  --fidelity <name>    Model fidelity: fast|balanced|accurate (or a level name; manifest mode)"
     );
+    eprintln!("  --checker <mode>     Access checker: off|warn|fail (manifest mode)");
     eprintln!();
     eprintln!("x86 KVM quick mode (-machine x86-kvm):");
     eprintln!("  -kernel <path>       Flat payload or Linux bzImage (required)");
@@ -310,6 +312,20 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let checker_mode = match parse_str_opt(&args, "--checker") {
+        Some(raw) => match parse_checker(&raw) {
+            Some(mode) => mode,
+            None => {
+                error!(
+                    target: "cli",
+                    "unknown checker mode '{raw}' (expected off, warn or fail)"
+                );
+                std::process::exit(2);
+            }
+        },
+        None => CheckerMode::Off,
+    };
+
     let mut manifest = manifest;
     if let Some(raw) = parse_str_opt(&args, "--fidelity") {
         let Some(request) = parse_fidelity(&raw) else {
@@ -402,7 +418,7 @@ fn main() {
     let max_reboots = parse_opt(&args, "--max-reboots", 0);
     let mut reboots = 0u64;
     loop {
-        let built = match build_platform(&manifest, manifest_dir) {
+        let built = match build_platform(&manifest, manifest_dir, checker_mode) {
             Ok(r) => r,
             Err(e) => {
                 error!(target: "cli", "Error building platform: {e}");
@@ -440,8 +456,10 @@ fn main() {
                 info!(target: "sched", "Simulation complete:");
                 info!(target: "sched", "  Quanta executed: {}", stats.quanta_executed);
                 info!(target: "sched", "  Total ns elapsed: {}", stats.total_ns_elapsed);
+                report_checker(built.checker.as_ref());
             }
             Err(e) => {
+                report_checker(built.checker.as_ref());
                 error!(target: "sched", "Simulation error: {e}");
                 std::process::exit(1);
             }
@@ -2119,13 +2137,29 @@ struct BuiltPlatform {
     units: Vec<UnitArc>,
     exec_units: Vec<(String, String, UnitArc)>,
     sync_buses: Vec<SyncBus>,
+    checker: Option<Arc<MemChecker>>,
 }
 
-fn build_platform(manifest: &Manifest, manifest_dir: &Path) -> Result<BuiltPlatform, String> {
+fn build_platform(
+    manifest: &Manifest,
+    manifest_dir: &Path,
+    checker_mode: CheckerMode,
+) -> Result<BuiltPlatform, String> {
     let realizer = Realizer::new(Arc::new(component_registry()));
     let platform = realizer
         .realize_with_dir(manifest, manifest_dir)
         .map_err(|error| error.to_string())?;
+
+    let checker = if checker_mode == CheckerMode::Off {
+        None
+    } else {
+        Some(Arc::new(MemChecker::new(checker_mode)))
+    };
+    if let Some(checker) = &checker {
+        for bus in platform.buses.mem_buses.values() {
+            bus.set_checker(Arc::clone(checker) as Arc<dyn Checker>);
+        }
+    }
 
     for warning in &platform.warnings {
         warn!(target: "platform", "{warning}");
@@ -2160,6 +2194,7 @@ fn build_platform(manifest: &Manifest, manifest_dir: &Path) -> Result<BuiltPlatf
         units,
         exec_units,
         sync_buses,
+        checker,
     })
 }
 
@@ -2308,6 +2343,41 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         other => Err(OmniError::InvalidConfig(format!(
             "unsupported unit kind '{other}'"
         ))),
+    }
+}
+
+fn report_checker(checker: Option<&Arc<MemChecker>>) {
+    let Some(checker) = checker else {
+        return;
+    };
+    let violations = checker.violations();
+    if violations.is_empty() {
+        info!(target: "checker", "no access violations");
+        return;
+    }
+    warn!(
+        target: "checker",
+        "{} access violation(s)",
+        violations.len()
+    );
+    for violation in violations.iter().take(20) {
+        warn!(target: "checker", "{violation}");
+    }
+    if violations.len() > 20 {
+        warn!(
+            target: "checker",
+            "{} more violation(s) suppressed",
+            violations.len() - 20
+        );
+    }
+}
+
+fn parse_checker(value: &str) -> Option<CheckerMode> {
+    match value {
+        "off" => Some(CheckerMode::Off),
+        "warn" => Some(CheckerMode::Warn),
+        "fail" => Some(CheckerMode::Fail),
+        _ => None,
     }
 }
 

@@ -29,6 +29,12 @@ const SPIKE_TIMEOUT_SECS: u64 = 60;
 // Spike execute misaligned data accesses in hardware like RhetSim does.
 const DEFAULT_ISA: &str = "rv64gc_zba_zbb_zbc_zbs_svnapot_smrnmi_zicclsm";
 
+/// Frozen baseline for the pinned Spike and riscv-tests refs. Update this
+/// together with the pin and docs/memory/spike-difftest.md.
+const BASELINE_TESTS: usize = 171;
+const BASELINE_RAN: usize = 167;
+const BASELINE_SKIPPED: usize = 4;
+
 /// Tests that are known not to be directly comparable with Spike. Each entry
 /// needs a reason; the list is intentionally short and the test reports
 /// skipped entries.
@@ -517,4 +523,24 @@ fn riscv_tests_match_spike() {
             failures.join("\n")
         );
     }
+
+    assert_eq!(
+        entries.len(),
+        BASELINE_TESTS,
+        "pinned riscv-tests set changed; update the E1 baseline and skip list"
+    );
+    assert_eq!(
+        skipped.len(),
+        BASELINE_SKIPPED,
+        "Spike skip list changed; update the E1 baseline and its reasons"
+    );
+    assert_eq!(
+        ran, BASELINE_RAN,
+        "Spike difftest baseline changed; update the E1 baseline"
+    );
+    eprintln!(
+        "spike difftest baseline: ran={ran} skipped={} total={}",
+        skipped.len(),
+        entries.len()
+    );
 }
