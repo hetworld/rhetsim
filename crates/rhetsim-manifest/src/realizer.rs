@@ -15,7 +15,7 @@ use rhetsim_core::bus::{
     interconnect_bus::InterconnectBus,
     irq_bus::{IrqBus, IrqRouter},
     mem_bus::MemBus,
-    pcie_bus::{PcieBus, PcieEndpoint},
+    pcie_bus::{PcieBus, PcieEndpoint, PcieRootComplex},
     power_bus::PowerBus,
     reset_bus::ResetBus,
     sync_bus::SyncBus,
@@ -95,6 +95,10 @@ pub type MemoryFactory = Box<dyn Fn(&UnitDesc) -> OmniResult<Arc<dyn MemTarget>>
 pub type PcieEndpointFactory =
     Box<dyn Fn(&UnitDesc, &PcieEndpointDesc) -> OmniResult<Arc<dyn PcieEndpoint>> + Send + Sync>;
 
+/// PCIe Root Complex 的工厂。
+pub type PcieRootComplexFactory =
+    Box<dyn Fn(&UnitDesc) -> OmniResult<Arc<dyn PcieRootComplex>> + Send + Sync>;
+
 /// 已注册单元组件。
 pub struct RegisteredUnit {
     pub desc: ComponentDesc,
@@ -113,11 +117,18 @@ pub struct RegisteredPcieEndpoint {
     pub factory: PcieEndpointFactory,
 }
 
+/// 已注册 PCIe Root Complex 组件。
+pub struct RegisteredPcieRootComplex {
+    pub desc: ComponentDesc,
+    pub factory: PcieRootComplexFactory,
+}
+
 /// 组件注册表
 pub struct ComponentRegistry {
     units: HashMap<String, RegisteredUnit>,
     memories: HashMap<String, RegisteredMemory>,
     pcie_endpoints: HashMap<String, RegisteredPcieEndpoint>,
+    pcie_root_complexes: HashMap<String, RegisteredPcieRootComplex>,
 }
 
 impl ComponentRegistry {
@@ -126,6 +137,7 @@ impl ComponentRegistry {
             units: HashMap::new(),
             memories: HashMap::new(),
             pcie_endpoints: HashMap::new(),
+            pcie_root_complexes: HashMap::new(),
         }
     }
 
@@ -147,6 +159,18 @@ impl ComponentRegistry {
             .insert(desc.kind.clone(), RegisteredPcieEndpoint { desc, factory });
     }
 
+    /// 注册一个 PCIe Root Complex 组件。
+    pub fn register_pcie_root_complex(
+        &mut self,
+        desc: ComponentDesc,
+        factory: PcieRootComplexFactory,
+    ) {
+        self.pcie_root_complexes.insert(
+            desc.kind.clone(),
+            RegisteredPcieRootComplex { desc, factory },
+        );
+    }
+
     pub fn unit(&self, kind: &str) -> Option<&RegisteredUnit> {
         self.units.get(kind)
     }
@@ -159,6 +183,10 @@ impl ComponentRegistry {
         self.pcie_endpoints.get(kind)
     }
 
+    pub fn pcie_root_complex(&self, kind: &str) -> Option<&RegisteredPcieRootComplex> {
+        self.pcie_root_complexes.get(kind)
+    }
+
     /// 按 kind 查找描述符（单元或内存）。
     pub fn describe(&self, kind: &str) -> Option<&ComponentDesc> {
         self.units
@@ -166,6 +194,7 @@ impl ComponentRegistry {
             .map(|entry| &entry.desc)
             .or_else(|| self.memories.get(kind).map(|entry| &entry.desc))
             .or_else(|| self.pcie_endpoints.get(kind).map(|entry| &entry.desc))
+            .or_else(|| self.pcie_root_complexes.get(kind).map(|entry| &entry.desc))
     }
 
     /// 已注册的 kind 列表（已排序）。
@@ -175,6 +204,7 @@ impl ComponentRegistry {
             .keys()
             .chain(self.memories.keys())
             .chain(self.pcie_endpoints.keys())
+            .chain(self.pcie_root_complexes.keys())
             .map(|kind| kind.as_str())
             .collect();
         kinds.sort_unstable();
@@ -319,7 +349,9 @@ impl Realizer {
                 Some(_) => {}
                 None => {
                     // Endpoint-only components are not executable units.
-                    if self.registry.pcie_endpoint(&desc.kind).is_none() {
+                    if self.registry.pcie_endpoint(&desc.kind).is_none()
+                        && self.registry.pcie_root_complex(&desc.kind).is_none()
+                    {
                         warnings.push(format!(
                             "unknown unit kind '{}' for '{}'",
                             desc.kind, desc.id
@@ -414,10 +446,21 @@ impl Realizer {
                     endpoints,
                 } => {
                     let mut bus = PcieBus::new(id.clone());
-                    if !root_complex.is_empty() {
-                        warnings.push(format!(
-                            "pcie bus '{id}': root complex '{root_complex}' provider not wired yet"
-                        ));
+                    let rc_unit = expanded
+                        .units
+                        .iter()
+                        .find(|unit| unit.id.as_str() == root_complex.as_str());
+                    match rc_unit.and_then(|unit| {
+                        self.registry
+                            .pcie_root_complex(&unit.kind)
+                            .map(|provider| (unit, provider))
+                    }) {
+                        Some((unit, provider)) => {
+                            bus.root_complex = Some((provider.factory)(unit)?);
+                        }
+                        None => warnings.push(format!(
+                            "pcie bus '{id}': no root complex provider for '{root_complex}'"
+                        )),
                     }
                     for endpoint in endpoints {
                         let unit = expanded.units.iter().find(|unit| unit.id == endpoint.unit);

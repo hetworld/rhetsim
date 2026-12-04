@@ -1,7 +1,7 @@
 //! Generic Realizer assembly tests: descriptors, buses, units and realize().
 
 use rhetsim_core::backend::timing::FidelityLevel;
-use rhetsim_core::bus::pcie_bus::{BarDesc, PcieEndpoint};
+use rhetsim_core::bus::pcie_bus::{BarDesc, PcieEndpoint, PcieRootComplex};
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSink, IrqSourceDesc};
 use rhetsim_core::mem::MemAccessSize;
@@ -396,9 +396,38 @@ impl PcieEndpoint for ProbeEndpoint {
     }
 }
 
+struct ProbeRootComplex {
+    msi: Arc<AtomicBool>,
+}
+
+impl PcieRootComplex for ProbeRootComplex {
+    fn host_mem_read(&self, _addr: u64, _buf: &mut [u8]) -> OmniResult<()> {
+        Ok(())
+    }
+
+    fn host_mem_write(&self, _addr: u64, _buf: &[u8]) -> OmniResult<()> {
+        Ok(())
+    }
+
+    fn dispatch_msi(&self, _addr: u64, _data: u32) -> OmniResult<()> {
+        self.msi.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[test]
-fn realize_attaches_pcie_endpoints() {
-    let mut registry = registry();
+fn realize_attaches_pcie_root_complex_and_endpoints() {
+    let msi = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&msi);
+    let mut registry = ComponentRegistry::new();
+    registry.register_pcie_root_complex(
+        ComponentDesc::new("probe-rc", "0.1.0", UnitCaps::ADDRESSABLE),
+        Box::new(move |_unit| {
+            Ok(Arc::new(ProbeRootComplex {
+                msi: Arc::clone(&flag),
+            }) as Arc<dyn PcieRootComplex>)
+        }),
+    );
     registry.register_pcie_endpoint(
         ComponentDesc::new("probe-ep", "0.1.0", UnitCaps::ADDRESSABLE),
         Box::new(|_unit, endpoint| {
@@ -414,7 +443,7 @@ name = "pcie-wiring"
 
 [[units]]
 id = "rc0"
-kind = "cpu"
+kind = "probe-rc"
 
 [[units]]
 id = "ep0"
@@ -439,16 +468,13 @@ function = 3
         .expect("realize");
 
     let bus = platform.buses.pcie_buses.get("pcie0").expect("pcie0");
+    let root_complex = bus.root_complex.as_ref().expect("root complex");
+    root_complex.dispatch_msi(0, 0).expect("dispatch msi");
+    assert!(msi.load(Ordering::SeqCst));
+
     assert_eq!(bus.endpoints.len(), 1);
     assert_eq!(bus.endpoints[0].bdf(), (1, 2, 3));
-    assert!(
-        platform
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("root complex 'rc0'")),
-        "{:?}",
-        platform.warnings
-    );
+    assert!(platform.warnings.is_empty(), "{:?}", platform.warnings);
 }
 
 #[test]
