@@ -844,6 +844,8 @@ dependencies = [
  "rhetsim-io-uart",
  "rhetsim-manifest",
  "rhetsim-mem-dram",
+ "rhetsim-mem-gddr",
+ "rhetsim-mem-sram",
  "rhetsim-virtio",
  "rhetsim-virtio-console",
  "tracing",
