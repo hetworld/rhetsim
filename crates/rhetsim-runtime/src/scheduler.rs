@@ -4,6 +4,7 @@
 use rhetsim_core::backend::timing::TimingKind;
 use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::time::{ClockDomain, TimelineHandle};
 use rhetsim_core::unit::Unit;
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +27,9 @@ pub struct Scheduler {
     units: Vec<Arc<Mutex<Box<dyn Unit>>>>,
     state: SchedulerState,
     quantum_ns: u64,
+    now_ns: u64,
     sync_bus: Option<SyncBus>,
+    timeline: Option<TimelineHandle>,
 }
 
 impl Scheduler {
@@ -35,7 +38,9 @@ impl Scheduler {
             units: Vec::new(),
             state: SchedulerState::Idle,
             quantum_ns,
+            now_ns: 0,
             sync_bus: None,
+            timeline: None,
         }
     }
 
@@ -46,7 +51,32 @@ impl Scheduler {
     /// Attach a SyncBus. Participants are bound to matching units by id.
     pub fn attach_sync_bus(&mut self, mut bus: SyncBus) {
         bus.bind_units(&self.units);
+        bus.set_timeline(self.timeline.clone());
         self.sync_bus = Some(bus);
+    }
+
+    /// Attach a deterministic timeline. It is shared with the SyncBus.
+    pub fn attach_timeline(&mut self, timeline: TimelineHandle) {
+        self.timeline = Some(timeline.clone());
+        if let Some(bus) = &mut self.sync_bus {
+            bus.set_timeline(Some(timeline));
+        }
+    }
+
+    /// The attached timeline, if any.
+    pub fn timeline(&self) -> Option<&TimelineHandle> {
+        self.timeline.as_ref()
+    }
+
+    /// Current simulation time in nanoseconds.
+    pub fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    /// Set the starting simulation time. Used when a scheduler is recreated
+    /// across a reboot so the unified clock stays monotonic.
+    pub fn set_now_ns(&mut self, now_ns: u64) {
+        self.now_ns = now_ns;
     }
 
     /// The attached SyncBus, if any.
@@ -81,6 +111,14 @@ impl Scheduler {
         }
 
         stats.quanta_executed = 1;
+        self.now_ns = self.now_ns.saturating_add(quantum_ns);
+        self.record(
+            "scheduler.quantum",
+            format!(
+                "budget={} consumed={} now={}",
+                quantum_ns, stats.total_ns_elapsed, self.now_ns
+            ),
+        );
         Ok(stats)
     }
 
@@ -88,18 +126,46 @@ impl Scheduler {
     ///
     /// If any unit exposes a non-Untimed `TimingModel`, or an attached SyncBus
     /// has timed participants, the scheduler advances by the minimum next-event
-    /// time. Otherwise it keeps the existing quantum loop.
+    /// time. Otherwise it keeps the existing quantum loop. Both modes record
+    /// start/stop (and per-step) events when a timeline is attached.
     pub fn run(&mut self, total_ns: u64, quantum_ns: u64) -> OmniResult<SchedulerStats> {
         let bus_timed = self
             .sync_bus
             .as_ref()
             .map(SyncBus::has_timed_participants)
             .unwrap_or(false);
-        if bus_timed || self.has_timed_units()? {
-            self.ensure_sync_bus(quantum_ns)?;
-            return self.run_event_driven(total_ns, quantum_ns);
+        let timed = bus_timed || self.has_timed_units()?;
+        let mode = if timed { "event" } else { "quantum" };
+        self.record(
+            "scheduler.start",
+            format!(
+                "mode={} total_ns={} quantum_ns={} units={} now={}",
+                mode,
+                total_ns,
+                quantum_ns,
+                self.units.len(),
+                self.now_ns
+            ),
+        );
+
+        let result = if timed {
+            self.ensure_sync_bus(quantum_ns)
+                .and_then(|()| self.run_event_driven(total_ns, quantum_ns))
+        } else {
+            self.run_quantum_loop(total_ns, quantum_ns)
+        };
+
+        match &result {
+            Ok(stats) => self.record(
+                "scheduler.stop",
+                format!(
+                    "mode={} elapsed={} quanta={} now={}",
+                    mode, stats.total_ns_elapsed, stats.quanta_executed, self.now_ns
+                ),
+            ),
+            Err(error) => self.record("scheduler.error", format!("mode={mode} error={error}")),
         }
-        self.run_quantum_loop(total_ns, quantum_ns)
+        result
     }
 
     /// Run using the default quantum configured at construction.
@@ -158,8 +224,18 @@ impl Scheduler {
                 bus.bind_unit(Arc::clone(unit_arc));
             }
         }
+        bus.set_timeline(self.timeline.clone());
         self.sync_bus = Some(bus);
         Ok(())
+    }
+
+    /// Record a scheduler event on the attached timeline at the current time.
+    fn record(&self, kind: &str, detail: String) {
+        if let Some(timeline) = &self.timeline {
+            if let Ok(mut timeline) = timeline.lock() {
+                timeline.record(self.now_ns, ClockDomain::Sim, kind, detail);
+            }
+        }
     }
 
     fn run_event_driven(&mut self, total_ns: u64, quantum_ns: u64) -> OmniResult<SchedulerStats> {
@@ -171,11 +247,12 @@ impl Scheduler {
             });
         }
         self.state = SchedulerState::Running;
-        let start = self
-            .sync_bus
-            .as_ref()
-            .map(SyncBus::current_time_ns)
-            .unwrap_or(0);
+        let start = self.now_ns.max(
+            self.sync_bus
+                .as_ref()
+                .map(SyncBus::current_time_ns)
+                .unwrap_or(0),
+        );
         let deadline = start.saturating_add(total_ns);
         let units = &self.units;
         let Some(bus) = self.sync_bus.as_mut() else {
@@ -185,6 +262,21 @@ impl Scheduler {
                 quanta_executed: 0,
                 units_count: self.units.len(),
             });
+        };
+        if bus.current_time_ns() < start {
+            bus.advance_to(start)?;
+            self.now_ns = start;
+        }
+
+        // Clone the handle so per-step recording does not borrow all of `self`
+        // while the SyncBus field is mutably borrowed.
+        let timeline = self.timeline.clone();
+        let record = move |time_ns: u64, kind: &str, detail: String| {
+            if let Some(timeline) = &timeline {
+                if let Ok(mut timeline) = timeline.lock() {
+                    timeline.record(time_ns, ClockDomain::Sim, kind, detail);
+                }
+            }
         };
 
         let mut events = 0u64;
@@ -200,10 +292,16 @@ impl Scheduler {
             if target > now {
                 Self::step_untimed_units(units, quantum_ns, target - now)?;
                 bus.advance_to(target)?;
+                record(
+                    target,
+                    "scheduler.advance",
+                    format!("from={now} to={target}"),
+                );
                 events += 1;
                 idle = 0;
             } else {
                 bus.advance_to(now)?;
+                record(now, "scheduler.event", format!("due={now}"));
                 events += 1;
                 idle += 1;
                 if idle > 1024 {
@@ -215,6 +313,7 @@ impl Scheduler {
             }
         }
 
+        self.now_ns = bus.current_time_ns();
         self.state = SchedulerState::Idle;
         Ok(SchedulerStats {
             total_ns_elapsed: deadline - start,

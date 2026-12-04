@@ -7,6 +7,7 @@ use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::timing::{TimingKind, TimingModel};
 use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::time::{ClockDomain, Timeline};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_runtime::Scheduler;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -207,4 +208,93 @@ fn mixed_timed_and_untimed_units_advance_together() {
     assert_eq!(*fired.lock().expect("gpu events"), vec![10]);
     assert_eq!(consumed.load(Ordering::SeqCst), 30);
     assert_eq!(calls.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn scheduler_timeline_is_deterministic() {
+    let run = || {
+        let fired_a = Arc::new(Mutex::new(Vec::new()));
+        let fired_b = Arc::new(Mutex::new(Vec::new()));
+        let timeline = Timeline::handle(0);
+        let mut scheduler = Scheduler::new(5);
+        scheduler.attach_timeline(Arc::clone(&timeline));
+        scheduler.add_unit(unit(TimedUnit::new("a", 10, Arc::clone(&fired_a))));
+        scheduler.add_unit(unit(TimedUnit::new("b", 25, Arc::clone(&fired_b))));
+
+        let stats = scheduler.run(30, 5).expect("timed run");
+        assert_eq!(stats.total_ns_elapsed, 30);
+        assert_eq!(scheduler.now_ns(), 30);
+
+        let log = timeline.lock().expect("timeline");
+        assert!(log.is_monotonic(), "timeline moved backwards");
+        assert!(log.domain_monotonic(ClockDomain::Sim));
+        log.to_jsonl()
+    };
+
+    assert_eq!(run(), run(), "same input must replay the same timeline");
+}
+
+#[test]
+fn kvm_budget_exec_and_devices_replay_deterministically() {
+    // KVM's `exec` reports the scheduler's budget instead of host wall time;
+    // this is the same contract, so KVM plus a timed device must replay to the
+    // same canonical digest.
+    let run = || {
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicU64::new(0));
+        let consumed = Arc::new(AtomicU64::new(0));
+        let timeline = Timeline::handle(0);
+        let mut scheduler = Scheduler::new(5);
+        scheduler.attach_timeline(Arc::clone(&timeline));
+        scheduler.add_unit(unit(CountingUnit {
+            id: UnitId::new("cpu0"),
+            calls,
+            consumed,
+        }));
+        scheduler.add_unit(unit(TimedUnit::new("npu0", 10, Arc::clone(&fired))));
+
+        scheduler.run(30, 5).expect("mixed run");
+        let log = timeline.lock().expect("timeline");
+        assert!(log.is_monotonic());
+        assert_eq!(*fired.lock().expect("npu events"), vec![10]);
+        log.to_jsonl()
+    };
+
+    assert_eq!(run(), run(), "KVM-like replay must be deterministic");
+}
+
+#[test]
+fn scheduler_quantum_advances_unified_time() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let consumed = Arc::new(AtomicU64::new(0));
+    let timeline = Timeline::handle(0);
+    let mut scheduler = Scheduler::new(10);
+    scheduler.attach_timeline(Arc::clone(&timeline));
+    scheduler.add_unit(unit(CountingUnit {
+        id: UnitId::new("cpu0"),
+        calls: Arc::clone(&calls),
+        consumed: Arc::clone(&consumed),
+    }));
+
+    let stats = scheduler.run(100, 10).expect("quantum run");
+
+    assert_eq!(stats.total_ns_elapsed, 100);
+    assert_eq!(scheduler.now_ns(), 100);
+    let log = timeline.lock().expect("timeline");
+    assert!(log.is_monotonic());
+    assert_eq!(
+        log.events().first().map(|event| event.kind.as_str()),
+        Some("scheduler.start")
+    );
+    assert_eq!(
+        log.events().last().map(|event| event.kind.as_str()),
+        Some("scheduler.stop")
+    );
+    assert_eq!(
+        log.events()
+            .iter()
+            .filter(|event| event.kind == "scheduler.quantum")
+            .count(),
+        10
+    );
 }
