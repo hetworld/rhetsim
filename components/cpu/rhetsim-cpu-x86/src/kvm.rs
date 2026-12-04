@@ -1364,6 +1364,7 @@ impl KvmCpu {
                 inner_uart_log,
                 inner_uart_input: self.riscv_inner_uart_input.clone(),
                 inner_virtio: virtio_inner,
+                sriov_vfs: 1,
             },
         )?;
         soc.attach_timeline(self.timeline.clone());

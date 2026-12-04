@@ -51,8 +51,9 @@
 #define HETERO_FEATURE_DMA_MSIX		(1u << 4)
 #define HETERO_FEATURE_INNER_INFO	(1u << 5)
 #define HETERO_FEATURE_INNER_JOB	(1u << 6)
+#define HETERO_FEATURE_SRIOV		(1u << 7)
 #define HETERO_FEATURES_M4		0x0000003fu
-#define HETERO_FEATURES_M5		0x0000007fu
+#define HETERO_FEATURES_M5		0x000000ffu
 
 /* Device status register bits. */
 #define HETERO_DEVICE_STATUS_RUNNING	(1u << 0)
@@ -142,6 +143,21 @@
 #define HETERO_JOB_OP_CHECKSUM64	1
 #define HETERO_JOB_OP_COPY64		2
 #define HETERO_JOB_MAX_BATCH		16
+
+/* D1: SR-IOV PF/VF mailbox (PF writes a command addressed to a VF). */
+#define HETERO_REG_MBOX_CMD	0x180
+#define HETERO_REG_MBOX_STATUS	0x184
+#define HETERO_REG_MBOX_RX	0x188
+
+#define HETERO_MBOX_OP_PING	0
+#define HETERO_MBOX_OP_QUERY	1
+#define HETERO_MBOX_OP_RESET	2
+
+#define HETERO_MBOX_STATUS_ACK	(1u << 0)
+#define HETERO_MBOX_STATUS_ERROR	(1u << 1)
+
+#define HETERO_MBOX_VF_SHIFT		8
+#define HETERO_MBOX_PAYLOAD_SHIFT	16
 
 /* DMA must not overwrite this metadata/queue region. */
 #define HETERO_RESERVED_HEAD_BYTES	0x1000

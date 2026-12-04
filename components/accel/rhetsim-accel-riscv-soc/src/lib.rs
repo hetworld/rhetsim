@@ -134,6 +134,8 @@ pub struct RiscvSocOptions {
     pub inner_uart_input: Option<PathBuf>,
     /// Map outer guest RAM into the inner SoC and run the M5-D service.
     pub inner_virtio: bool,
+    /// Number of SR-IOV VFs advertised by the PF (0–4, default 1).
+    pub sriov_vfs: u16,
 }
 
 impl Default for RiscvSocOptions {
@@ -146,6 +148,7 @@ impl Default for RiscvSocOptions {
             inner_uart_log: None,
             inner_uart_input: None,
             inner_virtio: false,
+            sriov_vfs: 1,
         }
     }
 }
@@ -185,6 +188,9 @@ pub(crate) struct State {
     pub(crate) device_id: u32,
     /// Host-side MSI-X remap table (E3); empty means "use the guest table".
     pub(crate) irq_remap: IrqRemapTable,
+    /// Last PF/VF mailbox status and response (D1).
+    pub(crate) mbox_status: u32,
+    pub(crate) mbox_rx: u32,
 }
 
 /// A PCIe endpoint that embeds the four-hart RISC-V SoC.
@@ -245,7 +251,11 @@ impl RiscvSocDevice {
             inner_uart_log,
             inner_uart_input,
             inner_virtio,
+            sriov_vfs,
         } = options;
+        if sriov_vfs > 0 {
+            config.enable_sriov(bdf, sriov_vfs, VF_DEVICE_ID, VF_BAR0_SIZE)?;
+        }
         let os_mode = inner_os.is_some();
         let aperture_guest = if inner_virtio {
             Some(guest_mem.clone().ok_or_else(|| {
@@ -277,6 +287,8 @@ impl RiscvSocDevice {
             whitelist: [0u8; WHITELIST_BYTES],
             device_id: (u32::from(bdf.0) << 8) | (u32::from(bdf.1) << 3) | u32::from(bdf.2),
             irq_remap: IrqRemapTable::new(),
+            mbox_status: 0,
+            mbox_rx: 0,
         }));
         let dram = Arc::new(Dram::with_base(
             "riscv-soc-dram",
@@ -532,6 +544,8 @@ impl RiscvSocDevice {
                 .map_err(|_| OmniError::Internal("riscv-soc state poisoned".into()))?;
             state.irq_remap.invalidate_device(DeviceId(state.device_id));
             state.msix_pending = 0;
+            state.mbox_status = 0;
+            state.mbox_rx = 0;
             state.device_id
         };
         if let Some(timeline) = &self.timeline {
@@ -634,6 +648,12 @@ impl RiscvSocDevice {
                 at if (WHITELIST_OFFSET..WHITELIST_END).contains(&at) => {
                     state.whitelist[(at - WHITELIST_OFFSET) as usize]
                 }
+                at if (MBOX_STATUS_OFFSET..MBOX_RX_OFFSET).contains(&at) => {
+                    state.mbox_status.to_le_bytes()[(at - MBOX_STATUS_OFFSET) as usize]
+                }
+                at if (MBOX_RX_OFFSET..MBOX_RX_OFFSET + 4).contains(&at) => {
+                    state.mbox_rx.to_le_bytes()[(at - MBOX_RX_OFFSET) as usize]
+                }
                 at if at >= MSIX_TABLE_OFFSET
                     && at < MSIX_TABLE_OFFSET + MSIX_TABLE_BYTES as u64 =>
                 {
@@ -664,6 +684,30 @@ impl RiscvSocDevice {
             } else if offset >= WHITELIST_OFFSET && offset + data.len() as u64 <= WHITELIST_END {
                 let start = (offset - WHITELIST_OFFSET) as usize;
                 state.whitelist[start..start + data.len()].copy_from_slice(data);
+            } else if offset == MBOX_CMD_OFFSET && data.len() >= 4 {
+                let command = u32::from_le_bytes(data[..4].try_into().unwrap());
+                let op = command & 0xff;
+                let vf = ((command >> MBOX_VF_SHIFT) & 0xf) as usize;
+                let payload = command >> MBOX_PAYLOAD_SHIFT;
+                let vfs = state.config.sriov_enabled_vfs() as usize;
+                let (status, response) = if vf >= vfs {
+                    (MBOX_STATUS_ERROR, 0)
+                } else {
+                    match op {
+                        MBOX_OP_PING => (MBOX_STATUS_ACK, payload),
+                        MBOX_OP_QUERY => (
+                            MBOX_STATUS_ACK,
+                            state.config.sriov_num_vfs() as u32 | ((vfs as u32) << 8),
+                        ),
+                        MBOX_OP_RESET => {
+                            state.config.sriov_vf_flr(vf);
+                            (MBOX_STATUS_ACK, 0)
+                        }
+                        _ => (MBOX_STATUS_ERROR, 0),
+                    }
+                };
+                state.mbox_status = status;
+                state.mbox_rx = response;
             } else if offset >= MSIX_TABLE_OFFSET
                 && offset + data.len() as u64 <= MSIX_TABLE_OFFSET + MSIX_TABLE_BYTES as u64
             {
@@ -744,6 +788,27 @@ impl PciFunction for RiscvSocDevice {
         let state = self.state.lock().ok()?;
         let base = state.config.bar0_base();
         (base != 0).then_some((base, u64::from(BAR_SIZE)))
+    }
+
+    fn sriov_vf_bdf(&self, index: usize) -> Option<(u8, u8, u8)> {
+        self.state.lock().ok()?.config.sriov_vf_bdf(index)
+    }
+
+    fn sriov_vf_config_read(&mut self, index: usize, offset: usize, size: usize) -> u32 {
+        self.state.lock().map_or(0xffff_ffff, |state| {
+            state.config.sriov_vf_config_read(index, offset, size)
+        })
+    }
+
+    fn sriov_vf_config_write(&mut self, index: usize, offset: usize, size: usize, value: u32) {
+        let flr = self.state.lock().is_ok_and(|mut state| {
+            state
+                .config
+                .sriov_vf_config_write(index, offset, size, value)
+        });
+        if flr {
+            let _ = self.reset_function();
+        }
     }
 
     fn mmio_read(&mut self, offset: u64, data: &mut [u8]) -> bool {
@@ -1120,6 +1185,63 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[1].addr, 0xFEE0_0000);
         assert_eq!(sent[1].data, 0xAA);
+    }
+
+    #[test]
+    fn sriov_vfs_flr_and_mailbox_round_trip() {
+        let recorder = Arc::new(Recorder::default());
+        let mut device = RiscvSocDevice::new((1, 0, 2), recorder).expect("device");
+
+        // The PF advertises SR-IOV with one VF by default.
+        assert_eq!(device.config_read(0x100, 4) & 0xffff, 0x0010);
+        assert_eq!(device.config_read(0x10c, 2), 1); // InitialVFs
+        assert_eq!(device.config_read(0x10e, 2), 1); // TotalVFs
+        device.config_write(0x110, 2, 1); // NumVFs
+        device.config_write(0x108, 2, 1); // VF Enable
+        assert_eq!(device.sriov_vf_bdf(0), Some((1, 0, 3)));
+
+        // VF config space: VF device ID and a writable command register.
+        assert_eq!(
+            device.sriov_vf_config_read(0, 0x02, 2),
+            u32::from(VF_DEVICE_ID)
+        );
+        device.sriov_vf_config_write(0, 0x04, 2, 2);
+        assert_eq!(device.sriov_vf_config_read(0, 0x04, 2), 2);
+
+        // FLR through the VF Device Control also invalidates E3 remaps.
+        device
+            .program_irq_remap(
+                0,
+                MsiDesc {
+                    addr: 0x1,
+                    data: 0x2,
+                    vector: 0,
+                },
+            )
+            .expect("remap");
+        device.sriov_vf_config_write(0, 0x58, 2, 0x8000);
+        assert!(device.irq_remap(0).is_err());
+        assert_eq!(device.sriov_vf_config_read(0, 0x04, 2), 0);
+
+        // PF/VF mailbox: PING echoes, QUERY reports the VF count, bad VF errors.
+        let ping = (0x4242u32 << MBOX_PAYLOAD_SHIFT) | (0 << MBOX_VF_SHIFT) | MBOX_OP_PING;
+        write_mmio(&mut device, MBOX_CMD_OFFSET, &ping.to_le_bytes());
+        assert_eq!(read_u32(&mut device, MBOX_STATUS_OFFSET), MBOX_STATUS_ACK);
+        assert_eq!(read_u32(&mut device, MBOX_RX_OFFSET), 0x4242);
+
+        write_mmio(&mut device, MBOX_CMD_OFFSET, &MBOX_OP_QUERY.to_le_bytes());
+        assert_eq!(read_u32(&mut device, MBOX_STATUS_OFFSET), MBOX_STATUS_ACK);
+        assert_eq!(read_u32(&mut device, MBOX_RX_OFFSET), 1 | (1 << 8));
+
+        let bad = (1u32 << MBOX_VF_SHIFT) | MBOX_OP_PING;
+        write_mmio(&mut device, MBOX_CMD_OFFSET, &bad.to_le_bytes());
+        assert_eq!(read_u32(&mut device, MBOX_STATUS_OFFSET), MBOX_STATUS_ERROR);
+
+        // RESET clears the VF command register.
+        device.sriov_vf_config_write(0, 0x04, 2, 2);
+        write_mmio(&mut device, MBOX_CMD_OFFSET, &MBOX_OP_RESET.to_le_bytes());
+        assert_eq!(read_u32(&mut device, MBOX_STATUS_OFFSET), MBOX_STATUS_ACK);
+        assert_eq!(device.sriov_vf_config_read(0, 0x04, 2), 0);
     }
 
     fn wait_until<F: FnMut() -> bool>(mut ready: F) {

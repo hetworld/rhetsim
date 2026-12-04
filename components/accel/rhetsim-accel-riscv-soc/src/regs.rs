@@ -94,6 +94,24 @@ pub(crate) const MSIX_TABLE_BYTES: usize = MSIX_VECTORS * 16;
 /// MSI-X Message Control: table size minus one, in the low 11 bits.
 pub(crate) const MSIX_TABLE_SIZE_FIELD: u16 = (MSIX_VECTORS as u16) - 1;
 
+// ── SR-IOV PF/VF mailbox (D1) ─────────────────────────────────────────
+
+pub(crate) const MBOX_CMD_OFFSET: u64 = HETERO_REG_MBOX_CMD;
+pub(crate) const MBOX_STATUS_OFFSET: u64 = HETERO_REG_MBOX_STATUS;
+pub(crate) const MBOX_RX_OFFSET: u64 = HETERO_REG_MBOX_RX;
+pub(crate) const MBOX_OP_PING: u32 = HETERO_MBOX_OP_PING as u32;
+pub(crate) const MBOX_OP_QUERY: u32 = HETERO_MBOX_OP_QUERY as u32;
+pub(crate) const MBOX_OP_RESET: u32 = HETERO_MBOX_OP_RESET as u32;
+pub(crate) const MBOX_STATUS_ACK: u32 = HETERO_MBOX_STATUS_ACK as u32;
+pub(crate) const MBOX_STATUS_ERROR: u32 = HETERO_MBOX_STATUS_ERROR as u32;
+pub(crate) const MBOX_VF_SHIFT: u32 = HETERO_MBOX_VF_SHIFT as u32;
+pub(crate) const MBOX_PAYLOAD_SHIFT: u32 = HETERO_MBOX_PAYLOAD_SHIFT as u32;
+
+/// VF device ID advertised by the SoC PF's SR-IOV capability.
+pub const VF_DEVICE_ID: u16 = 0x5257;
+/// VF BAR0 aperture size (one per VF).
+pub const VF_BAR0_SIZE: u32 = 0x1_0000;
+
 // ── DMA register block ─────────────────────────────────────────────────
 
 pub(crate) const DMA_ID_OFFSET: u64 = HETERO_REG_DMA_ID;
