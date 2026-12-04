@@ -539,7 +539,7 @@ impl PciFunction for VirtioPci {
 }
 
 fn vendor_cap(
-    data: &mut [u8; 256],
+    data: &mut [u8],
     offset: usize,
     next: u8,
     cfg_type: u8,
@@ -555,7 +555,7 @@ fn vendor_cap(
     data[offset + 12..offset + 16].copy_from_slice(&length.to_le_bytes());
 }
 
-fn notify_cap(data: &mut [u8; 256], offset: usize, next: u8) {
+fn notify_cap(data: &mut [u8], offset: usize, next: u8) {
     vendor_cap(data, offset, next, 2, NOTIFY_OFFSET, 0x100);
     data[offset + 2] = 20; // includes notify_off_multiplier
     data[offset + 16..offset + 20].copy_from_slice(&4u32.to_le_bytes());

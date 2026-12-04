@@ -28,6 +28,18 @@ pub const MAX_ROOT_PORTS: usize = ROOT_PORT_DEVICES.len();
 pub const ROOT_PORT_GSI_BASE: u8 = 16;
 const ROOT_PORT_FIRST_BUS: u8 = 1;
 
+/// Maximum VFs modeled per PF (the P1 scope is 1–4).
+pub const MAX_VFS: usize = 4;
+/// PCIe extended configuration space size.
+const CONFIG_SPACE_SIZE: usize = 4096;
+/// Offset of the SR-IOV extended capability in config space.
+const SRIOV_CAP_OFFSET: usize = 0x100;
+const SRIOV_CAP_ID: u16 = 0x0010;
+const SRIOV_CTRL: usize = SRIOV_CAP_OFFSET + 0x08;
+const SRIOV_NUM_VFS: usize = SRIOV_CAP_OFFSET + 0x10;
+const SRIOV_SYSTEM_PAGE_SIZE: usize = SRIOV_CAP_OFFSET + 0x20;
+const SRIOV_VF_BAR0: usize = SRIOV_CAP_OFFSET + 0x24;
+
 /// A PCI function attached to the host bridge.
 pub trait PciFunction: Send {
     fn bdf(&self) -> (u8, u8, u8);
@@ -39,15 +51,158 @@ pub trait PciFunction: Send {
     fn mmio_write(&mut self, offset: u64, data: &[u8]) -> bool;
     /// Poll a device that can receive host-side data (virtio-net RX).
     fn poll_rx(&mut self) {}
+
+    /// BDF of the SR-IOV VF at `index`, when VFs are enabled.
+    fn sriov_vf_bdf(&self, _index: usize) -> Option<(u8, u8, u8)> {
+        None
+    }
+
+    /// Read a VF's configuration space (a PF-owned view).
+    fn sriov_vf_config_read(&mut self, _index: usize, _offset: usize, _size: usize) -> u32 {
+        0xffff_ffff
+    }
+
+    /// Write a VF's configuration space (a PF-owned view).
+    fn sriov_vf_config_write(&mut self, _index: usize, _offset: usize, _size: usize, _value: u32) {}
 }
 
-/// A 256-byte type-0 configuration space with one memory BAR0.
+/// SR-IOV state for one PF.
+struct SriovState {
+    pf_bdf: (u8, u8, u8),
+    initial_vfs: u16,
+    num_vfs: u16,
+    vf_device_id: u16,
+    vf_offset: u16,
+    vf_stride: u16,
+    vf_bar0_size: u32,
+    vf_bar0_probing: bool,
+    /// Per-VF type-0 config image (256 bytes each).
+    vf_config: [[u8; 256]; MAX_VFS],
+}
+
+impl SriovState {
+    fn control(&self, data: &[u8; CONFIG_SPACE_SIZE]) -> u16 {
+        u16::from_le_bytes([data[SRIOV_CTRL], data[SRIOV_CTRL + 1]])
+    }
+
+    /// Number of VFs currently visible to the bus.
+    fn enabled_vfs(&self, data: &[u8; CONFIG_SPACE_SIZE]) -> u16 {
+        if self.control(data) & 1 != 0 {
+            self.num_vfs
+        } else {
+            0
+        }
+    }
+
+    fn vf_bar0_base(&self, data: &[u8; CONFIG_SPACE_SIZE]) -> u64 {
+        if self.vf_bar0_probing {
+            return 0;
+        }
+        let size_mask = self.vf_bar0_size.saturating_sub(1);
+        u64::from(
+            u32::from_le_bytes([
+                data[SRIOV_VF_BAR0],
+                data[SRIOV_VF_BAR0 + 1],
+                data[SRIOV_VF_BAR0 + 2],
+                data[SRIOV_VF_BAR0 + 3],
+            ]) & !size_mask
+                & !0xf,
+        )
+    }
+
+    fn vf_bar0(&self, data: &[u8; CONFIG_SPACE_SIZE], index: usize) -> u32 {
+        if self.vf_bar0_probing {
+            let mask = !(self.vf_bar0_size.saturating_sub(1)) & 0xffff_fff0;
+            return mask;
+        }
+        let base = self.vf_bar0_base(data) + index as u64 * u64::from(self.vf_bar0_size);
+        base as u32
+    }
+
+    fn vf_bdf(&self, data: &[u8; CONFIG_SPACE_SIZE], index: usize) -> Option<(u8, u8, u8)> {
+        if index >= self.enabled_vfs(data) as usize {
+            return None;
+        }
+        let rid = (u16::from(self.pf_bdf.0) << 8)
+            | (u16::from(self.pf_bdf.1) << 3)
+            | u16::from(self.pf_bdf.2);
+        let vf_rid = rid
+            .checked_add(self.vf_offset)?
+            .checked_add((index as u16).checked_mul(self.vf_stride)?)?;
+        Some((
+            (vf_rid >> 8) as u8,
+            ((vf_rid >> 3) & 0x1f) as u8,
+            (vf_rid & 0x7) as u8,
+        ))
+    }
+
+    fn vf_read(
+        &self,
+        data: &[u8; CONFIG_SPACE_SIZE],
+        index: usize,
+        offset: usize,
+        size: usize,
+    ) -> u32 {
+        if index >= self.enabled_vfs(data) as usize {
+            return 0xffff_ffff;
+        }
+        if (0x10..0x14).contains(&offset) {
+            return self.vf_bar0(data, index);
+        }
+        let mut value = 0u32;
+        for byte in 0..size.min(4) {
+            let position = offset + byte;
+            let byte_value = self.vf_config[index].get(position).copied().unwrap_or(0);
+            value |= u32::from(byte_value) << (8 * byte);
+        }
+        value
+    }
+
+    /// Returns true when the write triggered a function-level reset.
+    fn vf_write(&mut self, index: usize, offset: usize, size: usize, value: u32) -> bool {
+        if index >= MAX_VFS {
+            return false;
+        }
+        // Device Control is at PCIe capability + 0x08; FLR is bit 15.
+        if offset <= 0x59 && offset + size > 0x58 {
+            let mut device_control =
+                u16::from_le_bytes([self.vf_config[index][0x58], self.vf_config[index][0x59]]);
+            for byte in 0..size.min(4) {
+                let position = offset + byte;
+                if (0x58..0x5a).contains(&position) {
+                    let shift = 8 * (position - 0x58);
+                    device_control = (device_control & !(0xff << shift))
+                        | ((((value >> (8 * byte)) & 0xff) as u16) << shift);
+                }
+            }
+            if device_control & 0x8000 != 0 {
+                device_control &= !0x8000;
+                self.vf_config[index][0x58..0x5a].copy_from_slice(&device_control.to_le_bytes());
+                // FLR clears the command register (memory/IO enable).
+                self.vf_config[index][0x04..0x06].copy_from_slice(&0u16.to_le_bytes());
+                return true;
+            }
+        }
+        for byte in 0..size.min(4) {
+            let position = offset + byte;
+            let writable = matches!(position, 0x04..=0x05 | 0x3c | 0x40..=0xbf);
+            if writable {
+                self.vf_config[index][position] = ((value >> (8 * byte)) & 0xff) as u8;
+            }
+        }
+        false
+    }
+}
+
+/// A 4 KiB type-0 configuration space with one memory BAR0 and optional
+/// SR-IOV extended capability.
 pub struct PciConfig {
-    data: [u8; 256],
+    data: [u8; CONFIG_SPACE_SIZE],
     bar0_size: u32,
     bar0_64: bool,
     bar0_probing: bool,
     bar1_probing: bool,
+    sriov: Option<SriovState>,
 }
 
 impl PciConfig {
@@ -83,7 +238,7 @@ impl PciConfig {
         bar0_size: u32,
         bar0_64: bool,
     ) -> Self {
-        let mut data = [0u8; 256];
+        let mut data = [0u8; CONFIG_SPACE_SIZE];
         data[0x00..0x02].copy_from_slice(&vendor_id.to_le_bytes());
         data[0x02..0x04].copy_from_slice(&device_id.to_le_bytes());
         data[0x08] = revision;
@@ -98,10 +253,11 @@ impl PciConfig {
             bar0_64,
             bar0_probing: false,
             bar1_probing: false,
+            sriov: None,
         }
     }
 
-    pub fn data_mut(&mut self) -> &mut [u8; 256] {
+    pub fn data_mut(&mut self) -> &mut [u8] {
         &mut self.data
     }
 
@@ -142,6 +298,16 @@ impl PciConfig {
                 ((mask >> (8 * (position - 0x10))) & 0xff) as u8
             } else if (0x14..0x18).contains(&position) && self.bar0_64 && self.bar1_probing {
                 0
+            } else if let Some(sriov) = &self.sriov {
+                if sriov.vf_bar0_probing && (SRIOV_VF_BAR0..SRIOV_VF_BAR0 + 4).contains(&position) {
+                    let mask = sriov.vf_bar0(&self.data, 0);
+                    ((mask >> (8 * (position - SRIOV_VF_BAR0))) & 0xff) as u8
+                } else {
+                    // Unimplemented config bytes (including extended config
+                    // space beyond a capability) read as zero so firmware
+                    // does not treat them as a new capability.
+                    self.data.get(position).copied().unwrap_or(0)
+                }
             } else {
                 // Unimplemented config bytes (including the extended config
                 // space beyond 256 bytes) read as zero. Returning all-ones
@@ -155,6 +321,10 @@ impl PciConfig {
     }
 
     pub fn write(&mut self, offset: usize, size: usize, value: u32) {
+        if self.sriov.is_some() && Self::overlaps(offset, size, SRIOV_CAP_OFFSET, 0x40) {
+            self.sriov_write(offset, size, value);
+            return;
+        }
         if offset == 0x10 && size == 4 {
             if value == 0xffff_ffff {
                 self.bar0_probing = true;
@@ -212,6 +382,178 @@ impl PciConfig {
 
     fn is_writable(offset: usize) -> bool {
         matches!(offset, 0x04..=0x05 | 0x3c | 0x40..=0xbf)
+    }
+
+    /// Enable an SR-IOV extended capability with up to [`MAX_VFS`] VFs.
+    ///
+    /// VFs are exposed at `PF RID + VF Offset + index * VF Stride` while the
+    /// VF Enable bit is set and `index < NumVFs`.
+    pub fn enable_sriov(
+        &mut self,
+        pf_bdf: (u8, u8, u8),
+        initial_vfs: u16,
+        vf_device_id: u16,
+        vf_bar0_size: u32,
+    ) -> OmniResult<()> {
+        let initial_vfs = initial_vfs.min(MAX_VFS as u16);
+        if initial_vfs == 0 {
+            return Err(OmniError::InvalidConfig(
+                "SR-IOV requires at least one VF".to_string(),
+            ));
+        }
+        if vf_bar0_size < 0x1000 || !vf_bar0_size.is_power_of_two() {
+            return Err(OmniError::InvalidConfig(format!(
+                "invalid VF BAR0 size {vf_bar0_size:#x} (power of two, >= 0x1000)"
+            )));
+        }
+        let base = SRIOV_CAP_OFFSET;
+        self.data[base..base + 0x40].fill(0);
+        let header = u32::from(SRIOV_CAP_ID) | (1 << 16); // version 1, next 0
+        self.data[base..base + 4].copy_from_slice(&header.to_le_bytes());
+        self.data[base + 0x0c..base + 0x0e].copy_from_slice(&initial_vfs.to_le_bytes());
+        self.data[base + 0x0e..base + 0x10].copy_from_slice(&initial_vfs.to_le_bytes());
+        // Function Dependency Link stays 0 (the PF itself).
+        self.data[base + 0x14..base + 0x16].copy_from_slice(&1u16.to_le_bytes()); // VF Offset
+        self.data[base + 0x16..base + 0x18].copy_from_slice(&1u16.to_le_bytes()); // VF Stride
+        self.data[base + 0x1a..base + 0x1c].copy_from_slice(&vf_device_id.to_le_bytes());
+        // System Page Size: 4 KiB (migration is not supported).
+        self.data[base + 0x20..base + 0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+        // Advertise FLR support in the PCIe Device Capabilities when the
+        // standard PCIe capability is present at 0x50.
+        if self.data[0x50] == 0x10 {
+            let dc = u32::from_le_bytes([
+                self.data[0x54],
+                self.data[0x55],
+                self.data[0x56],
+                self.data[0x57],
+            ]);
+            self.data[0x54..0x58].copy_from_slice(&(dc | (1 << 28)).to_le_bytes());
+        }
+        let mut vf_config = [[0u8; 256]; MAX_VFS];
+        for vf in &mut vf_config {
+            vf.copy_from_slice(&self.data[..256]);
+            vf[0x02..0x04].copy_from_slice(&vf_device_id.to_le_bytes());
+            vf[0x04..0x06].copy_from_slice(&0u16.to_le_bytes());
+            vf[0x10..0x14].fill(0);
+        }
+        self.sriov = Some(SriovState {
+            pf_bdf,
+            initial_vfs,
+            num_vfs: 0,
+            vf_device_id,
+            vf_offset: 1,
+            vf_stride: 1,
+            vf_bar0_size,
+            vf_bar0_probing: false,
+            vf_config,
+        });
+        Ok(())
+    }
+
+    /// Number of VFs currently visible (VF Enable + NumVFs).
+    pub fn sriov_enabled_vfs(&self) -> u16 {
+        self.sriov
+            .as_ref()
+            .map_or(0, |sriov| sriov.enabled_vfs(&self.data))
+    }
+
+    /// Programmed NumVFs (visible only while VF Enable is set).
+    pub fn sriov_num_vfs(&self) -> u16 {
+        self.sriov.as_ref().map_or(0, |sriov| sriov.num_vfs)
+    }
+
+    /// VF device ID advertised by the SR-IOV capability.
+    pub fn sriov_vf_device_id(&self) -> Option<u16> {
+        self.sriov.as_ref().map(|sriov| sriov.vf_device_id)
+    }
+
+    /// BDF of a visible VF.
+    pub fn sriov_vf_bdf(&self, index: usize) -> Option<(u8, u8, u8)> {
+        self.sriov.as_ref()?.vf_bdf(&self.data, index)
+    }
+
+    /// Read a VF's type-0 config space.
+    pub fn sriov_vf_config_read(&self, index: usize, offset: usize, size: usize) -> u32 {
+        self.sriov.as_ref().map_or(0xffff_ffff, |sriov| {
+            sriov.vf_read(&self.data, index, offset, size)
+        })
+    }
+
+    /// Write a VF's type-0 config space. Returns true on FLR.
+    pub fn sriov_vf_config_write(
+        &mut self,
+        index: usize,
+        offset: usize,
+        size: usize,
+        value: u32,
+    ) -> bool {
+        self.sriov
+            .as_mut()
+            .is_some_and(|sriov| sriov.vf_write(index, offset, size, value))
+    }
+
+    /// Programmatically reset a VF's config state (FLR).
+    pub fn sriov_vf_flr(&mut self, index: usize) {
+        if let Some(sriov) = &mut self.sriov {
+            if index < MAX_VFS {
+                sriov.vf_config[index][0x04..0x06].fill(0);
+            }
+        }
+    }
+
+    fn overlaps(a: usize, alen: usize, b: usize, blen: usize) -> bool {
+        a < b + blen && b < a + alen
+    }
+
+    fn sriov_write(&mut self, offset: usize, size: usize, value: u32) {
+        let Some(sriov) = &mut self.sriov else {
+            return;
+        };
+        if Self::overlaps(offset, size, SRIOV_CTRL, 2) {
+            let current =
+                u16::from_le_bytes([self.data[SRIOV_CTRL], self.data[SRIOV_CTRL + 1]]) as u32;
+            let merged = Self::merge_bytes(current, SRIOV_CTRL, offset, size, value);
+            // VF Enable (bit 0) and VF MSE (bit 3) are the only writable bits.
+            let control = (merged & ((1 << 0) | (1 << 3))) as u16;
+            self.data[SRIOV_CTRL..SRIOV_CTRL + 2].copy_from_slice(&control.to_le_bytes());
+        } else if Self::overlaps(offset, size, SRIOV_NUM_VFS, 2) {
+            let current =
+                u16::from_le_bytes([self.data[SRIOV_NUM_VFS], self.data[SRIOV_NUM_VFS + 1]]) as u32;
+            let merged = Self::merge_bytes(current, SRIOV_NUM_VFS, offset, size, value);
+            let num_vfs = (merged as u16).min(sriov.initial_vfs);
+            sriov.num_vfs = num_vfs;
+            self.data[SRIOV_NUM_VFS..SRIOV_NUM_VFS + 2].copy_from_slice(&num_vfs.to_le_bytes());
+        } else if Self::overlaps(offset, size, SRIOV_SYSTEM_PAGE_SIZE, 4) {
+            for byte in 0..size.min(4) {
+                let position = offset + byte;
+                if (SRIOV_SYSTEM_PAGE_SIZE..SRIOV_SYSTEM_PAGE_SIZE + 4).contains(&position) {
+                    self.data[position] = ((value >> (8 * byte)) & 0xff) as u8;
+                }
+            }
+        } else if Self::overlaps(offset, size, SRIOV_VF_BAR0, 4) {
+            if size == 4 && value == 0xffff_ffff {
+                sriov.vf_bar0_probing = true;
+            } else if size == 4 {
+                sriov.vf_bar0_probing = false;
+                let size_mask = sriov.vf_bar0_size.saturating_sub(1);
+                let base = value & !size_mask & !0xf;
+                self.data[SRIOV_VF_BAR0..SRIOV_VF_BAR0 + 4].copy_from_slice(&base.to_le_bytes());
+            }
+        }
+        // VF BAR1-5, InitialVFs, TotalVFs, VF Device ID, offset/stride and
+        // migration state are read-only in this model.
+    }
+
+    fn merge_bytes(current: u32, base: usize, offset: usize, size: usize, value: u32) -> u32 {
+        let mut merged = current;
+        for byte in 0..size.min(4) {
+            let position = offset + byte;
+            if (base..base + 4).contains(&position) {
+                let shift = 8 * (position - base);
+                merged = (merged & !(0xff << shift)) | (((value >> (8 * byte)) & 0xff) << shift);
+            }
+        }
+        merged
     }
 }
 
@@ -330,6 +672,24 @@ impl PciHost {
             .map(|endpoint| &mut **endpoint as &mut dyn PciFunction)
     }
 
+    /// Find the PF that owns a VF BDF and the VF index.
+    fn sriov_vf(&mut self, bdf: (u8, u8, u8)) -> Option<(&mut dyn PciFunction, usize)> {
+        for port in &mut self.root_ports {
+            for slot in port.functions.iter_mut() {
+                let Some(device) = slot else {
+                    continue;
+                };
+                let pf = &mut **device;
+                for index in 0..MAX_VFS {
+                    if pf.sriov_vf_bdf(index) == Some(bdf) {
+                        return Some((pf, index));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn decode_address(&self) -> Option<(u8, u8, u8, usize)> {
         if self.config_address & 0x8000_0000 == 0 {
             return None;
@@ -375,9 +735,15 @@ impl PciHost {
         let mut offset = 0;
         while offset < data.len() {
             let size = (data.len() - offset).min(4);
-            let value = self
+            let direct = self
                 .device(bdf)
-                .map_or(0xffff_ffff, |dev| dev.config_read(register + offset, size));
+                .map(|dev| dev.config_read(register + offset, size));
+            let value = match direct {
+                Some(value) => value,
+                None => self.sriov_vf(bdf).map_or(0xffff_ffff, |(pf, index)| {
+                    pf.sriov_vf_config_read(index, register + offset, size)
+                }),
+            };
             for (index, byte) in data[offset..offset + size].iter_mut().enumerate() {
                 *byte = (value >> (8 * index.min(3))) as u8;
             }
@@ -408,8 +774,15 @@ impl PciHost {
             for (index, byte) in data[offset..offset + size].iter().enumerate() {
                 value |= (*byte as u32) << (8 * index.min(3));
             }
+            let mut handled = false;
             if let Some(dev) = self.device(bdf) {
                 dev.config_write(register + offset, size, value);
+                handled = true;
+            }
+            if !handled {
+                if let Some((pf, index)) = self.sriov_vf(bdf) {
+                    pf.sriov_vf_config_write(index, register + offset, size, value);
+                }
             }
             offset += size;
         }
@@ -431,9 +804,22 @@ impl PciHost {
             if port < 0xcfc {
                 value = self.config_address;
             } else if let Some((bus, device, function, register)) = self.decode_address() {
-                if let Some(dev) = self.device((bus, device, function)) {
-                    value = dev.config_read(register + (port as usize - 0xcfc), data.len());
-                }
+                let direct = self
+                    .device((bus, device, function))
+                    .map(|dev| dev.config_read(register + (port as usize - 0xcfc), data.len()));
+                value = match direct {
+                    Some(value) => value,
+                    None => {
+                        self.sriov_vf((bus, device, function))
+                            .map_or(0xffff_ffff, |(pf, index)| {
+                                pf.sriov_vf_config_read(
+                                    index,
+                                    register + (port as usize - 0xcfc),
+                                    data.len(),
+                                )
+                            })
+                    }
+                };
             }
             if debug {
                 eprintln!("  -> value={value:#010x}");
@@ -476,6 +862,13 @@ impl PciHost {
                 }
                 if let Some(dev) = self.device((bus, device, function)) {
                     dev.config_write(register + (port as usize - 0xcfc), data.len(), value);
+                } else if let Some((pf, index)) = self.sriov_vf((bus, device, function)) {
+                    pf.sriov_vf_config_write(
+                        index,
+                        register + (port as usize - 0xcfc),
+                        data.len(),
+                        value,
+                    );
                 }
             }
             return true;
@@ -791,6 +1184,20 @@ mod tests {
             self.value = value;
             true
         }
+
+        fn sriov_vf_bdf(&self, index: usize) -> Option<(u8, u8, u8)> {
+            self.config.sriov_vf_bdf(index)
+        }
+
+        fn sriov_vf_config_read(&mut self, index: usize, offset: usize, size: usize) -> u32 {
+            self.config.sriov_vf_config_read(index, offset, size)
+        }
+
+        fn sriov_vf_config_write(&mut self, index: usize, offset: usize, size: usize, value: u32) {
+            let _ = self
+                .config
+                .sriov_vf_config_write(index, offset, size, value);
+        }
     }
 
     #[test]
@@ -873,6 +1280,89 @@ mod tests {
         assert!(host
             .add_device(Box::new(TestEndpoint::new(function1_bdf)))
             .is_err());
+    }
+
+    #[test]
+    fn sriov_capability_and_vf_config_round_trip() {
+        let mut config = PciConfig::new(0x1b36, 0x5256, 1, 0x000b_4000, 0x1000);
+        config
+            .enable_sriov((1, 0, 0), 2, 0x5257, 0x1000)
+            .expect("enable SR-IOV");
+
+        // Extended capability header: ID 0x0010, version 1.
+        let header = config.read(0x100, 4);
+        assert_eq!(header & 0xffff, 0x0010);
+        assert_eq!((header >> 16) & 0xf, 1);
+        assert_eq!(config.read(0x10c, 2), 2); // InitialVFs
+        assert_eq!(config.read(0x10e, 2), 2); // TotalVFs
+        assert_eq!(config.sriov_vf_device_id(), Some(0x5257));
+        assert_eq!(config.sriov_enabled_vfs(), 0);
+
+        config.write(0x110, 2, 2); // NumVFs
+        config.write(0x108, 2, 1); // VF Enable
+        assert_eq!(config.sriov_num_vfs(), 2);
+        assert_eq!(config.sriov_enabled_vfs(), 2);
+        // PF RID 0x100 + VF offset 1 + index * stride 1.
+        assert_eq!(config.sriov_vf_bdf(0), Some((1, 0, 1)));
+        assert_eq!(config.sriov_vf_bdf(1), Some((1, 0, 2)));
+        assert_eq!(config.sriov_vf_bdf(2), None);
+
+        // VF config: VF device ID, command register and BAR0 aperture.
+        assert_eq!(config.sriov_vf_config_read(0, 0x02, 2), 0x5257);
+        let _ = config.sriov_vf_config_write(0, 0x04, 2, 0x0002);
+        assert_eq!(config.sriov_vf_config_read(0, 0x04, 2), 2);
+
+        config.write(0x124, 4, 0xffff_ffff); // size the VF BAR
+        assert_eq!(config.read(0x124, 4), 0xffff_f000);
+        config.write(0x124, 4, 0x8000_2000);
+        assert_eq!(config.sriov_vf_config_read(0, 0x10, 4), 0x8000_2000);
+        assert_eq!(config.sriov_vf_config_read(1, 0x10, 4), 0x8000_3000);
+
+        // FLR (Device Control bit 15) clears the VF command register.
+        assert!(config.sriov_vf_config_write(0, 0x58, 2, 0x8000));
+        assert_eq!(config.sriov_vf_config_read(0, 0x04, 2), 0);
+
+        // Disabling VFs hides every VF config space.
+        config.write(0x108, 2, 0);
+        assert_eq!(config.sriov_enabled_vfs(), 0);
+        assert_eq!(config.sriov_vf_config_read(0, 0x00, 4), 0xffff_ffff);
+        assert_eq!(config.sriov_vf_bdf(0), None);
+    }
+
+    #[test]
+    fn pci_host_routes_vf_config_space() {
+        let mut host = PciHost::new();
+        let bdf = host.next_bdf().expect("first root port");
+        let mut endpoint = TestEndpoint::new(bdf);
+        endpoint
+            .config
+            .enable_sriov(bdf, 1, 0x5679, 0x1000)
+            .expect("enable SR-IOV");
+        host.add_device(Box::new(endpoint)).unwrap();
+
+        let pf = ECAM_BASE + (u64::from(bdf.0) << 20);
+        assert!(host.ecam_write(pf + 0x110, &1u16.to_le_bytes())); // NumVFs
+        assert!(host.ecam_write(pf + 0x108, &1u16.to_le_bytes())); // VF Enable
+
+        // VF0 is PF RID + 1: bus 1, device 0, function 1.
+        let vf = pf + (1 << 12);
+        let mut id = [0u8; 4];
+        assert!(host.ecam_read(vf, &mut id));
+        assert_eq!(u32::from_le_bytes(id), 0x5679_1234);
+
+        assert!(host.ecam_write(vf + 0x04, &2u16.to_le_bytes()));
+        let mut command = [0u8; 2];
+        assert!(host.ecam_read(vf + 0x04, &mut command));
+        assert_eq!(u16::from_le_bytes(command), 2);
+
+        assert!(host.ecam_write(vf + 0x58, &0x8000u16.to_le_bytes())); // FLR
+        assert!(host.ecam_read(vf + 0x04, &mut command));
+        assert_eq!(u16::from_le_bytes(command), 0);
+
+        // Turning VF Enable off removes the function from the bus.
+        assert!(host.ecam_write(pf + 0x108, &0u16.to_le_bytes()));
+        assert!(host.ecam_read(vf, &mut id));
+        assert_eq!(u32::from_le_bytes(id), 0xffff_ffff);
     }
 
     #[test]
