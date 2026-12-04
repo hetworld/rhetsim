@@ -6,6 +6,7 @@
 
 use crate::backend::timing::TimingKind;
 use crate::error::{OmniError, OmniResult};
+use crate::time::{ClockDomain, TimelineHandle};
 use crate::unit::{Unit, UnitId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,10 @@ pub struct SyncBus {
     /// 时间量子（纳秒）
     pub time_quantum_ns: u64,
     current_time_ns: u64,
+    /// Deterministic participant order: insertion order of bind/add.
+    order: Vec<UnitId>,
     bindings: HashMap<UnitId, Arc<Mutex<Box<dyn Unit>>>>,
+    timeline: Option<TimelineHandle>,
 }
 
 impl SyncBus {
@@ -36,13 +40,30 @@ impl SyncBus {
             participants: Vec::new(),
             time_quantum_ns,
             current_time_ns: 0,
+            order: Vec::new(),
             bindings: HashMap::new(),
+            timeline: None,
         }
+    }
+
+    /// Attach a deterministic timeline. Advance events are recorded on it.
+    pub fn set_timeline(&mut self, timeline: Option<TimelineHandle>) {
+        self.timeline = timeline;
+    }
+
+    /// The attached timeline, if any.
+    pub fn timeline(&self) -> Option<&TimelineHandle> {
+        self.timeline.as_ref()
     }
 
     /// 注册一个同步参与者
     pub fn add_participant(&mut self, unit_id: UnitId) {
-        self.participants.push(SyncParticipant { unit_id });
+        if !self.participants.iter().any(|p| p.unit_id == unit_id) {
+            self.participants.push(SyncParticipant {
+                unit_id: unit_id.clone(),
+            });
+        }
+        self.track_order(unit_id);
     }
 
     /// 绑定一个已注册的 Unit。未在 participants 中注册的 Unit 会被忽略。
@@ -52,6 +73,7 @@ impl SyncBus {
             guard.id().clone()
         };
         if self.participants.iter().any(|p| p.unit_id == id) {
+            self.track_order(id.clone());
             self.bindings.insert(id, unit);
         }
     }
@@ -74,7 +96,19 @@ impl SyncBus {
                 unit_id: id.clone(),
             });
         }
+        self.track_order(id.clone());
         self.bindings.insert(id, unit);
+    }
+
+    fn track_order(&mut self, id: UnitId) {
+        if !self.order.contains(&id) {
+            self.order.push(id);
+        }
+    }
+
+    /// Bound units in deterministic insertion order.
+    fn ordered_bindings(&self) -> impl Iterator<Item = &Arc<Mutex<Box<dyn Unit>>>> {
+        self.order.iter().filter_map(|id| self.bindings.get(id))
     }
 
     /// 当前全局时间（纳秒）
@@ -84,7 +118,7 @@ impl SyncBus {
 
     /// 是否存在非 Untimed 的已绑定参与者。
     pub fn has_timed_participants(&self) -> bool {
-        for unit in self.bindings.values() {
+        for unit in self.ordered_bindings() {
             let Ok(mut guard) = unit.lock() else {
                 continue;
             };
@@ -100,7 +134,7 @@ impl SyncBus {
     /// 所有参与者中最早的绝对事件时间。
     pub fn next_event_ns(&self) -> Option<u64> {
         let mut next = None;
-        for unit in self.bindings.values() {
+        for unit in self.ordered_bindings() {
             let Ok(mut guard) = unit.lock() else {
                 continue;
             };
@@ -119,8 +153,17 @@ impl SyncBus {
     }
 
     /// 推进到指定时间并通知所有已绑定参与者。
+    ///
+    /// Time is monotonic: moving backwards is rejected. Participants are
+    /// notified in deterministic insertion order.
     pub fn advance_to(&mut self, now_ns: u64) -> OmniResult<()> {
-        for unit in self.bindings.values() {
+        if now_ns < self.current_time_ns {
+            return Err(OmniError::Internal(format!(
+                "sync bus '{}': time would move backwards ({} -> {} ns)",
+                self.id, self.current_time_ns, now_ns
+            )));
+        }
+        for unit in self.ordered_bindings() {
             let mut guard = unit.lock().map_err(|_| {
                 OmniError::Internal(format!("sync bus '{}': participant lock poisoned", self.id))
             })?;
@@ -129,6 +172,21 @@ impl SyncBus {
             }
         }
         self.current_time_ns = now_ns;
+        if let Some(timeline) = &self.timeline {
+            if let Ok(mut timeline) = timeline.lock() {
+                timeline.record(
+                    now_ns,
+                    ClockDomain::Sim,
+                    "sync.advance",
+                    format!(
+                        "bus={} to={} participants={}",
+                        self.id,
+                        now_ns,
+                        self.bindings.len()
+                    ),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -328,5 +386,101 @@ mod tests {
         assert_eq!(bus.tick().expect("tick"), 7);
         assert_eq!(bus.current_time_ns(), 7);
         assert_eq!(*advances.lock().expect("advances"), vec![7]);
+    }
+
+    struct OrderTiming {
+        name: &'static str,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl TimingModel for OrderTiming {
+        fn next_event_ns(&self) -> Option<u64> {
+            None
+        }
+
+        fn advance(&mut self, _now_ns: u64) -> OmniResult<()> {
+            self.log.lock().expect("order log poisoned").push(self.name);
+            Ok(())
+        }
+
+        fn timing_kind(&self) -> TimingKind {
+            TimingKind::Loose
+        }
+    }
+
+    struct OrderUnit {
+        id: UnitId,
+        timing: OrderTiming,
+    }
+
+    impl Unit for OrderUnit {
+        fn id(&self) -> &UnitId {
+            &self.id
+        }
+
+        fn kind(&self) -> &'static str {
+            "order-mock"
+        }
+
+        fn caps(&self) -> UnitCaps {
+            UnitCaps::TIMED
+        }
+
+        fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
+            Some(&mut self.timing)
+        }
+    }
+
+    fn order_unit(
+        name: &'static str,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Arc<Mutex<Box<dyn Unit>>> {
+        Arc::new(Mutex::new(Box::new(OrderUnit {
+            id: UnitId::new(name),
+            timing: OrderTiming { name, log },
+        }) as Box<dyn Unit>))
+    }
+
+    #[test]
+    fn participants_advance_in_deterministic_insertion_order() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = SyncBus::new("order", 1);
+        bus.add_unit(order_unit("a", Arc::clone(&log)));
+        bus.add_unit(order_unit("b", Arc::clone(&log)));
+        bus.add_unit(order_unit("c", Arc::clone(&log)));
+
+        bus.advance_to(1).expect("advance");
+        assert_eq!(*log.lock().expect("order log"), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn advance_rejects_backwards_time() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = SyncBus::new("monotonic", 1);
+        bus.add_unit(order_unit("a", log));
+        bus.advance_to(10).expect("forward");
+        assert!(bus.advance_to(9).is_err());
+        assert_eq!(bus.current_time_ns(), 10);
+    }
+
+    #[test]
+    fn advance_records_timeline_events() {
+        use crate::time::Timeline;
+        let timeline = Timeline::handle(0);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = SyncBus::new("timeline", 1);
+        bus.set_timeline(Some(Arc::clone(&timeline)));
+        bus.add_unit(order_unit("a", log));
+        bus.advance_to(5).expect("advance 5");
+        bus.advance_to(10).expect("advance 10");
+
+        let timeline = timeline.lock().expect("timeline");
+        assert_eq!(timeline.len(), 2);
+        assert!(timeline.is_monotonic());
+        assert!(timeline
+            .events()
+            .iter()
+            .all(|event| event.kind == "sync.advance"));
+        assert_eq!(timeline.events()[1].time_ns, 10);
     }
 }

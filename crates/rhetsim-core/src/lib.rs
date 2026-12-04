@@ -17,6 +17,7 @@ pub mod network;
 pub mod registry;
 pub mod security;
 pub mod snapshot;
+pub mod time;
 pub mod unit;
 pub mod wake;
 
@@ -33,5 +34,9 @@ pub mod prelude {
     pub use crate::memory_model::{FenceKind, MemoryModel};
     pub use crate::registry::UnitRegistry;
     pub use crate::snapshot::{PlatformSnapshot, UnitSnapshot};
+    pub use crate::time::{
+        ClockDomain, EventId, HostTimeBridge, Timeline, TimelineEvent, TimelineHandle,
+        TimelineSummary, VirtualClock,
+    };
     pub use crate::unit::{BootStep, RealizeCtx, Unit, UnitCaps, UnitId};
 }
