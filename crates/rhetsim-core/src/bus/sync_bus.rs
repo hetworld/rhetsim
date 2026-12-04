@@ -5,7 +5,9 @@
 //! `next_event_ns` 推进虚拟时间。
 
 use crate::backend::timing::TimingKind;
+use crate::checker::{Checker, Violation};
 use crate::error::{OmniError, OmniResult};
+use crate::mem::{MemAccessKind, MemAccessSize};
 use crate::time::{ClockDomain, TimelineHandle};
 use crate::unit::{Unit, UnitId};
 use std::collections::HashMap;
@@ -30,6 +32,7 @@ pub struct SyncBus {
     order: Vec<UnitId>,
     bindings: HashMap<UnitId, Arc<Mutex<Box<dyn Unit>>>>,
     timeline: Option<TimelineHandle>,
+    checker: Option<Arc<dyn Checker>>,
 }
 
 impl SyncBus {
@@ -43,7 +46,19 @@ impl SyncBus {
             order: Vec::new(),
             bindings: HashMap::new(),
             timeline: None,
+            checker: None,
         }
+    }
+
+    /// Attach a checker. Backwards time advances are recorded as
+    /// `timing_backwards` violations (the advance still fails).
+    pub fn set_checker(&mut self, checker: Arc<dyn Checker>) {
+        self.checker = Some(checker);
+    }
+
+    /// The attached checker, if any.
+    pub fn checker(&self) -> Option<&Arc<dyn Checker>> {
+        self.checker.as_ref()
     }
 
     /// Attach a deterministic timeline. Advance events are recorded on it.
@@ -158,10 +173,21 @@ impl SyncBus {
     /// notified in deterministic insertion order.
     pub fn advance_to(&mut self, now_ns: u64) -> OmniResult<()> {
         if now_ns < self.current_time_ns {
-            return Err(OmniError::Internal(format!(
+            let detail = format!(
                 "sync bus '{}': time would move backwards ({} -> {} ns)",
                 self.id, self.current_time_ns, now_ns
-            )));
+            );
+            if let Some(checker) = &self.checker {
+                let _ = checker.report(Violation {
+                    rule: "timing_backwards",
+                    addr: now_ns,
+                    size: MemAccessSize::U64,
+                    kind: MemAccessKind::Write,
+                    initiator: 0,
+                    detail: detail.clone(),
+                });
+            }
+            return Err(OmniError::Internal(detail));
         }
         for unit in self.ordered_bindings() {
             let mut guard = unit.lock().map_err(|_| {
@@ -461,6 +487,20 @@ mod tests {
         bus.advance_to(10).expect("forward");
         assert!(bus.advance_to(9).is_err());
         assert_eq!(bus.current_time_ns(), 10);
+    }
+
+    #[test]
+    fn backwards_time_is_a_checker_violation() {
+        use crate::checker::{CheckerMode, MemChecker};
+        let checker = Arc::new(MemChecker::new(CheckerMode::Warn));
+        let mut bus = SyncBus::new("checked", 1);
+        bus.set_checker(checker.clone());
+        bus.advance_to(10).expect("forward");
+        assert!(bus.advance_to(9).is_err());
+        let violations = checker.violations();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].rule, "timing_backwards");
+        assert_eq!(violations[0].addr, 9);
     }
 
     #[test]

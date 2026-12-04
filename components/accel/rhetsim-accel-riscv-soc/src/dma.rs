@@ -4,7 +4,8 @@
 use crate::msix::queue_msi;
 use crate::regs::*;
 use crate::State;
-use rhetsim_core::mem::{GuestMem, MemTarget};
+use rhetsim_core::checker::{Checker, Violation};
+use rhetsim_core::mem::{GuestMem, MemAccessKind, MemAccessSize, MemTarget};
 use rhetsim_mem_dram::Dram;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -160,6 +161,40 @@ fn fail(regs: &mut DmaRegs, code: u32, err_addr: u64) {
     regs.err_addr = err_addr;
 }
 
+fn dma_size(len: u64) -> MemAccessSize {
+    match len {
+        0..=1 => MemAccessSize::U8,
+        2..=3 => MemAccessSize::U16,
+        4..=7 => MemAccessSize::U32,
+        8..=15 => MemAccessSize::U64,
+        _ => MemAccessSize::U128,
+    }
+}
+
+/// Record a DMA rule violation without changing the status-code contract.
+fn record_dma_violation(
+    state: &State,
+    rule: &'static str,
+    addr: u64,
+    len: u64,
+    op: u32,
+    detail: String,
+) {
+    let kind = if op == DMA_OP_COPY_D2H {
+        MemAccessKind::Write
+    } else {
+        MemAccessKind::Read
+    };
+    state.dma_checker.record(Violation {
+        rule,
+        addr,
+        size: dma_size(len),
+        kind,
+        initiator: state.device_id,
+        detail,
+    });
+}
+
 impl DmaContext {
     pub(crate) fn new(
         state: Arc<Mutex<State>>,
@@ -190,6 +225,19 @@ impl DmaContext {
         self.cv.notify_all();
     }
 
+    fn record_copy_violation(
+        &self,
+        rule: &'static str,
+        addr: u64,
+        len: u32,
+        op: u32,
+        detail: String,
+    ) {
+        if let Ok(state) = self.state.lock() {
+            record_dma_violation(&state, rule, addr, u64::from(len), op, detail);
+        }
+    }
+
     /// Copy between an already-translated host PA and the inner DRAM.
     ///
     /// The caller (the per-VF IOMMU) validated the host IOVA; this helper
@@ -203,12 +251,27 @@ impl DmaContext {
         op: u32,
     ) -> Result<(), u32> {
         let Some(guest) = self.guest.as_ref() else {
+            self.record_copy_violation(
+                "dma_no_guest",
+                0,
+                len,
+                op,
+                "translated DMA without guest memory".into(),
+            );
             return Err(STATUS_ENODEV);
         };
         if len == 0 {
+            self.record_copy_violation("dma_len_zero", host_pa, len, op, "zero-length DMA".into());
             return Err(STATUS_EINVAL);
         }
         if op > DMA_OP_COPY_D2H {
+            self.record_copy_violation(
+                "dma_bad_op",
+                0,
+                len,
+                op,
+                format!("unsupported DMA op {op}"),
+            );
             return Err(STATUS_EOPNOTSUPP);
         }
         let len64 = u64::from(len);
@@ -216,6 +279,13 @@ impl DmaContext {
             .checked_add(len64)
             .is_none_or(|host_end| host_end > self.guest_size)
         {
+            self.record_copy_violation(
+                "dma_host_out_of_bounds",
+                host_pa,
+                len,
+                op,
+                "host range outside guest memory".into(),
+            );
             return Err(STATUS_ERANGE);
         }
         let inner_size = self
@@ -223,11 +293,27 @@ impl DmaContext {
             .lock()
             .map(|state| state.dma.inner_size)
             .unwrap_or(0);
-        let inner_end = inner_addr.checked_add(len64).ok_or(STATUS_ERANGE)?;
+        let Some(inner_end) = inner_addr.checked_add(len64) else {
+            self.record_copy_violation(
+                "dma_range_overflow",
+                inner_addr,
+                len,
+                op,
+                "inner address range overflows".into(),
+            );
+            return Err(STATUS_ERANGE);
+        };
         if inner_addr < DMA_INNER_BASE
             || inner_end > DMA_INNER_BASE + u64::from(inner_size)
             || inner_reserved(inner_addr, len64)
         {
+            self.record_copy_violation(
+                "dma_inner_out_of_bounds",
+                inner_addr,
+                len,
+                op,
+                "inner range outside the DMA window or reserved".into(),
+            );
             return Err(STATUS_ERANGE);
         }
         let inner_off = inner_addr - INNER_DRAM_BASE;
@@ -250,7 +336,16 @@ impl DmaContext {
             };
             match result {
                 Ok(()) => done += n,
-                Err(_) => return Err(STATUS_EIO),
+                Err(err_addr) => {
+                    self.record_copy_violation(
+                        "dma_copy_error",
+                        err_addr,
+                        len,
+                        op,
+                        format!("copy failed at {err_addr:#x} after {done} bytes"),
+                    );
+                    return Err(STATUS_EIO);
+                }
             }
         }
         Ok(())
@@ -272,12 +367,12 @@ impl DmaContext {
         let host_addr = guard.dma.host_addr;
         let inner_addr = guard.dma.inner_addr;
 
-        let failure = if self.guest.is_none() {
-            Some((STATUS_ENODEV, 0))
+        let failure: Option<(&'static str, u32, u64)> = if self.guest.is_none() {
+            Some(("dma_no_guest", STATUS_ENODEV, 0))
         } else if len == 0 {
-            Some((STATUS_EINVAL, host_addr))
+            Some(("dma_len_zero", STATUS_EINVAL, host_addr))
         } else if op > DMA_OP_COPY_D2H {
-            Some((STATUS_EOPNOTSUPP, 0))
+            Some(("dma_bad_op", STATUS_EOPNOTSUPP, 0))
         } else {
             let host_end = host_addr.checked_add(len);
             let inner_end = inner_addr.checked_add(len);
@@ -298,23 +393,31 @@ impl DmaContext {
                 }
                 (Some(host_end), Some(inner_end)) => {
                     if host_end > self.guest_size {
-                        Some((STATUS_ERANGE, host_addr))
+                        Some(("dma_host_out_of_bounds", STATUS_ERANGE, host_addr))
                     } else if !whitelisted(&guard, host_addr, len, required) {
-                        Some((STATUS_ENOREG, host_addr))
+                        Some(("dma_not_whitelisted", STATUS_ENOREG, host_addr))
                     } else if inner_addr < DMA_INNER_BASE
                         || inner_end > DMA_INNER_BASE + u64::from(guard.dma.inner_size)
                         || inner_reserved(inner_addr, len)
                     {
-                        Some((STATUS_ERANGE, inner_addr))
+                        Some(("dma_inner_out_of_bounds", STATUS_ERANGE, inner_addr))
                     } else {
-                        Some((STATUS_ERANGE, 0))
+                        Some(("dma_range_overflow", STATUS_ERANGE, 0))
                     }
                 }
-                _ => Some((STATUS_ERANGE, 0)),
+                _ => Some(("dma_range_overflow", STATUS_ERANGE, 0)),
             }
         };
 
-        if let Some((code, err_addr)) = failure {
+        if let Some((rule, code, err_addr)) = failure {
+            record_dma_violation(
+                &guard,
+                rule,
+                err_addr,
+                len,
+                op,
+                format!("DMA start rejected ({rule})"),
+            );
             fail(&mut guard.dma, code, err_addr);
             drop(guard);
             if irq_en {
@@ -408,6 +511,14 @@ impl DmaContext {
             Err(e) => e.into_inner(),
         };
         if let Some((code, err_addr)) = error {
+            record_dma_violation(
+                &guard,
+                "dma_copy_error",
+                err_addr,
+                u64::from(job.len),
+                job.op,
+                format!("DMA copy failed at {err_addr:#x}"),
+            );
             guard.dma.status = status_value(code);
             guard.dma.xferred = done as u32;
             guard.dma.err_addr = err_addr;

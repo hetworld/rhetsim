@@ -229,6 +229,8 @@ pub(crate) struct State {
     /// Per-VF IOMMU domains and their checker (D2).
     pub(crate) vf_iommu: Iommu,
     pub(crate) vf_checker: Arc<MemChecker>,
+    /// DMA rule violations (checker v1); the DMA still returns status codes.
+    pub(crate) dma_checker: Arc<MemChecker>,
     /// Device id each VF index is currently attached to, if any.
     pub(crate) vf_attached: [Option<u32>; MAX_VFS],
     /// Per-VF virtio-net functions (D3); `None` for generic VFs.
@@ -348,6 +350,7 @@ impl RiscvSocDevice {
         };
         let vf_checker = Arc::new(MemChecker::new(CheckerMode::Warn));
         let checker: Arc<dyn Checker> = Arc::clone(&vf_checker) as Arc<dyn Checker>;
+        let dma_checker = Arc::new(MemChecker::new(CheckerMode::Warn));
         let state = Arc::new(Mutex::new(State {
             config,
             host_doorbell: 0,
@@ -365,6 +368,7 @@ impl RiscvSocDevice {
             mbox_rx: 0,
             vf_iommu: Iommu::with_checker(checker),
             vf_checker,
+            dma_checker,
             vf_attached: [None; MAX_VFS],
             vf_virtio,
         }));
@@ -772,6 +776,14 @@ impl RiscvSocDevice {
     pub fn vf_net_stats(&self, vf: usize) -> Option<BackendStats> {
         let state = self.state.lock().ok()?;
         state.vf_virtio.get(vf)?.as_ref()?.backend_stats()
+    }
+
+    /// DMA rule violations recorded by the endpoint's checker (checker v1).
+    pub fn dma_violations(&self) -> Vec<Violation> {
+        self.state
+            .lock()
+            .map(|state| state.dma_checker.violations())
+            .unwrap_or_default()
     }
 
     /// Device id of an enabled VF (`(bus << 8) | (dev << 3) | fn`).

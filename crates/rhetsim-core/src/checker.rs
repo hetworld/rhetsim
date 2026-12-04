@@ -48,6 +48,35 @@ impl std::fmt::Display for Violation {
     }
 }
 
+/// Violation counts grouped by rule, in deterministic rule-name order.
+///
+/// Evidence gates use this to compare recorded violations against an expected
+/// set without depending on event order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViolationSummary {
+    /// Total recorded violations.
+    pub total: usize,
+    /// Counts per rule, sorted by rule name.
+    pub by_rule: Vec<(String, usize)>,
+}
+
+impl ViolationSummary {
+    /// Group `violations` by rule name.
+    pub fn from_violations(violations: &[Violation]) -> Self {
+        let mut counts = std::collections::BTreeMap::<&'static str, usize>::new();
+        for violation in violations {
+            *counts.entry(violation.rule).or_default() += 1;
+        }
+        Self {
+            total: violations.len(),
+            by_rule: counts
+                .into_iter()
+                .map(|(rule, count)| (rule.to_string(), count))
+                .collect(),
+        }
+    }
+}
+
 /// Memory access checker.
 pub trait Checker: Send + Sync {
     /// Enforcement mode.
@@ -220,5 +249,21 @@ mod tests {
         assert!(bus.checker().is_none());
         bus.read(0x1001, MemAccessSize::U32, 1)
             .expect("unchecked read");
+    }
+
+    #[test]
+    fn summary_groups_rules_in_name_order() {
+        let bus = bus();
+        let checker = Arc::new(MemChecker::new(CheckerMode::Warn));
+        bus.set_checker(checker.clone());
+        let _ = bus.read(0x1001, MemAccessSize::U32, 1); // misaligned
+        let _ = bus.read(0x3000, MemAccessSize::U32, 1); // unmapped
+        let _ = bus.read(0x3004, MemAccessSize::U32, 1); // unmapped
+        let summary = ViolationSummary::from_violations(&checker.violations());
+        assert_eq!(summary.total, 3);
+        assert_eq!(
+            summary.by_rule,
+            vec![("misaligned".to_string(), 1), ("unmapped".to_string(), 2)]
+        );
     }
 }
