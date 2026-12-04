@@ -579,6 +579,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-accel-npu"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "rhetsim-mem-dram",
+]
+
+[[package]]
 name = "rhetsim-accel-riscv-soc"
 version = "0.1.0"
 dependencies = [

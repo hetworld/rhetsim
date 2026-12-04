@@ -1,0 +1,518 @@
+//! NPU functional model — MMIO registers, descriptor queue, INT8 GEMM and
+//! softmax. ABI v0.1: docs/memory/plans/npu-abi.md.
+
+pub mod desc;
+
+use crate::desc::{completion, dtype, opcode, Descriptor, ABI_VERSION, DESCRIPTOR_SIZE, FLAG_RELU};
+use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::error::OmniResult;
+use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
+use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// MMIO register offsets.
+pub const REG_VERSION: u64 = 0x000;
+/// Capability register.
+pub const REG_CAPS: u64 = 0x004;
+/// Control register.
+pub const REG_CONTROL: u64 = 0x008;
+/// Status register.
+pub const REG_STATUS: u64 = 0x00C;
+/// Queue base low word.
+pub const REG_QUEUE_BASE_LO: u64 = 0x010;
+/// Queue base high word.
+pub const REG_QUEUE_BASE_HI: u64 = 0x014;
+/// Queue size in descriptors.
+pub const REG_QUEUE_SIZE: u64 = 0x018;
+/// Queue producer index.
+pub const REG_QUEUE_TAIL: u64 = 0x01C;
+/// Queue consumer index.
+pub const REG_QUEUE_HEAD: u64 = 0x020;
+/// Interrupt status (RW1C).
+pub const REG_IRQ_STATUS: u64 = 0x024;
+/// Interrupt enable.
+pub const REG_IRQ_ENABLE: u64 = 0x028;
+/// Last error code.
+pub const REG_ERROR: u64 = 0x02C;
+/// Doorbell.
+pub const REG_DOORBELL: u64 = 0x030;
+
+/// MMIO window size.
+pub const MMIO_SIZE: u64 = 0x1000;
+
+/// Done interrupt bit.
+pub const IRQ_DONE: u32 = 1 << 0;
+/// Error interrupt bit.
+pub const IRQ_ERROR: u32 = 1 << 1;
+/// Queue-empty interrupt bit.
+pub const IRQ_QUEUE_EMPTY: u32 = 1 << 2;
+
+/// Device idle.
+pub const STATUS_IDLE: u32 = 0;
+/// Device busy.
+pub const STATUS_BUSY: u32 = 1;
+/// Device error.
+pub const STATUS_ERROR: u32 = 2;
+
+const CAPS: u32 = (1 << 0) | (1 << 2) | (64 << 8);
+
+#[derive(Debug, Clone)]
+struct NpuState {
+    control: u32,
+    status: u32,
+    queue_base: u64,
+    queue_size: u32,
+    queue_tail: u32,
+    queue_head: u32,
+    irq_status: u32,
+    irq_enable: u32,
+    error: u32,
+}
+
+impl Default for NpuState {
+    fn default() -> Self {
+        Self {
+            control: 0,
+            status: STATUS_IDLE,
+            queue_base: 0,
+            queue_size: 64,
+            queue_tail: 0,
+            queue_head: 0,
+            irq_status: 0,
+            irq_enable: 0,
+            error: 0,
+        }
+    }
+}
+
+/// Functional NPU model.
+pub struct Npu {
+    id: UnitId,
+    base: u64,
+    bus: Arc<MemBus>,
+    state: RwLock<NpuState>,
+    irq_line: Option<IrqLine>,
+}
+
+impl Npu {
+    /// Create an NPU at `base` with DMA access through `bus`.
+    pub fn new(id: &str, base: u64, bus: Arc<MemBus>) -> Self {
+        Self {
+            id: UnitId::new(id),
+            base,
+            bus,
+            state: RwLock::new(NpuState::default()),
+            irq_line: None,
+        }
+    }
+
+    /// Attach the completion interrupt line.
+    pub fn attach_irq(&mut self, line: IrqLine) {
+        self.irq_line = Some(line);
+    }
+
+    fn process_queue(&self) {
+        let (enabled, queue_base, queue_size, tail, mut head) = {
+            let state = self.state.read().expect("npu state");
+            (
+                state.control & 1 != 0,
+                state.queue_base,
+                state.queue_size,
+                state.queue_tail,
+                state.queue_head,
+            )
+        };
+        if !enabled {
+            return;
+        }
+        if queue_size == 0
+            || !queue_size.is_power_of_two()
+            || !(16..=256).contains(&queue_size)
+            || queue_base % DESCRIPTOR_SIZE as u64 != 0
+        {
+            self.finish_with_error(completion::QUEUE_ERROR);
+            return;
+        }
+
+        let pending = tail.wrapping_sub(head);
+        if u64::from(pending) > u64::from(queue_size) {
+            self.finish_with_error(completion::QUEUE_ERROR);
+            return;
+        }
+        if pending == 0 {
+            let raise = {
+                let mut state = self.state.write().expect("npu state");
+                state.irq_status |= IRQ_QUEUE_EMPTY;
+                state.irq_status & state.irq_enable != 0
+            };
+            if raise {
+                if let Some(line) = &self.irq_line {
+                    let _ = line.raise();
+                }
+            }
+            return;
+        }
+
+        {
+            let mut state = self.state.write().expect("npu state");
+            state.status = STATUS_BUSY;
+            state.error = 0;
+            state.irq_status = 0;
+        }
+
+        let mut error = None;
+        for _ in 0..pending {
+            let index = head % queue_size;
+            let desc_addr = queue_base + u64::from(index) * DESCRIPTOR_SIZE as u64;
+            let mut bytes = [0u8; DESCRIPTOR_SIZE];
+            match self.read_bytes(desc_addr, DESCRIPTOR_SIZE as u64) {
+                Ok(data) => bytes.copy_from_slice(&data),
+                Err(code) => {
+                    if error.is_none() {
+                        error = Some(code);
+                    }
+                    head = head.wrapping_add(1);
+                    continue;
+                }
+            }
+
+            let descriptor = Descriptor::decode(&bytes).unwrap_or_default();
+            let status = self.execute(&descriptor);
+            if status != completion::DONE && error.is_none() {
+                error = Some(status);
+            }
+            if let Err(code) = self.write_u32(desc_addr + 0x3C, status) {
+                if error.is_none() {
+                    error = Some(code);
+                }
+            }
+            head = head.wrapping_add(1);
+        }
+
+        let raise = {
+            let mut state = self.state.write().expect("npu state");
+            state.queue_head = head;
+            if let Some(code) = error {
+                state.error = code;
+                state.status = STATUS_ERROR;
+                state.irq_status |= IRQ_ERROR;
+            } else {
+                state.status = STATUS_IDLE;
+            }
+            state.irq_status |= IRQ_DONE;
+            state.irq_status & state.irq_enable != 0
+        };
+        if let Some(line) = &self.irq_line {
+            if raise {
+                let _ = line.raise();
+            }
+        }
+    }
+
+    fn finish_with_error(&self, code: u32) {
+        let raise = {
+            let mut state = self.state.write().expect("npu state");
+            state.error = code;
+            state.status = STATUS_ERROR;
+            state.irq_status |= IRQ_ERROR;
+            state.irq_status & state.irq_enable != 0
+        };
+        if raise {
+            if let Some(line) = &self.irq_line {
+                let _ = line.raise();
+            }
+        }
+    }
+
+    fn execute(&self, descriptor: &Descriptor) -> u32 {
+        match descriptor.opcode {
+            opcode::NOP | opcode::SYNC => completion::DONE,
+            opcode::GEMM_INT8 => self.execute_gemm_int8(descriptor),
+            opcode::SOFTMAX => self.execute_softmax(descriptor),
+            _ => completion::INVALID_OPCODE,
+        }
+    }
+
+    fn execute_gemm_int8(&self, descriptor: &Descriptor) -> u32 {
+        if descriptor.dtype != dtype::INT8
+            || descriptor.flags & !FLAG_RELU != 0
+            || descriptor.scale != 0
+        {
+            return completion::INVALID_OPCODE;
+        }
+
+        let m = u64::from(descriptor.m);
+        let n = u64::from(descriptor.n);
+        let k = u64::from(descriptor.k);
+        if m == 0 || n == 0 || k == 0 {
+            return completion::OUT_OF_RANGE;
+        }
+        let Some(a_len) = m.checked_mul(k) else {
+            return completion::OUT_OF_RANGE;
+        };
+        let Some(b_len) = k.checked_mul(n) else {
+            return completion::OUT_OF_RANGE;
+        };
+        let Some(c_len) = m.checked_mul(n).and_then(|value| value.checked_mul(4)) else {
+            return completion::OUT_OF_RANGE;
+        };
+        if descriptor.input_len < a_len.saturating_add(b_len) || descriptor.output_len < c_len {
+            return completion::OUT_OF_RANGE;
+        }
+        let Some(total_len) = a_len.checked_add(b_len) else {
+            return completion::OUT_OF_RANGE;
+        };
+        let Ok(total_len) = usize::try_from(total_len) else {
+            return completion::OUT_OF_RANGE;
+        };
+        let Ok(m_usize) = usize::try_from(m) else {
+            return completion::OUT_OF_RANGE;
+        };
+        let Ok(n_usize) = usize::try_from(n) else {
+            return completion::OUT_OF_RANGE;
+        };
+        let Ok(k_usize) = usize::try_from(k) else {
+            return completion::OUT_OF_RANGE;
+        };
+
+        let data = match self.read_bytes(descriptor.input_addr, total_len as u64) {
+            Ok(data) => data,
+            Err(code) => return code,
+        };
+        let (a, b) = data.split_at(a_len as usize);
+
+        let mut output = Vec::with_capacity(m_usize * n_usize);
+        for i in 0..m_usize {
+            for j in 0..n_usize {
+                let mut acc = 0i32;
+                for kk in 0..k_usize {
+                    let av = a[i * k_usize + kk] as i8 as i32;
+                    let bv = b[kk * n_usize + j] as i8 as i32;
+                    acc = acc.saturating_add(av.saturating_mul(bv));
+                }
+                if descriptor.flags & FLAG_RELU != 0 {
+                    acc = acc.max(0);
+                }
+                output.push(acc as u32);
+            }
+        }
+
+        for (index, value) in output.iter().enumerate() {
+            if let Err(code) = self.write_u32(descriptor.output_addr + index as u64 * 4, *value) {
+                return code;
+            }
+        }
+        completion::DONE
+    }
+
+    fn execute_softmax(&self, descriptor: &Descriptor) -> u32 {
+        if descriptor.dtype != dtype::FP32 || descriptor.flags != 0 || descriptor.scale != 0 {
+            return completion::INVALID_OPCODE;
+        }
+        let n = descriptor.n as usize;
+        if n == 0 {
+            return completion::OUT_OF_RANGE;
+        }
+        let bytes = match u64::try_from(n).ok().and_then(|n| n.checked_mul(4)) {
+            Some(bytes) => bytes,
+            None => return completion::OUT_OF_RANGE,
+        };
+        if descriptor.input_len < bytes || descriptor.output_len < bytes {
+            return completion::OUT_OF_RANGE;
+        }
+        let data = match self.read_bytes(descriptor.input_addr, bytes) {
+            Ok(data) => data,
+            Err(code) => return code,
+        };
+        let mut values = Vec::with_capacity(n);
+        for chunk in data.as_chunks::<4>().0 {
+            values.push(f32::from_le_bytes(*chunk));
+        }
+        let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = values.iter().map(|value| (value - max).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for (index, value) in exps.iter().enumerate() {
+            let normalized = value / sum;
+            if let Err(code) = self.write_u32(
+                descriptor.output_addr + index as u64 * 4,
+                normalized.to_bits(),
+            ) {
+                return code;
+            }
+        }
+        completion::DONE
+    }
+
+    fn read_bytes(&self, addr: u64, len: u64) -> Result<Vec<u8>, u32> {
+        let Ok(len) = usize::try_from(len) else {
+            return Err(completion::OUT_OF_RANGE);
+        };
+        let mut data = Vec::with_capacity(len);
+        for offset in 0..len {
+            match self.bus.read(addr + offset as u64, MemAccessSize::U8, 0) {
+                Ok(value) => data.push(value as u8),
+                Err(_) => return Err(completion::BAD_ADDRESS),
+            }
+        }
+        Ok(data)
+    }
+
+    fn write_u32(&self, addr: u64, value: u32) -> Result<(), u32> {
+        self.bus
+            .write(addr, MemAccessSize::U32, u64::from(value), 0)
+            .map_err(|_| completion::BAD_ADDRESS)
+    }
+}
+
+impl Unit for Npu {
+    fn id(&self) -> &UnitId {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "rhetsim-accel-npu"
+    }
+
+    fn caps(&self) -> UnitCaps {
+        UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
+    }
+
+    fn as_mem_target(&self) -> Option<&dyn MemTarget> {
+        Some(self)
+    }
+
+    fn irq_source_descs(&self) -> &[IrqSourceDesc] {
+        static DESCS: OnceLock<Vec<IrqSourceDesc>> = OnceLock::new();
+        DESCS.get_or_init(|| {
+            vec![IrqSourceDesc {
+                name: "irq".to_string(),
+                kind: IrqKind::LevelSensitive,
+            }]
+        })
+    }
+
+    fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
+        if self.irq_line.is_none() {
+            if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {
+                self.irq_line = Some(line);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> OmniResult<()> {
+        let queue_size = self.state.read().expect("npu state").queue_size;
+        *self.state.write().expect("npu state") = NpuState {
+            queue_size,
+            ..NpuState::default()
+        };
+        if let Some(line) = &self.irq_line {
+            let _ = line.lower();
+        }
+        Ok(())
+    }
+}
+
+impl MemTarget for Npu {
+    fn target_id(&self) -> u32 {
+        0
+    }
+
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    fn size(&self) -> u64 {
+        MMIO_SIZE
+    }
+
+    fn read(&self, offset: u64, _size: MemAccessSize) -> OmniResult<u64> {
+        let state = self.state.read().expect("npu state");
+        let value = match offset {
+            REG_VERSION => ABI_VERSION,
+            REG_CAPS => CAPS,
+            REG_CONTROL => state.control,
+            REG_STATUS => state.status,
+            REG_QUEUE_BASE_LO => state.queue_base as u32,
+            REG_QUEUE_BASE_HI => (state.queue_base >> 32) as u32,
+            REG_QUEUE_SIZE => state.queue_size,
+            REG_QUEUE_TAIL => state.queue_tail,
+            REG_QUEUE_HEAD => state.queue_head,
+            REG_IRQ_STATUS => state.irq_status,
+            REG_IRQ_ENABLE => state.irq_enable,
+            REG_ERROR => state.error,
+            _ => 0,
+        };
+        Ok(u64::from(value))
+    }
+
+    fn write(&self, offset: u64, _size: MemAccessSize, val: u64) -> OmniResult<()> {
+        let mut trigger = false;
+        let mut irq_action = 0i8;
+        let mut reset = false;
+        {
+            let mut state = self.state.write().expect("npu state");
+            let value = val as u32;
+            match offset {
+                REG_CONTROL => {
+                    state.control = value;
+                    if value & 2 != 0 {
+                        let queue_size = state.queue_size;
+                        *state = NpuState {
+                            queue_size,
+                            ..NpuState::default()
+                        };
+                        reset = true;
+                    }
+                }
+                REG_QUEUE_BASE_LO => {
+                    state.queue_base = (state.queue_base & !0xFFFF_FFFF) | u64::from(value);
+                }
+                REG_QUEUE_BASE_HI => {
+                    state.queue_base = (state.queue_base & 0xFFFF_FFFF) | (u64::from(value) << 32);
+                }
+                REG_QUEUE_SIZE => {
+                    if value.is_power_of_two() && (16..=256).contains(&value) {
+                        state.queue_size = value;
+                    } else {
+                        state.error = completion::QUEUE_ERROR;
+                        state.status = STATUS_ERROR;
+                    }
+                }
+                REG_QUEUE_TAIL => {
+                    state.queue_tail = value;
+                }
+                REG_IRQ_STATUS => {
+                    state.irq_status &= !value;
+                    irq_action = if state.irq_status == 0 { -1 } else { 1 };
+                }
+                REG_IRQ_ENABLE => {
+                    state.irq_enable = value;
+                }
+                REG_DOORBELL => {
+                    trigger = value & 1 != 0;
+                }
+                _ => {}
+            }
+        }
+
+        if reset {
+            if let Some(line) = &self.irq_line {
+                let _ = line.lower();
+            }
+        }
+        if trigger {
+            self.process_queue();
+        } else if irq_action != 0 {
+            if let Some(line) = &self.irq_line {
+                if irq_action > 0 {
+                    let _ = line.raise();
+                } else {
+                    let _ = line.lower();
+                }
+            }
+        }
+        Ok(())
+    }
+}
