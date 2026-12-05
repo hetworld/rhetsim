@@ -10,6 +10,8 @@
 //! model exposes plain MMIO at `0x8040_0000` with the register file starting
 //! at `0xF0`.
 
+pub mod isa;
+
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace;
 use rhetsim_core::error::OmniResult;
