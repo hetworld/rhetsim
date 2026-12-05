@@ -1,7 +1,7 @@
 //! RISC-V CSR file — M-mode and S-mode
 
 use crate::pmp;
-use crate::profile::RiscvCpuType;
+use crate::profile::{IsaExtensions, RiscvCpuType};
 
 // ── CSR addresses ─────────────────────────────────────────────
 
@@ -216,6 +216,9 @@ pub struct CsrFile {
     pub mhpmcounter: [u64; 32],
     /// `misa` derived from the CPU profile's implemented extensions.
     pub misa: u64,
+    /// True when the CPU profile implements the vector extension; controls
+    /// `mstatus.VS` WARL and the vector instruction/CSR gate.
+    pub has_vector: bool,
     pub mvendorid: u64,
     pub marchid: u64,
     pub mimpid: u64,
@@ -269,6 +272,7 @@ impl CsrFile {
             mhpmevent: [0; 32],
             mhpmcounter: [0; 32],
             misa: profile.misa(),
+            has_vector: profile.implemented.contains(IsaExtensions::V),
             mvendorid: profile.mvendorid,
             marchid: profile.marchid,
             mimpid: profile.mimpid,
@@ -365,7 +369,17 @@ impl CsrFile {
             FFLAGS => self.fcsr = (self.fcsr & !0x1F) | (val as u32 & 0x1F),
             FRM => self.fcsr = (self.fcsr & !(0x7 << 5)) | ((val as u32 & 0x7) << 5),
             FCSR => self.fcsr = val as u32 & 0xFF,
-            MSTATUS => self.mstatus = (self.mstatus & !MSTATUS_WRITABLE) | (val & MSTATUS_WRITABLE),
+            MSTATUS => {
+                let val = if self.has_vector {
+                    val
+                } else {
+                    val & !MSTATUS_VS_MASK
+                };
+                self.mstatus = (self.mstatus & !MSTATUS_WRITABLE) | (val & MSTATUS_WRITABLE);
+                if !self.has_vector {
+                    self.mstatus &= !MSTATUS_VS_MASK;
+                }
+            }
             MEDELEG => self.medeleg = val,
             MIDELEG => self.mideleg = val,
             MIE => self.mie = val & MIE_ALL,
@@ -402,7 +416,17 @@ impl CsrFile {
             }
             MSECCFGH => {}
             PMPCFG1 | PMPCFG3 => {}
-            SSTATUS => self.mstatus = (self.mstatus & !SSTATUS_WRITABLE) | (val & SSTATUS_WRITABLE),
+            SSTATUS => {
+                let val = if self.has_vector {
+                    val
+                } else {
+                    val & !MSTATUS_VS_MASK
+                };
+                self.mstatus = (self.mstatus & !SSTATUS_WRITABLE) | (val & SSTATUS_WRITABLE);
+                if !self.has_vector {
+                    self.mstatus &= !MSTATUS_VS_MASK;
+                }
+            }
             SIE => self.mie = (self.mie & !SIE_MASK) | (val & SIE_MASK),
             STVEC => self.stvec = val,
             SCOUNTEREN => self.scounteren = val & 0x7,
@@ -424,6 +448,11 @@ impl CsrFile {
             MISA | MVENDORID | MARCHID | MIMPID | MHARTID | SCOUNTOVF => {}
             _ => {}
         }
+    }
+
+    /// True when the CPU profile implements the vector extension.
+    pub fn vector_present(&self) -> bool {
+        self.has_vector
     }
 
     pub fn reset(&mut self) {

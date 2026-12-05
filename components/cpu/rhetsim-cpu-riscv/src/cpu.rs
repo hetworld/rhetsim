@@ -1254,10 +1254,11 @@ impl RiscvCpu {
         self.take_trap(2, raw as u64);
     }
 
-    /// Vector instructions are illegal while `mstatus.VS` is Off. The kernel
-    /// sets VS to Initial and retries after seeing the trap.
+    /// Vector instructions are illegal unless the CPU profile implements V
+    /// and `mstatus.VS` is On. The kernel sets VS to Initial and retries
+    /// after seeing the trap.
     fn require_vector(&mut self) -> bool {
-        if self.csr.mstatus & csr::MSTATUS_VS_MASK == 0 {
+        if !self.cpu_type.has_vector() || self.csr.mstatus & csr::MSTATUS_VS_MASK == 0 {
             self.illegal_insn();
             false
         } else {
@@ -3120,9 +3121,12 @@ impl RiscvCpu {
                     self.illegal_insn();
                     return;
                 }
-                // Vector CSRs are inaccessible while mstatus.VS is Off; the
-                // RT-Smart handler enables VS and retries the access.
-                if csr::is_vector_csr(csr) && self.csr.mstatus & csr::MSTATUS_VS_MASK == 0 {
+                // Vector CSRs are inaccessible without an implemented V
+                // extension, or while mstatus.VS is Off; the RT-Smart handler
+                // enables VS and retries the access.
+                if csr::is_vector_csr(csr)
+                    && (!self.csr.vector_present() || self.csr.mstatus & csr::MSTATUS_VS_MASK == 0)
+                {
                     self.illegal_insn();
                     return;
                 }
@@ -3773,11 +3777,21 @@ mod tests {
     use super::*;
 
     fn cpu_with(insns: &[u32]) -> RiscvCpu {
-        let mut cpu = RiscvCpu::new("test", 4096, 0x8000_0000);
+        cpu_with_type(insns, RiscvCpuType::default())
+    }
+
+    fn cpu_with_type(insns: &[u32], cpu_type: RiscvCpuType) -> RiscvCpu {
+        let mut cpu = RiscvCpu::new_with_type("test", 4096, 0x8000_0000, cpu_type);
         for (i, insn) in insns.iter().enumerate() {
             cpu.load_binary(&insn.to_le_bytes(), (i * 4) as u64);
         }
         cpu
+    }
+
+    /// Vector tests run on the C908-with-V profile; the execution gate
+    /// rejects vector instructions on profiles without V.
+    fn vector_cpu(insns: &[u32]) -> RiscvCpu {
+        cpu_with_type(insns, RiscvCpuType::THeadC908V)
     }
 
     fn fp_op(funct7: u32, funct3: u32, rd: u32, rs1: u32, rs2: u32) -> u32 {
@@ -5105,7 +5119,7 @@ mod tests {
 
     #[test]
     fn test_vector_vsetvli_vmv_vse8() {
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x00000097, // auipc x1, 0
             0x10008093, // addi x1, x1, 0x100
             0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
@@ -5123,7 +5137,7 @@ mod tests {
 
     #[test]
     fn test_vector_load_add_store() {
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x00000097, // auipc x1, 0
             0x20008093, // addi x1, x1, 0x200
             0x00000117, // auipc x2, 0 (pc = base + 8)
@@ -5148,7 +5162,7 @@ mod tests {
 
     #[test]
     fn test_vector_mask_logic_and_reductions() {
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
             0x5e03b0d7, // vmv.v.i v1, 7
             0x66103157, // vmsne.vi v2, v1, 0  -> all ones
@@ -5172,7 +5186,7 @@ mod tests {
         // OPMVV integer multiply and reduction (used by the nncase K230 CPU
         // kernels): vmul.vv multiplies element-wise; vredsum.vs writes
         // vd[0] = vs1[0] + sum(vs2[0..vl]).
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x00000097, // auipc x1, 0
             0x20008093, // addi x1, x1, 0x200
             0x00000117, // auipc x2, 0
@@ -5200,7 +5214,7 @@ mod tests {
     #[test]
     fn test_vector_vid() {
         // vid.v v1 with e8/m1 stores the element index 0..15.
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x00000097, // auipc x1, 0
             0x20008093, // addi x1, x1, 0x200
             0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
@@ -5218,7 +5232,7 @@ mod tests {
     #[test]
     fn test_vector_vmv1r() {
         // vid.v v1; vmv1r.v v2, v1; store v2 -> 0..15.
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x00000097, // auipc x1, 0
             0x20008093, // addi x1, x1, 0x200
             0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
@@ -5239,7 +5253,7 @@ mod tests {
         // The libstdc++ locale widen table: e64 vid, then an mf2 vncvt to
         // e32.  vl for e32/mf2 is 2, so two 64-bit elements narrow to two
         // 32-bit elements.
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x00000097, // auipc x1, 0
             0x20008093, // addi x1, x1, 0x200
             0x05807757, // vsetvli a4, zero, e64, m1, ta
@@ -5262,7 +5276,7 @@ mod tests {
     fn test_vector_segment_load_store() {
         // Load two interleaved byte fields with vlseg2e8.v, scatter the fields
         // with vse8.v, and store them back interleaved with vsseg2e8.v.
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x00000097, // auipc x1, 0
             0x30008093, // addi x1, x1, 0x300
             0x00000117, // auipc x2, 0
@@ -5290,7 +5304,7 @@ mod tests {
 
     #[test]
     fn test_vector_vsetvl_forms() {
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
             0x00800593, // addi a1, zero, 8
             0x05000613, // addi a2, zero, 0x50 (e32, m1, ta, mu)
@@ -5309,7 +5323,7 @@ mod tests {
 
     #[test]
     fn test_vector_illegal_while_vs_off() {
-        let mut cpu = cpu_with(&[
+        let mut cpu = vector_cpu(&[
             0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
         ]);
         cpu.csr_mut().mtvec = 0x8000_0100;
@@ -5318,5 +5332,52 @@ mod tests {
         assert_eq!(cpu.csr().mtval, 0x040072d7);
         assert_eq!(cpu.csr().mepc, 0x8000_0000);
         assert_eq!(cpu.pc(), 0x8000_0100);
+    }
+
+    #[test]
+    fn test_vector_requires_v_profile() {
+        // A non-V profile traps even when VS is forced on.
+        for raw in [
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x023100d7, // vadd.vv v1, v2, v3
+        ] {
+            let mut cpu = cpu_with(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.exec(1).unwrap();
+            assert_eq!(cpu.csr().mcause, 2, "{raw:08x}");
+            assert_eq!(cpu.csr().mtval, u64::from(raw), "{raw:08x}");
+        }
+    }
+
+    #[test]
+    fn test_vector_csr_requires_v_profile() {
+        let mut cpu = cpu_with(&[
+            0xc20022f3, // csrr t0, vl
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, 0xc20022f3);
+    }
+
+    #[test]
+    fn test_non_vector_profile_ignores_vs_writes() {
+        let mut cpu = cpu_with(&[]);
+        assert_eq!(cpu.csr().misa & (1 << 21), 0);
+        cpu.csr_mut().write(csr::MSTATUS, csr::MSTATUS_VS_INITIAL);
+        assert_eq!(cpu.csr().mstatus & csr::MSTATUS_VS_MASK, 0);
+        cpu.csr_mut().write(csr::SSTATUS, csr::MSTATUS_VS_INITIAL);
+        assert_eq!(cpu.csr().mstatus & csr::MSTATUS_VS_MASK, 0);
+    }
+
+    #[test]
+    fn test_vector_profile_accepts_vs_writes() {
+        let mut cpu = vector_cpu(&[]);
+        assert_ne!(cpu.csr().misa & (1 << 21), 0);
+        cpu.csr_mut().write(csr::MSTATUS, csr::MSTATUS_VS_INITIAL);
+        assert_eq!(
+            cpu.csr().mstatus & csr::MSTATUS_VS_MASK,
+            csr::MSTATUS_VS_INITIAL
+        );
     }
 }
