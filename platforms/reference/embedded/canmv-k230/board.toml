@@ -1,0 +1,40 @@
+# Board layer: CanMV-K230 DRAM and board-side devices.
+# K230 DRAM starts at 0x0 (SDK CONFIG_MEM_TOTAL_SIZE=0x20000000).
+# UART0 is the small-core (Linux) console; UART3 is the big-core console.
+name = "canmv-k230"
+soc = "soc/k230.toml"
+
+[[units]]
+id   = "dram0"
+kind = "rhetsim-mem-dram"
+[units.config]
+size_mb = 512
+base    = 0x0
+
+[[units]]
+id   = "uart0"
+kind = "rhetsim-io-uart"
+
+[[units]]
+id   = "uart3"
+kind = "rhetsim-io-uart"
+
+[[buses]]
+kind       = "mem"
+id         = "sys-bus"
+initiators = []
+
+[[buses.targets]]
+unit = "dram0"
+base = 0x0
+size = 0x20000000
+
+[[buses.targets]]
+unit = "uart0"
+base = 0x91400000
+size = 0x1000
+
+[[buses.targets]]
+unit = "uart3"
+base = 0x91403000
+size = 0x1000

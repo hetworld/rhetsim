@@ -1,0 +1,12 @@
+# CanMV-K230 machine layer: selects the board and owns the boot description.
+# The board contains the K230 SoC; firmware, kernel, DTB and initrd are loaded
+# at the K230 memory-map addresses (K230 DRAM starts at 0x0).
+name = "canmv-k230"
+board = "board.toml"
+
+[boot]
+dtb = "soc/k230.dtb"
+firmware_addr = 0x08000000
+kernel_addr = 0x08200000
+dtb_addr = 0x0a000000
+initrd_addr = 0x0a100000

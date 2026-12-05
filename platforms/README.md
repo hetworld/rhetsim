@@ -16,6 +16,11 @@ reference/
 │   │   ├── board.toml
 │   │   └── soc/
 │   │       └── riscv-virt.{toml,dts,dtb}
+│   ├── canmv-k230/            # K230 CanMV board (K1: Linux on CPU0)
+│   │   ├── machine.toml
+│   │   ├── board.toml
+│   │   └── soc/
+│   │       └── k230.{toml,dts,dtb}
 │   ├── k230/
 │   │   ├── machine.toml
 │   │   ├── board.toml
@@ -49,10 +54,12 @@ The semantic hierarchy is **machine ⊃ board ⊃ soc**:
 - `soc/<profile>.toml` is the chip: CPUs, interrupt controllers and the chip
   address map. The adjacent `.dts`/`.dtb` describe the same SoC profile.
 
-`riscv-virt`, `k230` and `visionfive2` are machine names; `riscv-virt`,
-`c908-full` and `u74` are the SoC profiles they contain. The k230 and
-visionfive2 profiles reuse the reference virt device map until vendor board
-devices are modelled. A machine may contain
+`riscv-virt`, `k230`, `canmv-k230` and `visionfive2` are machine names;
+`riscv-virt`, `c908-full`, `k230` and `u74` are the SoC profiles they contain.
+`canmv-k230` is the K230 CanMV board with the real K230 map (DRAM at 0x0,
+PLIC/CLINT above 4 GiB, UART0/UART3); K1 boots Linux on CPU0. The `k230`
+placeholder and visionfive2 profiles reuse the reference virt device map
+until vendor board devices are modelled. A machine may contain
 multiple SoC profile files under `soc/`, but the reference boards are
 deliberately **per machine**, not shared: an embedded board is designed around
 its SoC, and a generic "socket" board hides real differences. Reusing a board

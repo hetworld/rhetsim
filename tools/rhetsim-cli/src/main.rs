@@ -1340,6 +1340,10 @@ pub(crate) fn boot_riscv_linux(
 
     let uart = Arc::new(rhetsim_io_uart::Uart::new("uart0"));
     let uart_base = find_target_base(manifest, "uart0").unwrap_or(0x1000_0000);
+    // Manifest boots may place UART0 on a non-QEMU PLIC source (the K230 uses
+    // source 16). Use the manifest's IRQ connection and fall back to the QEMU
+    // virt source 10 only when the topology does not declare one.
+    let uart_irq = find_irq_number(manifest, "uart0").unwrap_or(UART_PLIC_IRQ);
 
     // Guest console: a data path, separate from simulator logs. In batch mode
     // stream UART bytes as they are produced (stdout or --uart-log file);
@@ -1700,11 +1704,12 @@ pub(crate) fn boot_riscv_linux(
             npu.set_bus(Arc::clone(&bus));
         }
 
-        // UART IRQ 10 is a PLIC source; per hart, PLIC context 2*hart is the
-        // M-mode output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
+        // The UART IRQ comes from the manifest (QEMU virt uses source 10; the
+        // K230 uses source 16). Per hart, PLIC context 2*hart is the M-mode
+        // output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
         uart.set_irq_line(IrqLine::new(
             plic.clone() as Arc<dyn IrqSink>,
-            UART_PLIC_IRQ,
+            uart_irq,
         ));
 
         let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);

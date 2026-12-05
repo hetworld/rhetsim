@@ -1,0 +1,143 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "rhetsim,canmv-k230";
+	model = "rhetsim,canmv-k230";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart3;
+	};
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio,0x91400000 console=ttyS0 maxcpus=1 rodata=off printk.time=1";
+		stdout-path = "/soc/serial@91400000";
+		linux,initrd-start = <0x0 0x0>;
+		linux,initrd-end = <0x0 0x0>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <10000000>;
+
+		cpu@0 {
+			device_type = "cpu";
+			reg = <0>;
+			status = "okay";
+			compatible = "riscv";
+			riscv,isa = "rv64imac";
+			mmu-type = "riscv,sv39";
+
+			cpu0_intc: interrupt-controller {
+				#address-cells = <0>;
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
+
+		cpu@1 {
+			device_type = "cpu";
+			reg = <1>;
+			status = "okay";
+			compatible = "riscv";
+			riscv,isa = "rv64imac";
+			mmu-type = "riscv,sv39";
+
+			cpu1_intc: interrupt-controller {
+				#address-cells = <0>;
+				#interrupt-cells = <1>;
+				interrupt-controller;
+				compatible = "riscv,cpu-intc";
+			};
+		};
+	};
+
+	/* Official K230 Linux window: OpenSBI lives at 0x0800_0000, the kernel
+	 * at 0x0820_0000, and the RT-Smart/MMZ regions below/above this window
+	 * belong to the big core. The vendor little-core OpenSBI keeps the
+	 * firmware outside the Linux memory node.
+	 */
+	memory@8200000 {
+		device_type = "memory";
+		reg = <0x0 0x08200000 0x0 0x07E00000>;
+	};
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		compatible = "simple-bus";
+		ranges;
+
+		clint@f04000000 {
+			compatible = "riscv,clint0";
+			reg = <0xf 0x04000000 0x0 0x04000000>;
+			interrupts-extended = <&cpu0_intc 3 &cpu0_intc 7
+					       &cpu1_intc 3 &cpu1_intc 7>;
+		};
+
+		plic: interrupt-controller@f00000000 {
+			compatible = "riscv,plic0";
+			reg = <0xf 0x00000000 0x0 0x04000000>;
+			interrupt-controller;
+			#address-cells = <0>;
+			#interrupt-cells = <1>;
+			riscv,ndev = <208>;
+			riscv,max-priority = <7>;
+			/* One M-mode and one S-mode context per hart. */
+			interrupts-extended = <&cpu0_intc 11 &cpu0_intc 9
+					       &cpu1_intc 11 &cpu1_intc 9>;
+		};
+
+		/* K230 UART0 (small core) and UART3 (big core). The simulator
+		 * models a 16550-compatible register window at these addresses;
+		 * the PLIC source IDs are 16 and 19 (TRM bit + 16).
+		 */
+		uart0: serial@91400000 {
+			compatible = "ns16550a";
+			reg = <0x0 0x91400000 0x0 0x1000>;
+			clock-frequency = <3686400>;
+			interrupt-parent = <&plic>;
+			interrupts = <16>;
+			reg-shift = <0>;
+			reg-io-width = <1>;
+			status = "okay";
+		};
+
+		uart3: serial@91403000 {
+			compatible = "ns16550a";
+			reg = <0x0 0x91403000 0x0 0x1000>;
+			clock-frequency = <3686400>;
+			interrupt-parent = <&plic>;
+			interrupts = <19>;
+			reg-shift = <0>;
+			reg-io-width = <1>;
+			status = "okay";
+		};
+	};
+
+	/* QEMU virt-compatible test finisher used for poweroff/reboot. It sits
+	 * below the Linux memory window, so it does not overlap Linux RAM.
+	 */
+	test: test@100000 {
+		compatible = "sifive,test1", "sifive,test0", "syscon";
+		reg = <0x0 0x100000 0x0 0x1000>;
+	};
+
+	poweroff {
+		compatible = "syscon-poweroff";
+		regmap = <&test>;
+		offset = <0x0>;
+		value = <0x5555>;
+	};
+
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&test>;
+		offset = <0x0>;
+		value = <0x7777>;
+	};
+};
