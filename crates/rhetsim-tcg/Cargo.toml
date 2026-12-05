@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+rhetsim-riscv-isa = { workspace = true }
 cranelift-codegen = "0.138"
 cranelift-frontend = "0.138"
 cranelift-module = "0.138"

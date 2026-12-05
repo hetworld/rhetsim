@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rhetsim-cpu-riscv = { path = "../../components/cpu/rhetsim-cpu-riscv" }
+rhetsim-riscv-isa = { workspace = true }
 rhetsim-fdt       = { workspace = true }
 rhetsim-manifest  = { workspace = true }
 serde_json        = { workspace = true }

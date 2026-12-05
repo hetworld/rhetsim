@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rhetsim-core",
     "crates/rhetsim-fdt",
+    "crates/rhetsim-riscv-isa",
     "crates/rhetsim-manifest",
     "crates/rhetsim-dtb",
     "crates/rhetsim-runtime",
@@ -44,6 +45,7 @@ members = [
 [workspace.dependencies]
 rhetsim-core     = { path = "crates/rhetsim-core" }
 rhetsim-fdt      = { path = "crates/rhetsim-fdt" }
+rhetsim-riscv-isa = { path = "crates/rhetsim-riscv-isa" }
 rhetsim-manifest = { path = "crates/rhetsim-manifest" }
 rhetsim-dtb      = { path = "crates/rhetsim-dtb" }
 rhetsim-runtime  = { path = "crates/rhetsim-runtime" }

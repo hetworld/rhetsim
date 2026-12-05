@@ -758,9 +758,9 @@ dependencies = [
 name = "rhetsim-dtb"
 version = "0.1.0"
 dependencies = [
- "rhetsim-cpu-riscv",
  "rhetsim-fdt",
  "rhetsim-manifest",
+ "rhetsim-riscv-isa",
  "serde_json",
  "thiserror",
 ]
@@ -878,6 +878,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-riscv-isa"
+version = "0.1.0"
+
+[[package]]
 name = "rhetsim-runtime"
 version = "0.1.0"
 dependencies = [
@@ -916,6 +920,7 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-jit",
  "cranelift-module",
+ "rhetsim-riscv-isa",
 ]
 
 [[package]]
