@@ -419,8 +419,7 @@ impl RiscvCpuType {
             || value.eq_ignore_ascii_case("c908-full")
         {
             Ok(Self::THeadC908Full)
-        } else if value.eq_ignore_ascii_case("thead-c908-v")
-            || value.eq_ignore_ascii_case("c908-v")
+        } else if value.eq_ignore_ascii_case("thead-c908-v") || value.eq_ignore_ascii_case("c908-v")
         {
             Ok(Self::THeadC908V)
         } else if value.eq_ignore_ascii_case("thead-c908")
