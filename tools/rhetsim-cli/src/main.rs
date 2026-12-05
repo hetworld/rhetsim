@@ -158,6 +158,14 @@ fn print_usage() {
     eprintln!("  --pci-virtio-blk <disk>  Attach a virtio-pci disk, repeatable (raw/qcow2)");
     eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
     eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
+    eprintln!("  --aux-uart-log <path>  Write a second UART's output to a file (batch mode)");
+    eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
+    eprintln!(
+        "  --big-core-firmware <path>  Firmware run by hart 1 (e.g. big-core OpenSBI + RT-Smart)"
+    );
+    eprintln!(
+        "  --big-core-addr <addr>  Load/entry address for --big-core-firmware (default: 0x200000)"
+    );
     eprintln!(
         "  --log-level <level>  Simulator log level: error|warn|info|debug|trace (default: info)"
     );
@@ -1210,13 +1218,23 @@ pub(crate) fn boot_riscv_linux(
     };
     if let Some(dtb_harts) = dtb_harts {
         if dtb_harts < num_harts {
-            error!(
-                target: "boot",
-                "DTB describes {dtb_harts} CPUs but the manifest has {num_harts} harts; \
-                 regenerate the DTB with `rhetsim-cli -machine ... -smp {num_harts} --dtb-out <file>` \
-                 or fix the manifest"
-            );
-            std::process::exit(1);
+            // A big-core firmware boots its own hart(s) with an embedded FDT;
+            // the little-core DTB then describes only the Linux CPUs.
+            if parse_str_opt(args, "--big-core-firmware").is_some() {
+                info!(
+                    target: "boot",
+                    "DTB describes {dtb_harts} CPUs; the other {} hart(s) run --big-core-firmware",
+                    num_harts - dtb_harts
+                );
+            } else {
+                error!(
+                    target: "boot",
+                    "DTB describes {dtb_harts} CPUs but the manifest has {num_harts} harts; \
+                     regenerate the DTB with `rhetsim-cli -machine ... -smp {num_harts} --dtb-out <file>` \
+                     or fix the manifest"
+                );
+                std::process::exit(1);
+            }
         }
         if dtb_harts > num_harts {
             warn!(
@@ -1241,6 +1259,25 @@ pub(crate) fn boot_riscv_linux(
     let plic_sources = cfg_usize(&plic_desc.config, "num_sources", 64);
     let plic_contexts =
         cfg_usize(&plic_desc.config, "num_contexts", num_harts * 2).max(num_harts * 2);
+
+    // Optional big-core firmware: the extra harts boot their own image (K230:
+    // big-core OpenSBI with an RT-Smart payload) instead of the little-core
+    // OpenSBI payload. The big-core image uses its embedded FW_FDT.
+    let big_core_fw_path = parse_str_opt(args, "--big-core-firmware");
+    let big_core_addr = parse_addr_opt(args, "--big-core-addr", 0x0020_0000u64);
+    let big_core_data = big_core_fw_path
+        .as_deref()
+        .map(|path| match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) => {
+                error!(target: "loader", "Failed to read big-core firmware '{path}': {error}");
+                std::process::exit(1);
+            }
+        });
+    if big_core_data.is_some() && num_harts < 2 {
+        error!(target: "boot", "--big-core-firmware requires at least two harts");
+        std::process::exit(1);
+    }
 
     let fw_addr = boot.firmware_addr.unwrap_or(dram_base);
     let kernel_addr = parse_addr(
@@ -1329,12 +1366,14 @@ pub(crate) fn boot_riscv_linux(
         || args.iter().any(|a| a == "--no-jit");
     let mttcg_active = mttcg.enabled
         && num_harts > 1
+        && parse_str_opt(args, "--aux-uart-log").is_none()
         && !diag.trace_enabled(TraceCategory::Exec)
         && !diag.trace_enabled(TraceCategory::Cpu);
     if mttcg.enabled && !mttcg_active {
         warn!(
             target: "boot",
-            "MTTCG requires at least two harts and no exec/cpu trace; using the sequential loop"
+            "MTTCG requires at least two harts, no exec/cpu trace and no --aux-uart-log; \
+             using the sequential loop"
         );
     }
 
@@ -1364,6 +1403,21 @@ pub(crate) fn boot_riscv_linux(
         }
     } else {
         Some(Box::new(std::io::stdout()))
+    };
+
+    // Optional second UART (the K230 big-core console lives on uart3). Its
+    // output is drained to a separate file; the console path owns uart0.
+    let aux_uart_id = parse_str_opt(args, "--aux-uart").unwrap_or_else(|| "uart3".to_string());
+    let aux_uart_log_path = parse_str_opt(args, "--aux-uart-log");
+    let mut aux_console_out: Option<Box<dyn IoWrite>> = match aux_uart_log_path.as_deref() {
+        Some(path) => match std::fs::File::create(path) {
+            Ok(file) => Some(Box::new(file)),
+            Err(e) => {
+                error!(target: "console", "Failed to create aux UART log '{path}': {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
     };
 
     let _raw_guard = if interactive {
@@ -1502,6 +1556,29 @@ pub(crate) fn boot_riscv_linux(
             None,
         )
         .unwrap();
+
+        // Second UART for the big-core console (K230 uart3). It is only
+        // instantiated when its output is captured, so single-console boots
+        // keep the same device set.
+        let aux_uart: Option<Arc<rhetsim_io_uart::Uart>> = if aux_console_out.is_some() {
+            let shift = find_unit_config_u64(manifest, &aux_uart_id, "reg_shift", 0) as u32;
+            let base = find_target_base(manifest, &aux_uart_id).unwrap_or(0x9140_3000);
+            let aux = Arc::new(rhetsim_io_uart::Uart::with_shift(&aux_uart_id, shift));
+            if let Some(irq) = find_irq_number(manifest, &aux_uart_id) {
+                aux.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            bus.map(
+                aux.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  AUX UART @ 0x{:08X}  ({})", base, aux_uart_id);
+            Some(aux)
+        } else {
+            None
+        };
 
         // Optional SDHCI host. The SD card is backed by an in-memory copy of
         // the image passed with --sd-image (guest writes do not reach the
@@ -1822,6 +1899,15 @@ pub(crate) fn boot_riscv_linux(
 
         let entry_pc = fw_result.entry.unwrap_or(fw_addr);
 
+        // Big-core firmware (K230 RT-Smart): loaded next to the little-core
+        // image and started on the harts the little-core DTB does not cover.
+        let big_entry = if let Some(data) = big_core_data.as_deref() {
+            let loaded = load_image(&mut cpus[0], data, big_core_addr, dram_base, "Big core");
+            loaded.entry.unwrap_or(big_core_addr)
+        } else {
+            0
+        };
+
         // MTTCG safe mode routes every guest access through the locked bus, so
         // the direct-DRAM fast path is disabled there. Fast mode uses a raw
         // shared DRAM buffer plus the direct pointer.
@@ -1853,10 +1939,23 @@ pub(crate) fn boot_riscv_linux(
                 cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
             }
             cpu.set_reg(10, hart as u64); // a0 = hartid
-            cpu.set_reg(11, dtb_addr); // a1 = DTB
-            cpu.set_pc(entry_pc);
+            if hart > 0 && big_core_data.is_some() {
+                // The big-core image carries its own FW_FDT; a1 is unused.
+                cpu.set_reg(11, 0);
+                cpu.set_pc(big_entry);
+            } else {
+                cpu.set_reg(11, dtb_addr); // a1 = DTB
+                cpu.set_pc(entry_pc);
+            }
         }
         info!(target: "boot", "  Entry PC  0x{:08X} ({} harts)", entry_pc, num_harts);
+        if big_core_data.is_some() {
+            info!(
+                target: "boot",
+                "  Big core  0x{:08X} (harts 1..{})",
+                big_entry, num_harts
+            );
+        }
 
         if !interactive {
             if reboots == 0 {
@@ -2017,6 +2116,18 @@ pub(crate) fn boot_riscv_linux(
                         }
                         all_output.extend_from_slice(&out);
                     }
+                }
+                if let (Some(aux), Some(writer)) = (aux_uart.as_ref(), aux_console_out.as_mut()) {
+                    let out = aux.take_output();
+                    if !out.is_empty() {
+                        writer.write_all(&out).unwrap_or_else(|e| {
+                            error!(target: "console", "Failed to write aux UART output: {e}");
+                            std::process::exit(1);
+                        });
+                        let _ = writer.flush();
+                    }
+                }
+                if !interactive {
                     if all_output[output_base..]
                         .windows(INIT_OK_MARKER.len())
                         .any(|w| w == INIT_OK_MARKER)
@@ -2312,6 +2423,23 @@ pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
     args.windows(2)
         .find(|w| w[0] == flag)
         .and_then(|w| w[1].parse().ok())
+        .unwrap_or(default)
+}
+
+/// Parse an address option, accepting decimal or 0x-prefixed hexadecimal.
+fn parse_addr_opt(args: &[String], flag: &str, default: u64) -> u64 {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .and_then(|w| {
+            let value = w[1].trim();
+            match value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+            {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => value.parse().ok(),
+            }
+        })
         .unwrap_or(default)
 }
 
