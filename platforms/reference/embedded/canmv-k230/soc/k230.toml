@@ -44,10 +44,43 @@ kind = "rhetsim-cpu-riscv"
 mem_base = 0x0
 cpu_type = "thead-c908-full"
 
+# KPU L2 (2 MiB) and the shared SRAM window (2 MiB). The nncase K230 runtime
+# maps the L2 through /dev/mem and the KPU uses both as work memory.
+[[units]]
+id   = "kpu-l2"
+kind = "rhetsim-mem-sram"
+[units.config]
+size = 0x200000
+base = 0x80000000
+
+[[units]]
+id   = "sram0"
+kind = "rhetsim-mem-sram"
+[units.config]
+size = 0x200000
+base = 0x80200000
+
+# K230 KPU ("gnne") configuration window and AI2D engine. The vendor kernel
+# drivers are IRQ/poll shims; user space programs the registers through
+# /dev/mem MMIO.
+[[units]]
+id   = "kpu0"
+kind = "rhetsim-accel-kpu"
+[units.config]
+base         = 0x80400000
+initiator_id = 2
+
+[[units]]
+id   = "ai2d0"
+kind = "rhetsim-accel-ai2d"
+[units.config]
+base         = 0x80400C00
+initiator_id = 3
+
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
-initiators = ["rv-core0", "rv-core1"]
+initiators = ["rv-core0", "rv-core1", "kpu0", "ai2d0"]
 
 [[buses.targets]]
 unit = "clint0"
@@ -58,6 +91,26 @@ size = 0x4000000
 unit = "plic0"
 base = 0xf00000000
 size = 0x4000000
+
+[[buses.targets]]
+unit = "kpu-l2"
+base = 0x80000000
+size = 0x200000
+
+[[buses.targets]]
+unit = "sram0"
+base = 0x80200000
+size = 0x200000
+
+[[buses.targets]]
+unit = "kpu0"
+base = 0x80400000
+size = 0xC00
+
+[[buses.targets]]
+unit = "ai2d0"
+base = 0x80400C00
+size = 0x400
 
 [[buses]]
 kind = "irq"
@@ -103,3 +156,15 @@ from = "mb0"
 to = "plic0"
 port = "irq3"
 irq = 112
+
+[[buses.connections]]
+from = "kpu0"
+to = "plic0"
+port = "irq"
+irq = 189
+
+[[buses.connections]]
+from = "ai2d0"
+to = "plic0"
+port = "irq"
+irq = 191

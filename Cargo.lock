@@ -571,6 +571,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-accel-ai2d"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "tracing",
+]
+
+[[package]]
 name = "rhetsim-accel-dpu"
 version = "0.1.0"
 dependencies = [
@@ -593,6 +601,14 @@ version = "0.1.0"
 dependencies = [
  "rhetsim-core",
  "rhetsim-cpu-riscv",
+]
+
+[[package]]
+name = "rhetsim-accel-kpu"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "tracing",
 ]
 
 [[package]]
@@ -621,7 +637,9 @@ version = "0.1.0"
 dependencies = [
  "goblin",
  "libc",
+ "rhetsim-accel-ai2d",
  "rhetsim-accel-gpgpu",
+ "rhetsim-accel-kpu",
  "rhetsim-accel-npu",
  "rhetsim-bus-pci",
  "rhetsim-core",
@@ -864,8 +882,10 @@ name = "rhetsim-runtime"
 version = "0.1.0"
 dependencies = [
  "log",
+ "rhetsim-accel-ai2d",
  "rhetsim-accel-dpu",
  "rhetsim-accel-gpgpu",
+ "rhetsim-accel-kpu",
  "rhetsim-accel-npu",
  "rhetsim-bus-pci",
  "rhetsim-core",

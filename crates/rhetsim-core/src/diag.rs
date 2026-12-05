@@ -30,6 +30,8 @@ pub mod trace {
     pub const CLINT: &str = "rhetsim::trace::clint";
     /// UART 事件
     pub const UART: &str = "rhetsim::trace::uart";
+    /// MMIO 设备寄存器事件
+    pub const MMIO: &str = "rhetsim::trace::mmio";
     /// 镜像加载事件
     pub const LOADER: &str = "rhetsim::trace::loader";
 }
@@ -51,6 +53,8 @@ pub enum TraceCategory {
     Clint,
     /// UART device state and interrupt-line transitions.
     Uart,
+    /// Accelerator MMIO register writes and completions.
+    Mmio,
     /// Image loading.
     Loader,
 }
@@ -65,6 +69,7 @@ impl TraceCategory {
         Self::Plic,
         Self::Clint,
         Self::Uart,
+        Self::Mmio,
         Self::Loader,
     ];
 
@@ -78,6 +83,7 @@ impl TraceCategory {
             Self::Plic => "plic",
             Self::Clint => "clint",
             Self::Uart => "uart",
+            Self::Mmio => "mmio",
             Self::Loader => "loader",
         }
     }
@@ -92,6 +98,7 @@ impl TraceCategory {
             Self::Plic => trace::PLIC,
             Self::Clint => trace::CLINT,
             Self::Uart => trace::UART,
+            Self::Mmio => trace::MMIO,
             Self::Loader => trace::LOADER,
         }
     }

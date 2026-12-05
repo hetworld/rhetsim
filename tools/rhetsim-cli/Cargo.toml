@@ -36,6 +36,8 @@ rhetsim-io-uart    = { path = "../../components/io/rhetsim-io-uart" }
 rhetsim-misc-sifive-test = { path = "../../components/misc/rhetsim-misc-sifive-test" }
 rhetsim-accel-gpgpu = { path = "../../components/accel/rhetsim-accel-gpgpu" }
 rhetsim-accel-npu = { path = "../../components/accel/rhetsim-accel-npu" }
+rhetsim-accel-kpu = { path = "../../components/accel/rhetsim-accel-kpu" }
+rhetsim-accel-ai2d = { path = "../../components/accel/rhetsim-accel-ai2d" }
 serde_json         = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = "0.3"

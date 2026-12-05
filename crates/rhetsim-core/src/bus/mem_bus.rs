@@ -233,6 +233,50 @@ impl MemBus {
         m.target.write_from(addr - m.base, size, val, initiator_id)
     }
 
+    /// Read a byte range as `initiator_id`, splitting at mapping boundaries.
+    ///
+    /// Device DMA uses this instead of one `read` per byte so targets can
+    /// serve the transfer through their bulk path.
+    pub fn read_bytes(&self, addr: u64, len: usize, initiator_id: u32) -> OmniResult<Vec<u8>> {
+        let mut data = vec![0u8; len];
+        let mut done = 0usize;
+        while done < len {
+            let cur = addr
+                .checked_add(done as u64)
+                .ok_or(OmniError::AddressNotMapped(addr))?;
+            let mapping = self.find(cur, initiator_id)?;
+            let room = usize::try_from(mapping.base + mapping.size - cur)
+                .map_err(|_| OmniError::AddressNotMapped(cur))?;
+            let chunk = room.min(len - done);
+            self.check_access(cur, MemAccessSize::U8, MemAccessKind::Read, initiator_id)?;
+            mapping
+                .target
+                .read_bulk(cur - mapping.base, &mut data[done..done + chunk])?;
+            done += chunk;
+        }
+        Ok(data)
+    }
+
+    /// Write a byte range as `initiator_id`, splitting at mapping boundaries.
+    pub fn write_bytes(&self, addr: u64, data: &[u8], initiator_id: u32) -> OmniResult<()> {
+        let mut done = 0usize;
+        while done < data.len() {
+            let cur = addr
+                .checked_add(done as u64)
+                .ok_or(OmniError::AddressNotMapped(addr))?;
+            let mapping = self.find(cur, initiator_id)?;
+            let room = usize::try_from(mapping.base + mapping.size - cur)
+                .map_err(|_| OmniError::AddressNotMapped(cur))?;
+            let chunk = room.min(data.len() - done);
+            self.check_access(cur, MemAccessSize::U8, MemAccessKind::Write, initiator_id)?;
+            mapping
+                .target
+                .write_bulk(cur - mapping.base, &data[done..done + chunk])?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
     /// 以指定发起者身份原子读取地址
     pub fn atomic_load(
         &self,
@@ -312,10 +356,89 @@ impl MemBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::access_mask;
+
+    struct TestRam {
+        base: u64,
+        data: RwLock<Vec<u8>>,
+    }
+
+    impl TestRam {
+        fn new(base: u64, size: usize) -> Self {
+            Self {
+                base,
+                data: RwLock::new(vec![0u8; size]),
+            }
+        }
+    }
+
+    impl MemTarget for TestRam {
+        fn target_id(&self) -> u32 {
+            0
+        }
+
+        fn base(&self) -> u64 {
+            self.base
+        }
+
+        fn size(&self) -> u64 {
+            self.data.read().expect("test ram").len() as u64
+        }
+
+        fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
+            let data = self.data.read().expect("test ram");
+            let mut value = 0u64;
+            for i in 0..size as usize {
+                value |= u64::from(data[offset as usize + i]) << (i * 8);
+            }
+            Ok(value & access_mask(size))
+        }
+
+        fn write(&self, offset: u64, size: MemAccessSize, val: u64) -> OmniResult<()> {
+            let mut data = self.data.write().expect("test ram");
+            for i in 0..size as usize {
+                data[offset as usize + i] = (val >> (i * 8)) as u8;
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     fn test_map_unmap() {
         let bus = MemBus::new("test");
         assert!(bus.dump_mappings(None).is_empty());
+    }
+
+    #[test]
+    fn byte_ranges_split_at_mapping_boundaries() {
+        let mut bus = MemBus::new("test");
+        bus.map(
+            Arc::new(TestRam::new(0x1000, 8)) as Arc<dyn MemTarget>,
+            0x1000,
+            MemAttrs::rw(),
+            None,
+        )
+        .expect("map first");
+        bus.map(
+            Arc::new(TestRam::new(0x1008, 8)) as Arc<dyn MemTarget>,
+            0x1008,
+            MemAttrs::rw(),
+            None,
+        )
+        .expect("map second");
+        let payload = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        bus.write_bytes(0x1004, &payload, 0).expect("write range");
+        assert_eq!(bus.read_bytes(0x1004, 12, 0).expect("read range"), payload);
+        assert_eq!(
+            bus.read(0x1008, MemAccessSize::U8, 0).expect("read byte"),
+            5
+        );
+    }
+
+    #[test]
+    fn byte_range_unmapped_errors() {
+        let bus = MemBus::new("test");
+        assert!(bus.read_bytes(0x2000, 4, 0).is_err());
+        assert!(bus.write_bytes(0x2000, &[0; 4], 0).is_err());
     }
 }

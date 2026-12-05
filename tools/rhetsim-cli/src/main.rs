@@ -1751,6 +1751,81 @@ pub(crate) fn boot_riscv_linux(
             npu_unit = Some(npu);
         }
 
+        // K230 KPU L2 and shared SRAM windows. The nncase runtime and the
+        // KPU use these as work memory; they are mapped like DRAM so guest
+        // `/dev/mem` mappings and device DMA both resolve.
+        for desc in manifest
+            .units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-mem-sram")
+        {
+            let base = find_target_base(manifest, &desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0);
+            let size = cfg_usize(&desc.config, "size", 4096);
+            let sram = Arc::new(rhetsim_mem_sram::Sram::with_base(&desc.id, size, base));
+            bus.map(sram as Arc<dyn MemTarget>, base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(
+                target: "boot",
+                "  SRAM    @ 0x{:08X}  ({} KiB)",
+                base,
+                size / 1024
+            );
+        }
+
+        // K230 KPU and AI2D. Both are programmed through /dev/mem MMIO; the
+        // vendor kernel drivers only poll and acknowledge interrupts.
+        let mut kpu_unit = None;
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-accel-kpu")
+        {
+            let base = find_target_base(manifest, &desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x8040_0000);
+            let irq = find_irq_number(manifest, &desc.id).unwrap_or(189);
+            let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
+            kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+            kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            let kpu = Arc::new(kpu);
+            bus.map(
+                kpu.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  KPU     @ 0x{:08X}  (IRQ {})", base, irq);
+            kpu_unit = Some(kpu);
+        }
+
+        let mut ai2d_unit = None;
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-accel-ai2d")
+        {
+            let base = find_target_base(manifest, &desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x8040_0C00);
+            let irq = find_irq_number(manifest, &desc.id).unwrap_or(191);
+            let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
+            ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+            ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            let ai2d = Arc::new(ai2d);
+            bus.map(
+                ai2d.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  AI2D    @ 0x{:08X}  (IRQ {})", base, irq);
+            ai2d_unit = Some(ai2d);
+        }
+
         // The finisher inherits the QEMU virt address, which some boards use
         // for real devices (the K230 vendor IPCM shared zone lives at
         // 0x100000). Do not shadow a platform target that owns the window.
@@ -1927,6 +2002,12 @@ pub(crate) fn boot_riscv_linux(
         let bus = Arc::new(bus);
         if let Some(npu) = &npu_unit {
             npu.set_bus(Arc::clone(&bus));
+        }
+        if let Some(kpu) = &kpu_unit {
+            kpu.set_bus(Arc::clone(&bus));
+        }
+        if let Some(ai2d) = &ai2d_unit {
+            ai2d.set_bus(Arc::clone(&bus));
         }
 
         // The UART IRQ comes from the manifest (QEMU virt uses source 10; the
@@ -2781,8 +2862,13 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-intc-plic",
         "rhetsim-intc-gicv3",
         "rhetsim-accel-npu",
+        "rhetsim-accel-kpu",
+        "rhetsim-accel-ai2d",
     ] {
-        let caps = if kind == "rhetsim-accel-npu" {
+        let caps = if matches!(
+            kind,
+            "rhetsim-accel-npu" | "rhetsim-accel-kpu" | "rhetsim-accel-ai2d"
+        ) {
             UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
         } else {
             UnitCaps::ADDRESSABLE
@@ -3005,6 +3091,18 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
                 ))),
                 None => Ok(Box::new(rhetsim_accel_npu::Npu::new(&desc.id, base))),
             }
+        }
+        "rhetsim-accel-kpu" => {
+            let base = cfg_u64(&desc.config, "base", 0x8040_0000);
+            let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
+            kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+            Ok(Box::new(kpu))
+        }
+        "rhetsim-accel-ai2d" => {
+            let base = cfg_u64(&desc.config, "base", 0x8040_0C00);
+            let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
+            ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+            Ok(Box::new(ai2d))
         }
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);
