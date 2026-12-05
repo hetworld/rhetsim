@@ -2361,9 +2361,10 @@ impl RiscvCpu {
                 0x00 => true,
                 // Fault-only-first is a load form; stores have no equivalent.
                 0x10 => !store,
-                // Whole-register moves transfer exactly one register today.
-                0x08 => vm == 1 && nf == 0,
-                0x0B => false,
+                // Whole-register moves transfer one or more whole registers
+                // and ignore LMUL; mask moves (vlm/vsm) are e8-only.
+                0x08 => vm == 1 && matches!(nf, 0 | 1 | 3 | 7),
+                0x0B => funct3 == 0 && vm == 1 && nf == 0,
                 _ => false,
             },
             // Strided segment forms are not modelled yet.
@@ -2445,20 +2446,24 @@ impl RiscvCpu {
             return false;
         }
         let base = self.regs[rs1 as usize];
-        if mop == 0 && sumop == 0x08 {
-            // Whole register: transfer VLEN/8 * LMUL bytes.
-            let bytes = (Self::VREG_BYTES * lmul_num / lmul_den) as usize;
-            let start = self.csr.vstart as usize;
+        if mop == 0 && (sumop == 0x08 || sumop == 0x0B) {
+            // Whole-register moves transfer (nf + 1) * VLEN/8 bytes and mask
+            // moves (vlm/vsm) one register, both independent of LMUL/SEW.
+            let registers = if sumop == 0x0B { 1 } else { nf as u64 + 1 };
+            let bytes = (Self::VREG_BYTES * registers) as usize;
+            let start = self.csr.vstart.min(bytes as u64) as usize;
             for i in start..bytes {
+                let reg = ((vd as u64 + (i as u64 / Self::VREG_BYTES)) % 32) as u8;
+                let byte = (i as u64 % Self::VREG_BYTES) as usize;
                 let va = base.wrapping_add(i as u64);
                 let result = if store {
-                    let val = self.vreg_read_byte(vd, i);
+                    let val = self.vreg_read_byte(reg, byte);
                     self.translate(va, mmu::AccessType::Store, 1)
                         .map(|pa| self.phys_write(pa, 1, val as u64))
                 } else {
                     self.translate(va, mmu::AccessType::Load, 1).map(|pa| {
                         let val = self.phys_read(pa, 1);
-                        self.vreg_write_byte(vd, i, val as u8);
+                        self.vreg_write_byte(reg, byte, val as u8);
                     })
                 };
                 if let Err(fault) = result {
@@ -5588,12 +5593,73 @@ mod tests {
         expect_vector_trap(&[vector_mem_word(0x07, 6, 2, 0, 2, 1, 5)]);
         // Whole-register store with vm=0.
         expect_vector_trap(&[vector_mem_word(0x27, 6, 0, 0, 0x08, 0, 5)]);
-        // vlm.v / vsm.v (sumop 0x0B).
-        expect_vector_trap(&[vector_mem_word(0x07, 0, 0, 1, 0x0B, 0, 5)]);
         // Indexed load.
         expect_vector_trap(&[vector_mem_word(0x07, 6, 1, 0, 2, 0, 5)]);
         // Fault-only-first store (sumop 0x10 on a store).
         expect_vector_trap(&[vector_mem_word(0x27, 6, 0, 0, 0x10, 0, 5)]);
+    }
+
+    #[test]
+    fn test_vector_rejects_invalid_whole_register_forms() {
+        // nf must be 0/1/3/7.
+        expect_vector_trap(&[vector_mem_word(0x07, 6, 0, 1, 0x08, 2, 5)]);
+        // vlm/vsm are unmasked e8 forms.
+        expect_vector_trap(&[vector_mem_word(0x07, 0, 0, 0, 0x0B, 0, 5)]);
+        expect_vector_trap(&[vector_mem_word(0x07, 6, 0, 1, 0x0B, 0, 5)]);
+    }
+
+    #[test]
+    fn test_vector_whole_register_moves_ignore_lmul() {
+        // e64/m1 is set, but vl4re32/vs4r transfer four whole registers
+        // (4 * 16 bytes) regardless of SEW/LMUL.
+        let load = vector_mem_word(0x07, 6, 0, 1, 0x08, 3, 1); // vl4re32.v v8, (x1)
+        let store = vector_mem_word(0x27, 6, 0, 1, 0x08, 3, 2); // vs4r.v v8, (x2)
+        let mut cpu = vector_cpu(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x00000117, // auipc x2, 0
+            0x2f810113, // addi x2, x2, 0x2f8 -> base + 0x300
+            0x05807757, // vsetvli a4, zero, e64, m1, ta
+            load, store, 0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        for i in 0..64u64 {
+            cpu.phys_write(0x8000_0200 + i, 1, (i * 7 + 1) & 0xff);
+        }
+        cpu.exec(8).unwrap();
+        for i in 0..64u64 {
+            assert_eq!(
+                cpu.phys_read(0x8000_0300 + i, 1),
+                (i * 7 + 1) & 0xff,
+                "byte {i}"
+            );
+        }
+        // The group spans v8..v11.
+        assert_eq!(cpu.vreg_read_byte(8, 0), 1);
+        assert_eq!(cpu.vreg_read_byte(11, 15), ((63 * 7 + 1) & 0xff) as u8);
+    }
+
+    #[test]
+    fn test_vector_mask_register_moves() {
+        let load = vector_mem_word(0x07, 0, 0, 1, 0x0B, 0, 1); // vlm.v v8, (x1)
+        let store = vector_mem_word(0x27, 0, 0, 1, 0x0B, 0, 2); // vsm.v v8, (x2)
+        let mut cpu = vector_cpu(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x00000117, // auipc x2, 0
+            0x2f810113, // addi x2, x2, 0x2f8 -> base + 0x300
+            load, store, 0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        for i in 0..16u64 {
+            cpu.phys_write(0x8000_0200 + i, 1, 0xA0 + i);
+        }
+        cpu.exec(7).unwrap();
+        for i in 0..16u64 {
+            assert_eq!(cpu.phys_read(0x8000_0300 + i, 1), 0xA0 + i, "byte {i}");
+        }
+        assert_eq!(cpu.vreg_read_byte(8, 0), 0xA0);
+        assert_eq!(cpu.vreg_read_byte(8, 15), 0xAF);
     }
 
     #[test]
