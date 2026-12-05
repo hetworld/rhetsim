@@ -150,6 +150,57 @@ pub struct L2LoadWConfig {
     pub enable_decompress: bool,
 }
 
+/// PDP0 max-pool state (the post-conv pooling stage).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PdpState {
+    pub kernel_h: u32,
+    pub kernel_w: u32,
+    pub stride_w: u32,
+    pub stride_h: u32,
+    pub pad_w: u32,
+    pub pad_h: u32,
+    pub in_shape: u64,
+    pub out_shape: u64,
+    pub params_addr: u32,
+    pub shift: u32,
+    pub mode: u32,
+    pub store_addr: u32,
+    pub store_datatype: u32,
+    pub act0_datatype: u32,
+}
+
+/// Deferred conv/PU pipeline state built by the DM/PU/ACT0 config
+/// instructions and executed by `PU_COMPUTE`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConvState {
+    pub if_addr: u32,
+    pub if_shape: u64,
+    pub weights_addr: u32,
+    pub bias_addr: u32,
+    pub kernel_h: u32,
+    pub kernel_w: u32,
+    pub stride_w: u32,
+    pub stride_h: u32,
+    pub pad_w: u32,
+    pub pad_h: u32,
+    pub out_channels: u32,
+    pub out_shape: u64,
+    pub padded_h: u32,
+    pub padded_w: u32,
+    pub act0_addr: u32,
+    pub act0_shift: u32,
+    pub act0_datatype: u32,
+    pub act0_target: u32,
+    pub store_addr: u32,
+    pub store_datatype: u32,
+    pub pending_store_datatype: u32,
+    pub dest_target: u32,
+    pub load_psum: bool,
+    pub clr_psum: bool,
+    pub mode: u32,
+    pub weight_group: u32,
+}
+
 /// `MFU_ACT1_*` configuration (only the linear-activation path is modeled).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MfuAct1Config {
@@ -178,6 +229,10 @@ pub struct Vm<'a> {
     l2_store_conf: L2Config,
     l2_load_w_conf: L2LoadWConfig,
     mfu_act1: MfuAct1Config,
+    conv: ConvState,
+    pdp: PdpState,
+    psum: Vec<u8>,
+    psum_shape: Shape,
 }
 
 impl<'a> Vm<'a> {
@@ -197,6 +252,10 @@ impl<'a> Vm<'a> {
             l2_store_conf: L2Config::default(),
             l2_load_w_conf: L2LoadWConfig::default(),
             mfu_act1: MfuAct1Config::default(),
+            conv: ConvState::default(),
+            pdp: PdpState::default(),
+            psum: Vec::new(),
+            psum_shape: Shape::default(),
         }
     }
 
@@ -508,6 +567,185 @@ impl<'a> Vm<'a> {
         self.l2_write(dst, &out)
     }
 
+    /// Execute the deferred conv pipeline: 3x3/1x1 quantized convolution from
+    /// the L2 input buffer, per-output-channel zero points and fp16 scales,
+    /// followed by the ACT0 fixed-point requantization and the DM store.
+    fn conv_compute(&mut self, cfg: ConvState) -> Result<(), Fault> {
+        if cfg.mode != 0 || cfg.dest_target != 1 {
+            return Err(Fault::Unsupported {
+                pc: self.pc,
+                mnemonic: "PU_COMPUTE",
+            });
+        }
+        let fp16_out = match cfg.act0_datatype {
+            0 => false,
+            2 => true,
+            _ => {
+                return Err(Fault::Unsupported {
+                    pc: self.pc,
+                    mnemonic: "PU_COMPUTE",
+                })
+            }
+        };
+        let input = unpack_shape(cfg.if_shape);
+        let output = unpack_shape(cfg.out_shape);
+        let c_in = input.c;
+        let h_in = input.h;
+        let w_in = input.w;
+        let c_out = if output.c != 0 {
+            output.c
+        } else {
+            cfg.out_channels
+        };
+        let h_out = output.h;
+        let w_out = output.w;
+        if c_in == 0 || h_in == 0 || w_in == 0 || c_out == 0 || h_out == 0 || w_out == 0 {
+            return Ok(());
+        }
+        let group = cfg.weight_group.max(1);
+        if c_in > group {
+            return Err(Fault::Unsupported {
+                pc: self.pc,
+                mnemonic: "PU_COMPUTE",
+            });
+        }
+        // The fetch unit pads symmetrically; the configured padded shape
+        // gives the total padding.
+        let pad_h = cfg.padded_h.saturating_sub(h_in).div_ceil(2);
+        let pad_w = cfg.padded_w.saturating_sub(w_in).div_ceil(2);
+        let kernel = cfg.kernel_h * cfg.kernel_w;
+        let element = if fp16_out { 2 } else { 1 };
+        let mut out = vec![0u8; (c_out * h_out * w_out) as usize * element];
+        let scale_denominator = 2f64.powi(cfg.act0_shift as i32);
+        for oc in 0..c_out {
+            let zp_bytes = self.l2_read(cfg.bias_addr.wrapping_add(oc), 1)?;
+            let zp = i64::from(zp_bytes[0]);
+            let block = self.l2_read(cfg.act0_addr.wrapping_add(oc * 14), 14)?;
+            let scale = f64::from(f16_to_f32(u16::from_le_bytes([block[0], block[1]])));
+            for oh in 0..h_out {
+                for ow in 0..w_out {
+                    let mut acc = 0i64;
+                    for ic in 0..c_in {
+                        for kh in 0..cfg.kernel_h {
+                            let ih = oh * cfg.stride_h + kh;
+                            if ih < pad_h || ih >= h_in + pad_h {
+                                continue;
+                            }
+                            let ih = ih - pad_h;
+                            for kw in 0..cfg.kernel_w {
+                                let iw = ow * cfg.stride_w + kw;
+                                if iw < pad_w || iw >= w_in + pad_w {
+                                    continue;
+                                }
+                                let iw = iw - pad_w;
+                                let g = oc * kernel + kh * cfg.kernel_w + kw;
+                                let wbytes =
+                                    self.l2_read(cfg.weights_addr.wrapping_add(g * 24 + ic), 1)?;
+                                let weight = i64::from(wbytes[0]) - zp;
+                                let at =
+                                    cfg.if_addr.wrapping_add(ic * h_in * w_in + ih * w_in + iw);
+                                let abytes = self.l2_read(at, 1)?;
+                                acc += i64::from(abytes[0]) * weight;
+                            }
+                        }
+                    }
+                    let index = (oc * h_out * w_out + oh * w_out + ow) as usize;
+                    if fp16_out {
+                        // fp16 results clamp negatives to zero and keep the
+                        // value otherwise (the vendored pipeline applies the
+                        // same clamp in its activation unit).
+                        let value = acc as f64 * scale / scale_denominator;
+                        let value = value.max(0.0) as f32;
+                        let half = f32_to_f16(value);
+                        out[index * 2..index * 2 + 2].copy_from_slice(&half.to_le_bytes());
+                    } else {
+                        let value = (acc as f64 * scale / scale_denominator).round_ties_even();
+                        out[index] = value.clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        if cfg.act0_target == 0 {
+            if fp16_out {
+                return Err(Fault::Unsupported {
+                    pc: self.pc,
+                    mnemonic: "PU_COMPUTE",
+                });
+            }
+            self.psum_shape = Shape {
+                n: output.n.max(1),
+                c: c_out,
+                h: h_out,
+                w: w_out,
+            };
+            self.psum = out;
+            Ok(())
+        } else {
+            self.l2_write(cfg.store_addr, &out)
+        }
+    }
+
+    /// PDP0: max-pool the psum buffer, apply the second ACT0 scaling and
+    /// store the u8 result to the configured L2 destination.
+    fn pdp_compute(&mut self, cfg: PdpState) -> Result<(), Fault> {
+        if cfg.mode != 2 || cfg.act0_datatype != 0 {
+            return Err(Fault::Unsupported {
+                pc: self.pc,
+                mnemonic: "PU_PDP0_COMPUTE",
+            });
+        }
+        let input = unpack_shape(cfg.in_shape);
+        let output = unpack_shape(cfg.out_shape);
+        let c = input.c;
+        let h_in = input.h;
+        let w_in = input.w;
+        let h_out = output.h;
+        let w_out = output.w;
+        if c == 0 || h_in == 0 || w_in == 0 || h_out == 0 || w_out == 0 {
+            return Ok(());
+        }
+        if self.psum.len() < (c * h_in * w_in) as usize {
+            return Err(Fault::Unsupported {
+                pc: self.pc,
+                mnemonic: "PU_PDP0_COMPUTE",
+            });
+        }
+        let pad_h = cfg.pad_h;
+        let pad_w = cfg.pad_w;
+        let mut out = vec![0u8; (c * h_out * w_out) as usize];
+        let scale_denominator = 2f64.powi(cfg.shift as i32);
+        for oc in 0..c {
+            let block = self.l2_read(cfg.params_addr.wrapping_add(oc * 14), 14)?;
+            let scale = f64::from(f16_to_f32(u16::from_le_bytes([block[0], block[1]])));
+            let plane = (oc * h_in * w_in) as usize;
+            for oh in 0..h_out {
+                for ow in 0..w_out {
+                    let mut max_value = 0u64;
+                    for kh in 0..cfg.kernel_h {
+                        let ih = oh * cfg.stride_h + kh;
+                        if ih < pad_h || ih >= h_in + pad_h {
+                            continue;
+                        }
+                        let ih = ih - pad_h;
+                        for kw in 0..cfg.kernel_w {
+                            let iw = ow * cfg.stride_w + kw;
+                            if iw < pad_w || iw >= w_in + pad_w {
+                                continue;
+                            }
+                            let iw = iw - pad_w;
+                            let value = u64::from(self.psum[plane + (ih * w_in + iw) as usize]);
+                            max_value = max_value.max(value);
+                        }
+                    }
+                    let value = (max_value as f64 * scale / scale_denominator).round_ties_even();
+                    out[(oc * h_out * w_out + oh * w_out + ow) as usize] =
+                        value.clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        self.l2_write(cfg.store_addr, &out)
+    }
+
     fn checked_addr(&self, addr: u64, len: usize) -> Result<u32, Fault> {
         let end = addr + len as u64;
         if end > u64::from(u32::MAX) + 1 {
@@ -806,6 +1044,7 @@ impl<'a> Vm<'a> {
                 let l2_addr = self.gpr(self.value(insn, "raddr_d") as usize);
                 let ddr_addr = self.gpr(self.value(insn, "raddr_s") as usize);
                 let valid_c_num = self.gpr(self.value(insn, "rvalid_c_num") as usize);
+                self.conv.weight_group = valid_c_num + 1;
                 let cfg = self.l2_load_w_conf;
                 self.l2_load_weights(l2_addr, ddr_addr, valid_c_num, cfg)?;
             }
@@ -840,40 +1079,130 @@ impl<'a> Vm<'a> {
                 let cfg = self.mfu_act1;
                 self.mfu_act1_compute(dst, src, src2, arg, cfg)?;
             }
+            "DM_LOAD_L1_CONF" => {}
+            "DM_LOAD_L1" => {
+                self.conv.if_addr = self.gpr(self.value(insn, "raddr_s") as usize);
+                self.conv.if_shape = self.shape(self.value(insn, "rshape") as usize);
+            }
+            "DM_LOAD_W_CONF" => {
+                self.conv.kernel_h = self.value(insn, "kernel_h");
+                self.conv.kernel_w = self.value(insn, "kernel_w");
+            }
+            "DM_LOAD_W_CONF2" => {
+                self.conv.out_channels = self.gpr(self.value(insn, "rgoc") as usize);
+            }
+            "PU_W_CONF" => {
+                self.conv.kernel_h = self.value(insn, "kernel_h");
+                self.conv.kernel_w = self.value(insn, "kernel_w");
+            }
+            "DM_LOAD_W_CONF_DEQ" => {}
+            "DM_LOAD_W" => {
+                self.conv.weights_addr = self.gpr(self.value(insn, "raddr_s") as usize);
+                self.conv.bias_addr = self.gpr(self.value(insn, "raddr_bw") as usize);
+            }
+            "DM_LOAD_ACT0" => {
+                let channel = self.value(insn, "dest_channel");
+                let addr = self.gpr(self.value(insn, "raddr_s") as usize);
+                if channel == 0 {
+                    self.conv.act0_addr = addr;
+                } else {
+                    self.pdp.params_addr = addr;
+                }
+            }
+            "DM_STORE_OF_CONF" => {
+                self.conv.pending_store_datatype = self.value(insn, "datatype");
+            }
+            "DM_STORE_OF" => {
+                let channel = self.value(insn, "src_channel");
+                let addr = self.gpr(self.value(insn, "raddr_d") as usize);
+                let datatype = self.conv.pending_store_datatype;
+                if channel == 0 {
+                    self.conv.store_addr = addr;
+                    self.conv.store_datatype = datatype;
+                } else {
+                    self.pdp.store_addr = addr;
+                    self.pdp.store_datatype = datatype;
+                }
+            }
+            "ACT0_SRC1_CONF" => {
+                let channel = self.value(insn, "channel");
+                let shift = self.value(insn, "rshift_bits");
+                if channel == 0 {
+                    self.conv.act0_shift = shift;
+                } else {
+                    self.pdp.shift = shift;
+                }
+            }
+            "ACT0_COMPUTE" => {
+                let channel = self.value(insn, "channel");
+                let datatype = self.value(insn, "dest_datatype");
+                let target = self.value(insn, "target");
+                if channel == 0 {
+                    self.conv.act0_datatype = datatype;
+                    self.conv.act0_target = target;
+                } else {
+                    self.pdp.act0_datatype = datatype;
+                }
+            }
+            "PU_FETCHIF_CONF1" => {
+                self.conv.stride_w = self.value(insn, "stride_w");
+                self.conv.stride_h = self.value(insn, "stride_h");
+            }
+            "PU_FETCHIF_CONF2" | "PU_FETCHIF_CONF_DEQ" => {}
+            "PU_FETCHIF_CONF3" => {
+                let padded = unpack_shape(self.shape(self.value(insn, "rshape") as usize));
+                self.conv.padded_h = padded.h;
+                self.conv.padded_w = padded.w;
+            }
+            "PU_FETCHIF_CONF4" => {}
+            "PU_OF_CONF1" => {
+                self.conv.out_channels = self.gpr(self.value(insn, "rgoc") as usize);
+            }
+            "PU_OF_CONF2" => {
+                self.conv.out_shape = self.shape(self.value(insn, "rshape_d") as usize);
+            }
+            "PU_COMPUTE_CONF" => {
+                self.conv.load_psum = self.value(insn, "load_psum") != 0;
+                self.conv.clr_psum = self.value(insn, "clr_psum") != 0;
+                self.conv.dest_target = self.value(insn, "dest_target");
+                self.conv.mode = self.value(insn, "mode");
+            }
+            "PU_COMPUTE" => {
+                let cfg = self.conv;
+                self.conv_compute(cfg)?;
+            }
+            "PU_PDP0_W_CONF" => {
+                self.pdp.kernel_h = self.value(insn, "kernel_h");
+                self.pdp.kernel_w = self.value(insn, "kernel_w");
+            }
+            "PU_PDP0_MODE_CONF" => {
+                self.pdp.mode = self.value(insn, "mode");
+            }
+            "PU_PDP0_FETCHIF_CONF1" => {
+                self.pdp.stride_w = self.value(insn, "stride_w");
+                self.pdp.stride_h = self.value(insn, "stride_h");
+            }
+            "PU_PDP0_FETCHIF_CONF2" => {}
+            "PU_PDP0_FETCHIF_CONF3" => {
+                self.pdp.in_shape = self.shape(self.value(insn, "rshape") as usize);
+            }
+            "PU_PDP0_FETCHIF_CONF4" => {
+                let sspad = unpack_shape(self.shape(self.value(insn, "sspad") as usize));
+                self.pdp.pad_h = sspad.h;
+                self.pdp.pad_w = sspad.w;
+            }
+            "PU_PDP0_CONF_DEQ" => {}
+            "PU_PDP0_OF_CONF" => {
+                self.pdp.out_shape = self.shape(self.value(insn, "rshape_d") as usize);
+            }
+            "PU_PDP0_COMPUTE" => {
+                let cfg = self.pdp;
+                self.pdp_compute(cfg)?;
+            }
             "EXTRW"
             | "EXTRAW"
             | "DM_CONF_BROADCAST"
-            | "DM_LOAD_L1_CONF"
-            | "DM_LOAD_W_CONF"
-            | "DM_LOAD_W_CONF2"
-            | "DM_LOAD_W_CONF_DEQ"
-            | "DM_STORE_OF_CONF"
-            | "DM_LOAD_L1"
-            | "DM_LOAD_W"
-            | "DM_LOAD_ACT0"
-            | "DM_STORE_OF"
-            | "PU_COMPUTE_CONF"
-            | "PU_FETCHIF_CONF1"
-            | "PU_FETCHIF_CONF2"
-            | "PU_FETCHIF_CONF3"
-            | "PU_FETCHIF_CONF4"
-            | "PU_FETCHIF_CONF_DEQ"
-            | "PU_W_CONF"
-            | "PU_OF_CONF1"
-            | "PU_OF_CONF2"
-            | "PU_COMPUTE"
             | "PU_FORWARD_PSUM"
-            | "PU_PDP0_MODE_CONF"
-            | "PU_PDP0_FETCHIF_CONF1"
-            | "PU_PDP0_FETCHIF_CONF2"
-            | "PU_PDP0_FETCHIF_CONF3"
-            | "PU_PDP0_FETCHIF_CONF4"
-            | "PU_PDP0_CONF_DEQ"
-            | "PU_PDP0_W_CONF"
-            | "PU_PDP0_OF_CONF"
-            | "PU_PDP0_COMPUTE"
-            | "ACT0_SRC1_CONF"
-            | "ACT0_COMPUTE"
             | "MFU_PDP1_CONF1"
             | "MFU_PDP1_CONF2"
             | "MFU_PDP1_CONF3"
@@ -1484,6 +1813,69 @@ mod tests {
             expect_end(&result);
             assert_eq!(vm.l2_read(0x1000_4000, 4).expect("out"), [0, 128, 255, 0]);
         });
+    }
+
+    fn pack_shape(n: u64, c: u64, h: u64, w: u64) -> u64 {
+        (n << 48) | (c << 32) | (h << 16) | w
+    }
+
+    #[test]
+    fn conv_and_pdp_pipeline_math() {
+        let bus = MemBus::new("vm-test");
+        let mut vm = Vm::new(&bus, 2);
+        vm.l2_write(0x1000_0000, &[1, 2, 3, 4]).expect("input");
+        vm.l2_write(0x2000_0000, &[2]).expect("weight");
+        vm.l2_write(0x5000_0000, &[0]).expect("zero point");
+        vm.l2_write(0x3000_0000, &f32_to_f16(1.0).to_le_bytes())
+            .expect("scale");
+        let cfg = ConvState {
+            if_addr: 0x1000_0000,
+            if_shape: pack_shape(1, 1, 2, 2),
+            weights_addr: 0x2000_0000,
+            bias_addr: 0x5000_0000,
+            kernel_h: 1,
+            kernel_w: 1,
+            stride_w: 1,
+            stride_h: 1,
+            padded_h: 2,
+            padded_w: 2,
+            out_channels: 1,
+            out_shape: pack_shape(1, 1, 2, 2),
+            act0_addr: 0x3000_0000,
+            act0_shift: 0,
+            act0_datatype: 0,
+            act0_target: 1,
+            store_addr: 0x1000_1000,
+            store_datatype: 0,
+            dest_target: 1,
+            weight_group: 1,
+            ..Default::default()
+        };
+        vm.conv_compute(cfg).expect("conv");
+        assert_eq!(vm.l2_read(0x1000_1000, 4).expect("conv out"), [2, 4, 6, 8]);
+
+        vm.psum = (1..=16u8).collect();
+        vm.l2_write(0x4000_0000, &f32_to_f16(1.0).to_le_bytes())
+            .expect("pool scale");
+        let pdp = PdpState {
+            kernel_h: 2,
+            kernel_w: 2,
+            stride_w: 2,
+            stride_h: 2,
+            in_shape: pack_shape(1, 1, 4, 4),
+            out_shape: pack_shape(1, 1, 2, 2),
+            params_addr: 0x4000_0000,
+            shift: 0,
+            mode: 2,
+            store_addr: 0x1000_2000,
+            act0_datatype: 0,
+            ..Default::default()
+        };
+        vm.pdp_compute(pdp).expect("pool");
+        assert_eq!(
+            vm.l2_read(0x1000_2000, 4).expect("pool out"),
+            [6, 8, 14, 16]
+        );
     }
 
     #[test]
