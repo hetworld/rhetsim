@@ -150,6 +150,19 @@ pub struct L2LoadWConfig {
     pub enable_decompress: bool,
 }
 
+/// `MFU_ACT1_*` configuration (only the linear-activation path is modeled).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MfuAct1Config {
+    pub dest_len: u32,
+    pub dest_shape: u64,
+    pub quant_type: u8,
+    pub quant_shift: u8,
+    pub deq_type: [u8; 2],
+    pub funct4: u8,
+    pub is_by_channel: bool,
+    pub is_16_segments: bool,
+}
+
 /// Interpreted GNNE machine state.
 pub struct Vm<'a> {
     bus: &'a MemBus,
@@ -164,6 +177,7 @@ pub struct Vm<'a> {
     l2_load_conf: L2Config,
     l2_store_conf: L2Config,
     l2_load_w_conf: L2LoadWConfig,
+    mfu_act1: MfuAct1Config,
 }
 
 impl<'a> Vm<'a> {
@@ -182,6 +196,7 @@ impl<'a> Vm<'a> {
             l2_load_conf: L2Config::default(),
             l2_store_conf: L2Config::default(),
             l2_load_w_conf: L2LoadWConfig::default(),
+            mfu_act1: MfuAct1Config::default(),
         }
     }
 
@@ -417,6 +432,80 @@ impl<'a> Vm<'a> {
             }
         }
         self.l2_write(l2_addr, &out)
+    }
+
+    /// MFU_ACT1_COMPUTE: per-channel piecewise-linear activation followed by
+    /// u8 quantization.  This models the `add`/`is_by_channel` configuration
+    /// emitted for quantized activations; other modes fault as unsupported.
+    fn mfu_act1_compute(
+        &mut self,
+        dst: u32,
+        src: u32,
+        _src2: u32,
+        arg: u32,
+        cfg: MfuAct1Config,
+    ) -> Result<(), Fault> {
+        if cfg.funct4 != 0
+            || cfg.deq_type != [0, 0]
+            || cfg.quant_type != 1
+            || !cfg.is_by_channel
+            || cfg.is_16_segments
+        {
+            return Err(Fault::Unsupported {
+                pc: self.pc,
+                mnemonic: "MFU_ACT1_COMPUTE",
+            });
+        }
+        let shape = unpack_shape(cfg.dest_shape);
+        let len = if cfg.dest_len != 0 {
+            cfg.dest_len
+        } else {
+            shape.n * shape.c * shape.h * shape.w
+        };
+        if len == 0 {
+            return Ok(());
+        }
+        let plane = u64::from(shape.h) * u64::from(shape.w);
+        let channels = if shape.c > 1 { u64::from(shape.c) } else { 1 };
+        let shift = cfg.quant_shift as i32;
+        let mut out = vec![0u8; len as usize];
+        for i in 0..u64::from(len) {
+            let channel = if shape.c > 1 {
+                (i / plane) % channels
+            } else {
+                0
+            };
+            let block_addr = arg.wrapping_add((channel as u32) * 14);
+            let block = self.l2_read(block_addr, 14)?;
+            let mut params = [0f32; 7];
+            for (k, slot) in params.iter_mut().enumerate() {
+                *slot = f16_to_f32(u16::from_le_bytes([block[k * 2], block[k * 2 + 1]]));
+            }
+            let at = src.wrapping_add((i as u32) * 2);
+            let xb = self.l2_read(at, 2)?;
+            let x = f16_to_f32(u16::from_le_bytes([xb[0], xb[1]]));
+            let (slope, intercept) = if x >= params[0] {
+                (params[2], params[4])
+            } else {
+                (params[1], params[3])
+            };
+            // Each fp16 operation rounds back to fp16, mirroring the C-model.
+            let prod = f32_to_f16(x * slope);
+            let scaled = if shift == 0 {
+                prod
+            } else {
+                f32_to_f16(f16_to_f32(prod) * 2f32.powi(shift))
+            };
+            let mut y = f16_to_f32(f32_to_f16(f16_to_f32(scaled) + intercept));
+            if y < params[5] {
+                y = params[5];
+            } else if y > params[6] {
+                y = params[6];
+            }
+            let rounded = if y.is_nan() { 0.0 } else { y.round_ties_even() };
+            out[i as usize] = rounded.clamp(0.0, 255.0) as u8;
+        }
+        self.l2_write(dst, &out)
     }
 
     fn checked_addr(&self, addr: u64, len: usize) -> Result<u32, Fault> {
@@ -720,6 +809,37 @@ impl<'a> Vm<'a> {
                 let cfg = self.l2_load_w_conf;
                 self.l2_load_weights(l2_addr, ddr_addr, valid_c_num, cfg)?;
             }
+            "MFU_ACT1_CONF_STRIDE" => {}
+            "MFU_ACT1_CONF_SRC1" | "MFU_ACT1_CONF_SRC2" | "MFU_ACT1_CONF_DEST" => {
+                if insn.mnemonic() == "MFU_ACT1_CONF_DEST" {
+                    self.mfu_act1.dest_len = self.gpr(self.value(insn, "rlen") as usize);
+                    self.mfu_act1.dest_shape = self.shape(self.value(insn, "rshape") as usize);
+                }
+            }
+            "MFU_ACT1_CONF_DEQ" => {
+                let sid = self.value(insn, "sid") as usize;
+                let quant_type = self.value(insn, "quant_type") as u8;
+                if let Some(slot) = self.mfu_act1.deq_type.get_mut(sid) {
+                    *slot = quant_type;
+                }
+            }
+            "MFU_ACT1_CONF_QUANT" => {
+                self.mfu_act1.quant_type = self.value(insn, "quant_type") as u8;
+                self.mfu_act1.quant_shift = self.value(insn, "rshift_bits") as u8;
+            }
+            "MFU_ACT1_CONF" => {
+                self.mfu_act1.funct4 = self.value(insn, "funct4") as u8;
+                self.mfu_act1.is_by_channel = self.value(insn, "is_by_channel") != 0;
+                self.mfu_act1.is_16_segments = self.value(insn, "is_16_segments") != 0;
+            }
+            "MFU_ACT1_COMPUTE" => {
+                let dst = self.gpr(self.value(insn, "raddr_d1") as usize);
+                let src = self.gpr(self.value(insn, "raddr_s1") as usize);
+                let arg = self.gpr(self.value(insn, "raddr_arg") as usize);
+                let src2 = self.gpr(self.value(insn, "raddr_s2") as usize);
+                let cfg = self.mfu_act1;
+                self.mfu_act1_compute(dst, src, src2, arg, cfg)?;
+            }
             "EXTRW"
             | "EXTRAW"
             | "DM_CONF_BROADCAST"
@@ -754,13 +874,6 @@ impl<'a> Vm<'a> {
             | "PU_PDP0_COMPUTE"
             | "ACT0_SRC1_CONF"
             | "ACT0_COMPUTE"
-            | "MFU_ACT1_CONF"
-            | "MFU_ACT1_CONF_DEQ"
-            | "MFU_ACT1_CONF_DEST"
-            | "MFU_ACT1_CONF_QUANT"
-            | "MFU_ACT1_CONF_SRC1"
-            | "MFU_ACT1_CONF_SRC2"
-            | "MFU_ACT1_CONF_STRIDE"
             | "MFU_PDP1_CONF1"
             | "MFU_PDP1_CONF2"
             | "MFU_PDP1_CONF3"
@@ -772,7 +885,6 @@ impl<'a> Vm<'a> {
             | "MFU_MEMSET"
             | "MFU_TRANSPOSE"
             | "MFU_PDP1_COMPUTE"
-            | "MFU_ACT1_COMPUTE"
             | "AI2D_COMPUTE" => {
                 return Err(Fault::Unsupported {
                     pc,
@@ -1054,6 +1166,26 @@ mod tests {
         with_vm_data(program, &[], max_steps, check);
     }
 
+    fn with_vm_l2(
+        program: &Program,
+        l2: &[(u32, Vec<u8>)],
+        max_steps: u64,
+        check: impl FnOnce(&mut Vm<'_>, Result<Stop, Fault>),
+    ) {
+        let mut bus = MemBus::new("vm-test");
+        let ram = Arc::new(TestRam::new(u64::from(BASE), RAM_SIZE));
+        bus.map(ram, u64::from(BASE), MemAttrs::rw(), None)
+            .expect("map test ram");
+        bus.write_bytes(u64::from(BASE), &program.bytes, 2)
+            .expect("program image");
+        let mut vm = Vm::new(&bus, 2);
+        for (addr, bytes) in l2 {
+            vm.l2_write(*addr, bytes).expect("l2 image");
+        }
+        let result = vm.run(BASE, BASE + program.bytes.len() as u32 - 1, max_steps);
+        check(&mut vm, result);
+    }
+
     fn expect_end(result: &Result<Stop, Fault>) {
         match result {
             Ok(Stop::End { .. }) => {}
@@ -1256,6 +1388,101 @@ mod tests {
             assert_eq!(vm.gpr(5), 0x7000_0123);
             assert_eq!(vm.ccr_count(), 2);
             assert_eq!(vm.ccr(3), 8);
+        });
+    }
+
+    #[test]
+    fn mfu_act1_quantizes_with_per_channel_linefit() {
+        let mut program = Program::new();
+        program
+            .push("ADDI", &[("rd", 1), ("rs", 0), ("imm", 1)])
+            .push("ADDI", &[("rd", 2), ("rs", 0), ("imm", 1)])
+            .push("ADDI", &[("rd", 3), ("rs", 0), ("imm", 1)])
+            .push("ADDI", &[("rd", 8), ("rs", 0), ("imm", 4)])
+            .push(
+                "SS_PACK_SHAPE",
+                &[("rn", 1), ("rc", 2), ("rh", 3), ("rw", 8), ("rss", 1)],
+            )
+            .push("ADDI", &[("rd", 7), ("rs", 0), ("imm", 4)])
+            .push("LUI", &[("rd", 4), ("imm", 0x10004)])
+            .push("LUI", &[("rd", 5), ("imm", 0x10000)])
+            .push("LUI", &[("rd", 6), ("imm", 0x60000)])
+            .push(
+                "MFU_ACT1_CONF_STRIDE",
+                &[("rstride_s1", 0), ("rstride_s2", 0), ("rstride_d1", 0)],
+            )
+            .push(
+                "MFU_ACT1_CONF_SRC1",
+                &[
+                    ("rslice", 7),
+                    ("rright_repeats", 1),
+                    ("rslice_repeats", 1),
+                    ("sid", 0),
+                    ("slice_loc", 1),
+                ],
+            )
+            .push(
+                "MFU_ACT1_CONF_SRC2",
+                &[
+                    ("rleft_repeats", 1),
+                    ("rshape", 1),
+                    ("sid", 0),
+                    ("source_type", 0),
+                ],
+            )
+            .push("MFU_ACT1_CONF_DEST", &[("rlen", 7), ("rshape", 1)])
+            .push(
+                "MFU_ACT1_CONF_DEQ",
+                &[
+                    ("rscale", 0),
+                    ("rbias", 0),
+                    ("quant_type", 0),
+                    ("sid", 0),
+                    ("rshift_bits", 0),
+                ],
+            )
+            .push(
+                "MFU_ACT1_CONF_DEQ",
+                &[
+                    ("rscale", 0),
+                    ("rbias", 0),
+                    ("quant_type", 0),
+                    ("sid", 1),
+                    ("rshift_bits", 0),
+                ],
+            )
+            .push(
+                "MFU_ACT1_CONF_QUANT",
+                &[("quant_type", 1), ("rshift_bits", 0)],
+            )
+            .push(
+                "MFU_ACT1_CONF",
+                &[("funct4", 0), ("is_by_channel", 1), ("is_16_segments", 0)],
+            )
+            .push(
+                "MFU_ACT1_COMPUTE",
+                &[
+                    ("raddr_d1", 4),
+                    ("raddr_s1", 5),
+                    ("raddr_s2", 0),
+                    ("raddr_arg", 6),
+                ],
+            )
+            .push("END", &[("rs", 0)]);
+
+        let input: [f32; 4] = [0.0, 0.5, 1.0, -0.5];
+        let input_bytes: Vec<u8> = input
+            .iter()
+            .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+            .collect();
+        let arg: Vec<u8> = [0.0f32, 255.0, 255.0, 0.0, 0.0, 0.0, 255.0]
+            .iter()
+            .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+            .collect();
+        let l2 = vec![(0x1000_0000u32, input_bytes), (0x6000_0000u32, arg)];
+        with_vm_l2(&program, &l2, 100, |vm, result| {
+            expect_end(&result);
+            assert_eq!(vm.l2_read(0x1000_4000, 4).expect("out"), [0, 128, 255, 0]);
         });
     }
 
