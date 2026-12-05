@@ -4,6 +4,7 @@ pub mod cpu;
 pub mod csr;
 pub mod mmu;
 pub mod pmp;
+mod rvv_census;
 pub mod smp;
 
 // ISA definitions and the JIT now live in the TCG crate. Re-export them so

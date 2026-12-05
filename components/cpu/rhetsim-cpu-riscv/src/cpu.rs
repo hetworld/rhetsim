@@ -7,6 +7,7 @@ use crate::jit::{FastTlbEntry, HelperContext, JitCpuState, JitEngine, FAST_TLB_S
 use crate::mmu;
 use crate::pmp;
 use crate::profile::RiscvCpuType;
+use crate::rvv_census;
 use crate::smp::AtomicMonitor;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
@@ -1251,6 +1252,9 @@ impl RiscvCpu {
     /// `stval`/`mtval` (required by the RT-Smart lazy vector-enable handler).
     fn illegal_insn(&mut self) {
         let raw = self.cur_raw;
+        if matches!(raw & 0x7f, 0x07 | 0x27 | 0x57) {
+            rvv_census::record_trap(raw, self.pc);
+        }
         self.take_trap(2, raw as u64);
     }
 
@@ -2811,6 +2815,7 @@ impl RiscvCpu {
         if !self.require_vector() {
             return;
         }
+        rvv_census::record_hit(raw, self.pc);
         let opcode = raw & 0x7F;
         let funct3 = ((raw >> 12) & 7) as u8;
         let vd = ((raw >> 7) & 0x1F) as u8;
