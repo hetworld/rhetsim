@@ -1012,8 +1012,13 @@ impl RiscvCpu {
                 self.take_trap(cause, 0);
             }
             2 => {
-                // TRAP (unknown instruction)
+                // TRAP (unknown instruction): re-fetch the encoding so the
+                // illegal-instruction trap reports mtval the same way the
+                // interpreter does.
                 self.pc = state.exit_pc;
+                if let Some(raw) = self.fetch_raw_insn() {
+                    self.cur_raw = raw;
+                }
                 self.illegal_insn();
             }
             4 => {
@@ -1120,6 +1125,24 @@ impl RiscvCpu {
         true
     }
 
+    /// Re-fetch the instruction word at `self.pc` without taking traps.
+    /// Used when translated code exits with an illegal-instruction trap so
+    /// `mtval` carries the faulting encoding exactly as the interpreter does.
+    fn fetch_raw_insn(&mut self) -> Option<u32> {
+        let pa = self.translate(self.pc, mmu::AccessType::Fetch, 2).ok()?;
+        let half = self.phys_read(pa, 2) as u16;
+        if half & 0x3 != 0x3 {
+            return Some(half as u32);
+        }
+        let hi_pa = if self.pc & 0xfff == 0xffe {
+            self.translate(self.pc + 2, mmu::AccessType::Fetch, 2)
+                .ok()?
+        } else {
+            pa + 2
+        };
+        Some(((self.phys_read(hi_pa, 2) as u32) << 16) | half as u32)
+    }
+
     fn step_one_interp(&mut self) {
         let fetch_pa = match self.translate(self.pc, mmu::AccessType::Fetch, 2) {
             Ok(pa) => pa,
@@ -1133,6 +1156,7 @@ impl RiscvCpu {
 
         let (raw_insn, insn) = if half & 0x3 != 0x3 {
             if !self.cpu_type.has_compressed() {
+                self.cur_raw = half as u32;
                 self.illegal_insn();
                 return;
             }
@@ -2198,6 +2222,12 @@ impl RiscvCpu {
         (self.vreg_read_byte(0, (i / 8) as usize) >> (i % 8)) & 1 != 0
     }
 
+    /// Bit `i` of an arbitrary vector register used as a mask (bit i of the
+    /// register's byte image, not element i; element layout never applies).
+    fn vreg_mask_bit(&self, reg: u8, i: u64) -> bool {
+        (self.vreg_read_byte(reg, (i / 8) as usize) >> (i % 8)) & 1 != 0
+    }
+
     fn vmask_set(&mut self, reg: u8, i: u64) {
         let byte = (i / 8) as usize;
         let bit = 1u8 << (i % 8);
@@ -2251,8 +2281,9 @@ impl RiscvCpu {
                     u64::MAX
                 },
             )
-        } else if raw & 0x0200_0000 == 0 {
-            // vsetivli rd, uimm, vtypei
+        } else if raw & 0x4000_0000 != 0 {
+            // vsetivli rd, uimm, vtypei: bits 29:20 hold the 10-bit vtype
+            // immediate and the rs1 field holds the AVL immediate.
             (((raw >> 20) & 0x3FF) as u64, rs1 as u64)
         } else {
             // vsetvl rd, rs1, rs2
@@ -2308,13 +2339,17 @@ impl RiscvCpu {
                 return false;
             }
         };
-        if mew != 0 || nf != 0 {
+        if mew != 0 {
             self.illegal_insn();
             return false;
         }
         let base = self.regs[rs1 as usize];
         if mop == 0 && sumop == 0x08 {
             // Whole register: transfer VLEN/8 * LMUL bytes.
+            if nf != 0 {
+                self.illegal_insn();
+                return false;
+            }
             let bytes = (Self::VREG_BYTES * lmul) as usize;
             let start = self.csr.vstart as usize;
             for i in start..bytes {
@@ -2336,52 +2371,49 @@ impl RiscvCpu {
                 }
             }
             self.csr.vstart = 0;
-        } else if mop == 0 && sumop == 0x00 {
-            let vl = self.csr.vl;
-            let start = self.csr.vstart.min(vl);
-            for i in start..vl {
-                if vm == 0 && !self.vmask_bit(i) {
-                    continue;
-                }
-                let va = base.wrapping_add(i * sew);
-                let result = if store {
-                    let val = self.vreg_read_elem(vd, i, sew);
-                    self.translate(va, mmu::AccessType::Store, sew)
-                        .map(|pa| self.phys_write(pa, sew as usize, val))
-                } else {
-                    self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
-                        let val = self.phys_read(pa, sew as usize);
-                        self.vreg_write_elem(vd, i, sew, val);
-                    })
-                };
-                if let Err(fault) = result {
-                    self.csr.vstart = i;
-                    self.take_trap(fault.cause, fault.tval);
-                    return false;
-                }
-            }
-            self.csr.vstart = 0;
-        } else if mop == 0 && sumop == 0x10 && !store {
-            // Fault-only-first: stop at the first faulting element and
-            // shorten vl instead of raising the exception.
+        } else if mop == 0 && (sumop == 0x00 || (sumop == 0x10 && !store)) {
+            // Unit-stride, optionally a segment load/store (`vlseg*`/`vsseg*`,
+            // nf + 1 fields) and optionally fault-only-first (`vle*ff.v`).
+            let ff = sumop == 0x10;
+            let fields = nf as u64 + 1;
+            let group = sew * fields;
             let vl = self.csr.vl;
             let start = self.csr.vstart.min(vl);
             let mut loaded = vl;
-            for i in start..vl {
+            'segments: for i in start..vl {
                 if vm == 0 && !self.vmask_bit(i) {
                     continue;
                 }
-                let va = base.wrapping_add(i * sew);
-                let result = self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
-                    let val = self.phys_read(pa, sew as usize);
-                    self.vreg_write_elem(vd, i, sew, val);
-                });
-                if result.is_err() {
-                    loaded = i;
-                    break;
+                for f in 0..fields {
+                    let va = base.wrapping_add(i * group + f * sew);
+                    // Field f occupies the register group starting at
+                    // vd + f * LMUL (EMUL = LMUL for all our SEW/LMUL
+                    // combinations).
+                    let reg = (vd as u64 + f * lmul) as u8;
+                    let result = if store {
+                        let val = self.vreg_read_elem(reg, i, sew);
+                        self.translate(va, mmu::AccessType::Store, sew)
+                            .map(|pa| self.phys_write(pa, sew as usize, val))
+                    } else {
+                        self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
+                            let val = self.phys_read(pa, sew as usize);
+                            self.vreg_write_elem(reg, i, sew, val);
+                        })
+                    };
+                    if let Err(fault) = result {
+                        if ff {
+                            loaded = i;
+                            break 'segments;
+                        }
+                        self.csr.vstart = i;
+                        self.take_trap(fault.cause, fault.tval);
+                        return false;
+                    }
                 }
             }
-            self.csr.vl = loaded;
+            if ff {
+                self.csr.vl = loaded;
+            }
             self.csr.vstart = 0;
         } else if mop == 2 {
             // Strided: address = base + i * stride (stride is a GPR).
@@ -2462,28 +2494,82 @@ impl RiscvCpu {
             0
         };
 
-        // vmv.x.s / vmv.s.x (OPMVV/OPMVX funct6 0x10).
+        // OPMVV/OPMVX funct6 0x10: vmv.x.s / vcpop.m / vfirst.m / vmv.s.x.
+        // For OPMVV (funct3 2), the vs1 field selects the reduction:
+        // 0 = vmv.x.s, 16 = vcpop.m, 17 = vfirst.m.
         if funct6 == 0x10 && (funct3 == 2 || funct3 == 6) {
-            if funct3 == 2 {
-                // vmv.x.s rd, vs2
-                let val = self.vreg_read_elem(vs2, 0, sew);
-                let val = if bits < 64 {
-                    let s = sext(val);
-                    s as u64
-                } else {
-                    val
-                };
-                self.set_rd(vd, val);
-            } else {
+            if funct3 == 6 {
                 // vmv.s.x vd, rs1
                 self.vreg_write_elem(vd, 0, sew, xval);
+            } else {
+                match rs1 {
+                    0 => {
+                        // vmv.x.s rd, vs2
+                        let val = self.vreg_read_elem(vs2, 0, sew);
+                        let val = if bits < 64 {
+                            let s = sext(val);
+                            s as u64
+                        } else {
+                            val
+                        };
+                        self.set_rd(vd, val);
+                    }
+                    16 => {
+                        // vcpop.m rd, vs2
+                        let count = (start..vl).filter(|&i| self.vreg_mask_bit(vs2, i)).count();
+                        self.set_rd(vd, count as u64);
+                    }
+                    17 => {
+                        // vfirst.m rd, vs2
+                        let first = (start..vl).find(|&i| self.vreg_mask_bit(vs2, i));
+                        self.set_rd(vd, first.unwrap_or(u64::MAX));
+                    }
+                    _ => {
+                        self.illegal_insn();
+                        return false;
+                    }
+                }
             }
             self.mark_vector_dirty();
             self.pc += self.insn_size;
             return true;
         }
 
-        let is_compare = (0x18..=0x1F).contains(&funct6);
+        // OPMVV mask-register logic (funct6 0x18..=0x1F): operands and result
+        // are mask bit vectors, not element vectors.
+        if funct3 == 2 && (0x18..=0x1F).contains(&funct6) {
+            if vm == 0 {
+                self.illegal_insn();
+                return false;
+            }
+            for i in start..vl {
+                let a = self.vreg_mask_bit(vs2, i);
+                let b = self.vreg_mask_bit(rs1, i);
+                let r = match funct6 {
+                    0x18 => a && !b,   // vmandn.mm
+                    0x19 => a && b,    // vmand.mm
+                    0x1A => a || b,    // vmor.mm
+                    0x1B => a != b,    // vmxor.mm
+                    0x1C => a || !b,   // vmorn.mm
+                    0x1D => !(a && b), // vmnand.mm
+                    0x1E => !(a || b), // vmnor.mm
+                    _ => a == b,       // vmxnor.mm
+                };
+                if r {
+                    self.vmask_set(vd, i);
+                } else {
+                    self.vmask_clear(vd, i);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // Integer comparisons: OPIVV/OPIVX/OPIVI only (funct3 2/6 are mask
+        // logic / integer multiply forms, handled above or below).
+        let is_compare = (0x18..=0x1F).contains(&funct6) && !matches!(funct3, 2 | 6);
         for i in start..vl {
             let active = vm != 0 || self.vmask_bit(i);
             let a = self.vreg_read_elem(vs2, i, sew);
@@ -4914,6 +5000,76 @@ mod tests {
         for i in 0..16u64 {
             assert_eq!(cpu.phys_read(0x8000_0300 + i, 1), i + 11);
         }
+    }
+
+    #[test]
+    fn test_vector_mask_logic_and_reductions() {
+        let mut cpu = cpu_with(&[
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x5e03b0d7, // vmv.v.i v1, 7
+            0x66103157, // vmsne.vi v2, v1, 0  -> all ones
+            0x6613b1d7, // vmsne.vi v3, v1, 7  -> all zeros
+            0x6a21a257, // vmor.mm v4, v2, v3  -> all ones
+            0x4248a557, // vfirst.m a0, v4      -> 0
+            0x424825d7, // vcpop.m a1, v4       -> 16
+            0x4238a657, // vfirst.m a2, v3      -> -1
+            0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(20).unwrap();
+        assert_eq!(cpu.reg(5), 16);
+        assert_eq!(cpu.reg(10), 0);
+        assert_eq!(cpu.reg(11), 16);
+        assert_eq!(cpu.reg(12), u64::MAX);
+    }
+
+    #[test]
+    fn test_vector_segment_load_store() {
+        // Load two interleaved byte fields with vlseg2e8.v, scatter the fields
+        // with vse8.v, and store them back interleaved with vsseg2e8.v.
+        let mut cpu = cpu_with(&[
+            0x00000097, // auipc x1, 0
+            0x30008093, // addi x1, x1, 0x300
+            0x00000117, // auipc x2, 0
+            0x37810113, // addi x2, x2, 0x378 -> x2 = 0x380
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x22008107, // vlseg2e8.v v2, (x1)
+            0x22010127, // vsseg2e8.v v2, (x2)
+            0x10008093, // addi x1, x1, 0x100 -> 0x400
+            0x02008127, // vse8.v v2, (x1)
+            0x08008093, // addi x1, x1, 0x80 -> 0x480
+            0x020081a7, // vse8.v v3, (x1)
+            0x00000073, // ecall
+        ]);
+        let data: Vec<u8> = (1..=32).collect();
+        cpu.load_binary(&data, 0x300);
+        enable_vector(&mut cpu);
+        cpu.exec(20).unwrap();
+        for i in 0..16u64 {
+            assert_eq!(cpu.phys_read(0x8000_0300 + i, 1), i + 1);
+            assert_eq!(cpu.phys_read(0x8000_0380 + i, 1), i + 1);
+            assert_eq!(cpu.phys_read(0x8000_0400 + i, 1), 2 * i + 1);
+            assert_eq!(cpu.phys_read(0x8000_0480 + i, 1), 2 * i + 2);
+        }
+    }
+
+    #[test]
+    fn test_vector_vsetvl_forms() {
+        let mut cpu = cpu_with(&[
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x00800593, // addi a1, zero, 8
+            0x05000613, // addi a2, zero, 0x50 (e32, m1, ta, mu)
+            0x80c5f557, // vsetvl a0, a1, a2
+            0xc5027357, // vsetivli t1, 4, e32, m1, ta, mu
+            0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(5), 16);
+        assert_eq!(cpu.reg(10), 4); // vsetvl: min(AVL=8, VLMAX=4)
+        assert_eq!(cpu.reg(6), 4); // vsetivli uimm=4
+        assert_eq!(cpu.csr().vtype, 0x50);
+        assert_eq!(cpu.csr().vl, 4);
     }
 
     #[test]
