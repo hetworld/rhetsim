@@ -170,6 +170,9 @@ fn print_usage() {
     );
     eprintln!("  --dump-mem <addr:len>  Hex-dump guest DRAM at exit (hex, repeatable)");
     eprintln!(
+        "  --dump-mem-bin <addr:len:path>  Write guest DRAM bytes to a file at exit (repeatable)"
+    );
+    eprintln!(
         "  --dump-mem-at-ms <n>  Dump --dump-mem ranges once at guest time n ms (sequential path)"
     );
     eprintln!(
@@ -1100,6 +1103,7 @@ pub(crate) fn boot_riscv_linux(
 ) {
     let boot = &manifest.boot;
     let mem_dumps = parse_mem_dumps(args);
+    let mem_bin_dumps = parse_mem_bin_dumps(args);
     let mttcg = match mttcg::MttcgConfig::from_args(args) {
         Ok(config) => config,
         Err(err) => {
@@ -2272,6 +2276,7 @@ pub(crate) fn boot_riscv_linux(
                         if now >= at {
                             if let Some(dram) = dump_dram.as_ref() {
                                 dump_guest_memory(dram, dump_base, &mem_dumps);
+                                dump_guest_memory_bin(dram, dump_base, &mem_bin_dumps);
                             }
                             dump_done = true;
                         }
@@ -2383,14 +2388,13 @@ pub(crate) fn boot_riscv_linux(
                         let _ = writer.flush();
                     }
                 }
-                if !interactive {
-                    if all_output[output_base..]
+                if !interactive
+                    && all_output[output_base..]
                         .windows(INIT_OK_MARKER.len())
                         .any(|w| w == INIT_OK_MARKER)
-                    {
-                        info!(target: "boot", "initramfs /init reached; stopping early");
-                        break;
-                    }
+                {
+                    info!(target: "boot", "initramfs /init reached; stopping early");
+                    break;
                 }
 
                 if !interactive {
@@ -2516,6 +2520,9 @@ pub(crate) fn boot_riscv_linux(
         if let Some(dram) = dump_dram.as_ref() {
             dump_guest_memory(dram, dump_base, &mem_dumps);
         }
+    }
+    if let Some(dram) = dump_dram.as_ref() {
+        dump_guest_memory_bin(dram, dump_base, &mem_bin_dumps);
     }
 
     timeline::record(
@@ -2726,6 +2733,24 @@ fn parse_mem_dumps(args: &[String]) -> Vec<(u64, usize)> {
         .collect()
 }
 
+/// Parse repeatable `--dump-mem-bin ADDR:LEN:PATH` options; the path names a
+/// file that receives the raw guest DRAM bytes at exit.
+fn parse_mem_bin_dumps(args: &[String]) -> Vec<(u64, usize, String)> {
+    parse_str_all(args, "--dump-mem-bin")
+        .into_iter()
+        .map(|spec| {
+            let mut parts = spec.splitn(3, ':');
+            let (Some(addr), Some(len), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                error!(target: "boot", "invalid --dump-mem-bin '{spec}' (want ADDR:LEN:PATH)");
+                std::process::exit(2);
+            };
+            let (addr, len) = parse_mem_dump_spec(&format!("{addr}:{len}"));
+            (addr, len, path.to_string())
+        })
+        .collect()
+}
+
 /// Parse repeatable `--uart-input-at MS:PATH` chunks; `MS` is guest time in
 /// milliseconds.
 fn parse_timed_uart_inputs(args: &[String], flag: &str, timebase_hz: u64) -> Vec<(u64, Vec<u8>)> {
@@ -2800,6 +2825,32 @@ fn dump_guest_memory(dram: &rhetsim_mem_dram::Dram, base: u64, ranges: &[(u64, u
                 target: "boot",
                 "  {:08X}: {}", addr + (line * 16) as u64, hex.trim_end()
             );
+        }
+    }
+}
+
+/// Write raw guest DRAM ranges to files at exit.
+fn dump_guest_memory_bin(
+    dram: &rhetsim_mem_dram::Dram,
+    base: u64,
+    ranges: &[(u64, usize, String)],
+) {
+    for (addr, len, path) in ranges {
+        let Some(offset) = addr.checked_sub(base) else {
+            warn!(target: "boot", "binary dump range 0x{addr:X} is below DRAM base 0x{base:X}");
+            continue;
+        };
+        let mut buf = vec![0u8; *len];
+        if let Err(err) = dram.read_bytes(offset, &mut buf) {
+            warn!(target: "boot", "binary dump of 0x{addr:X}+0x{len:X} failed: {err}");
+            continue;
+        }
+        match std::fs::write(path, &buf) {
+            Ok(()) => info!(
+                target: "boot",
+                "binary memory dump 0x{:X}..0x{:X} -> {}", addr, addr + *len as u64, path
+            ),
+            Err(err) => warn!(target: "boot", "writing binary dump '{path}' failed: {err}"),
         }
     }
 }
