@@ -1287,15 +1287,17 @@ pub(crate) fn boot_riscv_linux(
     // The K230 PLIC auto-completes a claim read: the vendor RT-Smart handler
     // claims in a loop and never writes the completion register.
     let plic_auto_complete = cfg_bool(&plic_desc.config, "auto_complete_claims", false);
-    // The K230's two core subsystems have separate hart-id namespaces: each
-    // sees local hart 0 and its own M/S CLINT/PLIC view.
-    let local_core_view = cfg_bool(&clint_desc.config, "local_core_view", false)
-        || cfg_bool(&plic_desc.config, "local_core_view", false);
-
     // Optional big-core firmware: the extra harts boot their own image (K230:
     // big-core OpenSBI with an RT-Smart payload) instead of the little-core
     // OpenSBI payload. The big-core image uses its embedded FW_FDT.
     let big_core_fw_path = parse_str_opt(args, "--big-core-firmware");
+    // The K230's two core subsystems have separate hart-id namespaces: each
+    // sees local hart 0 and its own M/S CLINT/PLIC view. That arrangement only
+    // holds when the extra hart runs its own firmware; a standard multi-hart
+    // cluster booting one OpenSBI image keeps distinct hartids 0..N-1.
+    let local_core_view = big_core_fw_path.is_some()
+        && (cfg_bool(&clint_desc.config, "local_core_view", false)
+            || cfg_bool(&plic_desc.config, "local_core_view", false));
     let big_core_addr = parse_addr_opt(args, "--big-core-addr", 0x0020_0000u64);
     let big_core_data = big_core_fw_path
         .as_deref()
@@ -1598,7 +1600,7 @@ pub(crate) fn boot_riscv_linux(
             clint_harts,
             clint_base,
         ));
-        clint.set_local_core_view(cfg_bool(&clint_desc.config, "local_core_view", false));
+        clint.set_local_core_view(local_core_view);
         let plic = Arc::new(rhetsim_intc_plic::Plic::new(
             &plic_desc.id,
             plic_sources,
@@ -1606,7 +1608,7 @@ pub(crate) fn boot_riscv_linux(
             plic_base,
         ));
         plic.set_auto_complete_claims(plic_auto_complete);
-        plic.set_local_core_view(cfg_bool(&plic_desc.config, "local_core_view", false));
+        plic.set_local_core_view(local_core_view);
         let mut bus = MemBus::new("sys-bus");
         bus.map(
             dram.clone() as Arc<dyn MemTarget>,
