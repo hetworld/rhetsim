@@ -6,10 +6,11 @@
 //!
 //! K3.1 adds the instruction layer: [`isa`] holds the full GNNE encoding
 //! table and decoder extracted from the nncase K230 compiler, and [`vm`]
-//! interprets the scalar/control/configuration subset (ALU, branches, loads
-//! and stores, CCR/MMU/shape registers, `END`/`INTR`/fences). Compute
-//! instructions still fault as unsupported and the MMIO path keeps the K3.0
-//! immediate-completion behavior until the compute model lands.
+//! interprets the instruction set (scalar/control, L2 transfers, MFU, and
+//! the DM/PU/ACT0/PDP0 compute pipeline).  Enabling the unit through the
+//! control register runs the patched program between the start/end PCs,
+//! after mirroring the CPU-visible L2 tensor-table window into internal
+//! bank 0, and completes the status/IRQ handshake.
 //!
 //! The vendor kernel driver is only an IRQ/poll shim. The nncase K230 runtime
 //! maps the register file through `/dev/mem` and drives it directly, so the
@@ -19,6 +20,7 @@
 pub mod isa;
 pub mod vm;
 
+use crate::vm::{Stop, Vm};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace;
 use rhetsim_core::error::OmniResult;
@@ -55,6 +57,17 @@ pub const CTRL_ENABLE: u32 = 1 << 0;
 pub const CTRL_CPU_INTR_CLEAR: u32 = 1 << 2;
 /// Enter debug mode.
 pub const CTRL_DEBUG_MODE: u32 = 1 << 3;
+
+/// CPU-visible KPU L2 window.  The nncase runtime maps 512 bytes at this
+/// physical address and writes the tensor address table there; the program
+/// reads the same bytes from internal L2 bank 0 with `LW rd, x0, offset`.
+pub const L2_WINDOW_BASE: u64 = 0x8000_0000;
+/// Size of the tensor address table window.
+pub const L2_WINDOW_LEN: usize = 512;
+/// Instruction budget used when the timeout register is zero.
+const DEFAULT_STEP_BUDGET: u64 = 50_000_000;
+/// Hard cap on the per-job instruction budget.
+const MAX_STEP_BUDGET: u64 = 200_000_000;
 
 /// `kpu_work_status` field shift in status word 0.
 pub const STATUS_WORK_SHIFT: u32 = 14;
@@ -226,6 +239,73 @@ impl Kpu {
         (state.last_start_pc, state.last_end_pc)
     }
 
+    /// Execute the enabled job with the interpreter and update the status
+    /// handshake.  Faults and step-limit exhaustion set the error status and
+    /// still raise the interrupt so the runtime never hangs.
+    fn run_job(&self, state: &mut KpuState) {
+        let bus = self.bus.read().expect("kpu bus lock poisoned").clone();
+        let Some(bus) = bus else {
+            // Unit tests without a bus keep the immediate-completion mode.
+            state.complete_job();
+            return;
+        };
+        let mut vm = Vm::new(&bus, self.initiator);
+        // Mirror the CPU-visible L2 window into internal bank 0 before the
+        // program reads the tensor address table.
+        if let Ok(table) = bus.read_bytes(L2_WINDOW_BASE, L2_WINDOW_LEN, self.initiator) {
+            let _ = vm.l2_write(0, &table);
+        }
+        let timeout = u64::from(state.read_u32(REG_TIME_OUT));
+        let budget = if timeout == 0 {
+            DEFAULT_STEP_BUDGET
+        } else {
+            timeout.saturating_mul(1000).min(MAX_STEP_BUDGET)
+        };
+        let start = state.last_start_pc;
+        match vm.run(start, state.last_end_pc, budget) {
+            Ok(Stop::End { steps, .. }) | Ok(Stop::Interrupt { steps, .. }) => {
+                tracing::trace!(
+                    target: trace::MMIO,
+                    unit = "kpu",
+                    steps,
+                    "kpu: complete"
+                );
+                state.complete_job();
+            }
+            Ok(Stop::PcOutOfRange { pc, .. }) if pc > state.last_end_pc => {
+                // The runtime's end PC may cut the program before its END.
+                state.complete_job();
+            }
+            Ok(Stop::PcOutOfRange { pc, .. }) => {
+                Self::fail_job(state, "pc below start");
+                tracing::warn!(target: trace::MMIO, unit = "kpu", pc, "kpu: pc fault");
+            }
+            Ok(Stop::StepLimit { pc, steps }) => {
+                Self::fail_job(state, "step limit");
+                tracing::warn!(
+                    target: trace::MMIO,
+                    unit = "kpu",
+                    pc,
+                    steps,
+                    "kpu: step limit"
+                );
+            }
+            Err(fault) => {
+                Self::fail_job(state, "instruction fault");
+                tracing::warn!(target: trace::MMIO, unit = "kpu", %fault, "kpu: fault");
+            }
+        }
+    }
+
+    fn fail_job(state: &mut KpuState, reason: &str) {
+        state.work_status = WORK_ERROR;
+        state.exception = 1;
+        state.intr_status = true;
+        state.intr_num = 0;
+        state.refresh_status();
+        tracing::warn!(target: trace::MMIO, unit = "kpu", reason, "kpu: error");
+    }
+
     fn handle_ctrl_write(&self, state: &mut KpuState, end: usize) {
         let value = state.read_u32(REG_CTRL);
         // A 32-bit store at 0x128 carries the value with an implicit all-ones
@@ -249,9 +329,8 @@ impl Kpu {
                 end_pc = state.last_end_pc,
                 "kpu: enable"
             );
-            // K3.0: no instruction execution yet; complete the job so the
-            // runtime's poll/status handshake advances.
-            state.complete_job();
+            // Run the patched program from the runtime-provided range.
+            self.run_job(state);
         } else if !now_enabled && state.enabled {
             state.enabled = false;
             state.work_status = WORK_IDLE;

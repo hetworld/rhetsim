@@ -3199,6 +3199,39 @@ pub fn is_16bit(opcode: u8) -> bool {
     )
 }
 
+/// Encode one instruction with the ISA table. Fields not given are zero
+/// (the selector field falls back to the class selector). Returns `None`
+/// for an unknown mnemonic.
+pub fn encode(mnemonic: &str, fields: &[(&str, u32)]) -> Option<Vec<u8>> {
+    let def = INSTRUCTIONS.iter().find(|d| d.mnemonic == mnemonic)?;
+    let selector_name = selector_field(def.opcode);
+    let mut raw = u32::from(def.opcode);
+    let mut shift = 7u32;
+    for field in def.fields {
+        let provided = fields
+            .iter()
+            .find(|(name, _)| *name == field.name)
+            .map(|(_, value)| *value);
+        let value = match provided {
+            Some(value) => value,
+            None if Some(field.name) == selector_name => def.selector.unwrap_or(0),
+            None => 0,
+        };
+        let mask = if field.width >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << field.width) - 1
+        };
+        raw |= (value & mask) << shift;
+        shift += u32::from(field.width);
+    }
+    if def.bits == 16 {
+        Some((raw as u16).to_le_bytes().to_vec())
+    } else {
+        Some(raw.to_le_bytes().to_vec())
+    }
+}
+
 /// Maximum number of fields in any instruction (`PU_COMPUTE_CONF` has 9).
 pub const MAX_FIELDS: usize = 16;
 

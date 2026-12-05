@@ -1923,7 +1923,7 @@ fn sign_extend(value: u32, bits: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::isa::{selector_field, INSTRUCTIONS};
+    use crate::isa;
     use rhetsim_core::error::OmniResult;
     use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
     use std::sync::{Arc, RwLock};
@@ -1994,36 +1994,7 @@ mod tests {
     /// Encode one instruction with the ISA table. Fields not given are zero
     /// (the selector field falls back to the class selector).
     fn encode(mnemonic: &str, fields: &[(&str, u32)]) -> Vec<u8> {
-        let def = INSTRUCTIONS
-            .iter()
-            .find(|d| d.mnemonic == mnemonic)
-            .unwrap_or_else(|| panic!("no instruction {mnemonic}"));
-        let selector_name = selector_field(def.opcode);
-        let mut raw = u32::from(def.opcode);
-        let mut shift = 7u32;
-        for field in def.fields {
-            let provided = fields
-                .iter()
-                .find(|(name, _)| *name == field.name)
-                .map(|(_, value)| *value);
-            let value = match provided {
-                Some(value) => value,
-                None if Some(field.name) == selector_name => def.selector.unwrap_or(0),
-                None => 0,
-            };
-            let mask = if field.width >= 32 {
-                u32::MAX
-            } else {
-                (1u32 << field.width) - 1
-            };
-            raw |= (value & mask) << shift;
-            shift += u32::from(field.width);
-        }
-        if def.bits == 16 {
-            (raw as u16).to_le_bytes().to_vec()
-        } else {
-            raw.to_le_bytes().to_vec()
-        }
+        isa::encode(mnemonic, fields).unwrap_or_else(|| panic!("no instruction {mnemonic}"))
     }
 
     struct Program {
