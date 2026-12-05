@@ -23,6 +23,7 @@ rhetsim-disk-image  = { path = "../../components/storage/rhetsim-disk-image" }
 rhetsim-io-sdhci    = { path = "../../components/storage/rhetsim-io-sdhci" }
 rhetsim-io-rng      = { path = "../../components/io/rhetsim-io-rng" }
 rhetsim-io-i2c-dw   = { workspace = true }
+rhetsim-io-k230-media = { workspace = true }
 rhetsim-misc-k230   = { workspace = true }
 rhetsim-io-mailbox  = { path = "../../components/io/rhetsim-io-mailbox" }
 rhetsim-virtio-net   = { path = "../../components/net/rhetsim-virtio-net" }

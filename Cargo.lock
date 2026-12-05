@@ -654,6 +654,7 @@ dependencies = [
  "rhetsim-intc-gicv3",
  "rhetsim-intc-plic",
  "rhetsim-io-i2c-dw",
+ "rhetsim-io-k230-media",
  "rhetsim-io-mailbox",
  "rhetsim-io-rng",
  "rhetsim-io-sdhci",
@@ -807,6 +808,14 @@ dependencies = [
 
 [[package]]
 name = "rhetsim-io-i2c-dw"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "tracing",
+]
+
+[[package]]
+name = "rhetsim-io-k230-media"
 version = "0.1.0"
 dependencies = [
  "rhetsim-core",

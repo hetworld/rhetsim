@@ -12,7 +12,7 @@
 
 mod device;
 
-pub use device::{lt9611, ov5647, I2cDevice, RegisterSlave};
+pub use device::{lt9611, ov5647, ov5647_with_hook, I2cDevice, RegisterSlave, StreamHook};
 
 use rhetsim_core::diag::trace;
 use rhetsim_core::error::OmniResult;

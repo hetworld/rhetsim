@@ -614,7 +614,18 @@ impl RiscvCpu {
                     8 => MemAccessSize::U64,
                     _ => MemAccessSize::U8,
                 };
-                bus.read(addr, access_size, self.initiator).unwrap_or(0)
+                match bus.read(addr, access_size, self.initiator) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        tracing::trace!(
+                            target: trace_cat::MMIO,
+                            addr = format_args!("0x{addr:X}"),
+                            size,
+                            "unmapped read"
+                        );
+                        0
+                    }
+                }
             }
         }
     }
@@ -647,7 +658,15 @@ impl RiscvCpu {
                     8 => MemAccessSize::U64,
                     _ => MemAccessSize::U8,
                 };
-                let _ = bus.write(addr, access_size, val, self.initiator);
+                if bus.write(addr, access_size, val, self.initiator).is_err() {
+                    tracing::trace!(
+                        target: trace_cat::MMIO,
+                        addr = format_args!("0x{addr:X}"),
+                        size,
+                        val = format_args!("0x{val:X}"),
+                        "unmapped write"
+                    );
+                }
             }
         }
     }

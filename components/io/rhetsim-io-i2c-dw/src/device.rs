@@ -5,6 +5,15 @@
 //! (8-bit pointer).  Both ACK every transfer; the sensor seeds the chip-id
 //! and exposure registers the driver reads back during probe.
 
+use std::sync::Arc;
+
+/// Callback invoked when the sensor's streaming-control register changes.
+///
+/// The argument is `true` for stream-on and `false` for stream-off.  The
+/// media model uses it as the synthetic frame clock: once the driver starts
+/// the sensor, the ISP starts reporting frame events.
+pub type StreamHook = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// A device on the bus, addressed by its 7-bit I2C address.
 pub trait I2cDevice: Send {
     /// Select the device for the next transfer; returning `false` NACKs it.
@@ -28,6 +37,8 @@ pub struct RegisterSlave {
     pointer: usize,
     address_bytes: [u8; 2],
     received: usize,
+    stream_register: Option<usize>,
+    stream_hook: Option<StreamHook>,
 }
 
 impl RegisterSlave {
@@ -40,7 +51,15 @@ impl RegisterSlave {
             pointer: 0,
             address_bytes: [0; 2],
             received: 0,
+            stream_register: None,
+            stream_hook: None,
         }
+    }
+
+    /// Trigger `hook` when `register` is written, with the value's bit 0.
+    pub fn set_stream_hook(&mut self, register: usize, hook: StreamHook) {
+        self.stream_register = Some(register);
+        self.stream_hook = Some(hook);
     }
 
     /// Seed a register value (used by the presets).
@@ -76,6 +95,11 @@ impl I2cDevice for RegisterSlave {
             if let Some(slot) = self.registers.get_mut(self.pointer) {
                 *slot = byte;
             }
+            if Some(self.pointer) == self.stream_register {
+                if let Some(hook) = &self.stream_hook {
+                    hook(byte & 1 != 0);
+                }
+            }
             self.pointer = (self.pointer + 1) % self.registers.len();
         }
     }
@@ -103,6 +127,13 @@ pub fn ov5647(address: u8) -> RegisterSlave {
     slave.set(0x350B, 0x10);
     slave.set(0x3501, 0x02);
     slave.set(0x3502, 0xA0);
+    slave
+}
+
+/// OV5647 whose stream-enable register (`0x0100`) drives `hook`.
+pub fn ov5647_with_hook(address: u8, hook: StreamHook) -> RegisterSlave {
+    let mut slave = ov5647(address);
+    slave.set_stream_hook(0x0100, hook);
     slave
 }
 

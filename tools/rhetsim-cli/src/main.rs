@@ -56,6 +56,10 @@ const IDLE_HORIZON_TICKS: u64 = 3600 * TIMEBASE_HZ;
 const IDLE_BATCH_ROUNDS: u64 = 10_000;
 /// Marker printed by the initramfs /init.
 const INIT_OK_MARKER: &[u8] = b"RHETSIM_INIT_OK";
+/// Login banner printed by the official K230 Linux image on the little core.
+/// The media-chain stop hook waits for it so the boot is complete before the
+/// simulator stops.
+const K230_MEDIA_BOOT_MARKER: &[u8] = b"canaan login:";
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::Elf;
 use tracing::{debug, error, info, trace, warn};
@@ -159,6 +163,7 @@ fn print_usage() {
     eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
     eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
     eprintln!("  --aux-uart-log <path>  Write a second UART's output to a file (batch mode)");
+    eprintln!("  --k230-media-frames <N>  Stop after N synthetic media frames (ISP/VSE)");
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
     eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
     eprintln!("  --aux-uart-input <path>  Bytes fed to the second UART as guest input");
@@ -1312,6 +1317,10 @@ pub(crate) fn boot_riscv_linux(
                 std::process::exit(1);
             }
         });
+    // Optional media-chain stop hook: stop after N VSE frames once the model
+    // has run, so the media test does not need the full loop budget.
+    let media_frame_limit =
+        parse_str_opt(args, "--k230-media-frames").and_then(|value| value.parse::<u64>().ok());
     if big_core_data.is_some() && num_harts < 2 {
         error!(target: "boot", "--big-core-firmware requires at least two harts");
         std::process::exit(1);
@@ -1695,6 +1704,32 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "boot", "  SDHCI   @ 0x{:08X}  (IRQ {})", sd_base, sd_irq);
         }
 
+        // ISP register file. Built before the I2C controllers so the OV5647
+        // stream-enable write can be used as the synthetic frame clock.
+        let mut isp_unit = None;
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-io-k230-isp")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9000_0000);
+            let isp = Arc::new(rhetsim_io_k230_media::K230Isp::new(&desc.id, base));
+            isp.set_initiator(cfg_u64(&desc.config, "initiator_id", 5) as u32);
+            for (port, default_irq) in [("mi", 127u32), ("fe", 128), ("irq", 129)] {
+                let irq = find_irq_number_for_port(manifest, &desc.id, port).unwrap_or(default_irq);
+                isp.attach_irq_port(port, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            bus.map(
+                isp.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  ISP     @ 0x{:08X}  (IRQ 127..129)", base);
+            isp_unit = Some(isp);
+        }
+
         // DesignWare I2C controllers with their attached register-file
         // slaves (the media path probes OV5647 on i2c3 and LT9611 on i2c4).
         for desc in manifest
@@ -1705,7 +1740,7 @@ pub(crate) fn boot_riscv_linux(
             let base = find_target_base(manifest, &desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x9140_5000);
-            let mut i2c = build_i2c(desc, base);
+            let i2c = build_i2c(desc, base, isp_unit.as_ref());
             if let Some(irq) = find_irq_number(manifest, &desc.id) {
                 i2c.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
             }
@@ -1887,6 +1922,65 @@ pub(crate) fn boot_riscv_linux(
             .unwrap();
             info!(target: "boot", "  AI2D    @ 0x{:08X}  (IRQ {})", base, irq);
             ai2d_unit = Some(ai2d);
+        }
+
+        // Media pipeline: CSI/VI and ISP register files plus the DeWarp/VSE
+        // frame writer. The VSE injects deterministic frames into the VB
+        // buffers programmed by the kernel and raises IRQ 204.
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-io-k230-csi")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9000_9000);
+            let csi = Arc::new(rhetsim_io_k230_media::K230Csi::new(&desc.id, base));
+            bus.map(
+                csi.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  CSI     @ 0x{:08X}", base);
+        }
+        let mut vse_unit = None;
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-io-k230-vse")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9000_8000);
+            let vse = Arc::new(rhetsim_io_k230_media::K230Vse::new(&desc.id, base));
+            vse.set_initiator(cfg_u64(&desc.config, "initiator_id", 4) as u32);
+            for (port, default_irq) in [("dwe", 130u32), ("irq", 204)] {
+                let irq = find_irq_number_for_port(manifest, &desc.id, port).unwrap_or(default_irq);
+                vse.attach_irq_port(port, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            bus.map(
+                vse.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  VSE     @ 0x{:08X}  (IRQ 204)", base);
+            vse_unit = Some(vse);
+        }
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-io-k230-dsi")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9085_0000);
+            let dsi = Arc::new(rhetsim_io_k230_media::K230Dsi::new(&desc.id, base));
+            bus.map(
+                dsi.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  DSI     @ 0x{:08X}", base);
         }
 
         // The finisher inherits the QEMU virt address, which some boards use
@@ -2071,6 +2165,18 @@ pub(crate) fn boot_riscv_linux(
         }
         if let Some(ai2d) = &ai2d_unit {
             ai2d.set_bus(Arc::clone(&bus));
+        }
+        if let Some(vse) = &vse_unit {
+            vse.set_bus(Arc::clone(&bus));
+            if let Some(limit) = media_frame_limit {
+                vse.set_frame_limit(limit);
+            }
+        }
+        if let Some(isp) = &isp_unit {
+            isp.set_bus(Arc::clone(&bus));
+            if let Some(limit) = media_frame_limit {
+                isp.set_frame_limit(limit);
+            }
         }
 
         // The UART IRQ comes from the manifest (QEMU virt uses source 10; the
@@ -2293,11 +2399,58 @@ pub(crate) fn boot_riscv_linux(
             let mut timed_uart_sent = vec![false; timed_uart_inputs.len()];
             let mut timed_aux_sent = vec![false; timed_aux_inputs.len()];
             let mut dump_done = false;
+            let mut media_kpu_baseline: Option<u64> = None;
+            let mut media_limit_steps: Option<u64> = None;
 
             while cpus.iter().any(|c| !c.is_halted())
                 && boot_steps < max_steps
                 && !boot_stop.load(Ordering::Relaxed)
             {
+                // Media-chain stop hook: once the modelled frame sources have
+                // produced the requested number of frames, wait for the KPU to
+                // finish the inference that frame started, then stop.
+                if let Some(limit) = media_frame_limit {
+                    let media_frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
+                        + isp_unit.as_ref().map(|isp| isp.frames()).unwrap_or(0);
+                    // Keep the little core running until the official image
+                    // reaches its login prompt; the media test asserts that
+                    // marker, and stopping earlier would look like a failed
+                    // Linux boot.
+                    let linux_ready = all_output
+                        .windows(K230_MEDIA_BOOT_MARKER.len())
+                        .any(|window| window == K230_MEDIA_BOOT_MARKER);
+                    if media_frames >= limit {
+                        let jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
+                        match media_kpu_baseline {
+                            None => {
+                                media_kpu_baseline = Some(jobs);
+                                media_limit_steps = Some(boot_steps);
+                            }
+                            Some(baseline) if jobs > baseline && linux_ready => {
+                                info!(
+                                    target: "boot",
+                                    "k230-media: frame limit reached: frames={} kpu_jobs={}",
+                                    media_frames, jobs
+                                );
+                                boot_stop.store(true, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                        if linux_ready && !boot_stop.load(Ordering::Relaxed) {
+                            if let Some(seen) = media_limit_steps {
+                                if boot_steps.saturating_sub(seen) > 1_000_000_000 {
+                                    info!(
+                                        target: "boot",
+                                        "k230-media: frame limit reached without a KPU job: frames={} kpu_jobs={}",
+                                        media_frames, jobs
+                                    );
+                                    boot_stop.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Scripted UART input becomes visible once virtual time passes
                 // the requested delay; the bytes stay queued in the UART RX FIFO
                 // until the guest reads them.
@@ -2505,6 +2658,24 @@ pub(crate) fn boot_riscv_linux(
             }
         }
 
+        if vse_unit.is_some() || isp_unit.is_some() {
+            let jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
+            let frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
+                + isp_unit.as_ref().map(|isp| isp.frames()).unwrap_or(0);
+            let first_sum = if let Some(isp) = isp_unit.as_ref() {
+                isp.first_checksum()
+            } else {
+                vse_unit
+                    .as_ref()
+                    .map(|vse| vse.first_checksum())
+                    .unwrap_or(0)
+            };
+            info!(
+                target: "boot",
+                "k230-media: summary frames={} kpu_jobs={} first_sum=0x{:08x}",
+                frames, jobs, first_sum
+            );
+        }
         steps_total += boot_steps;
         idle_ticks_total += boot_idle_ticks;
 
@@ -2971,6 +3142,10 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-io-i2c-dw",
         "rhetsim-io-gpio-k230",
         "rhetsim-misc-k230-sysctl",
+        "rhetsim-io-k230-csi",
+        "rhetsim-io-k230-isp",
+        "rhetsim-io-k230-vse",
+        "rhetsim-io-k230-dsi",
         "rhetsim-intc-clint",
         "rhetsim-intc-plic",
         "rhetsim-intc-gicv3",
@@ -2980,7 +3155,12 @@ fn component_registry() -> ComponentRegistry {
     ] {
         let caps = if matches!(
             kind,
-            "rhetsim-accel-npu" | "rhetsim-accel-kpu" | "rhetsim-accel-ai2d" | "rhetsim-io-i2c-dw"
+            "rhetsim-accel-npu"
+                | "rhetsim-accel-kpu"
+                | "rhetsim-accel-ai2d"
+                | "rhetsim-io-i2c-dw"
+                | "rhetsim-io-k230-isp"
+                | "rhetsim-io-k230-vse"
         ) {
             UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
         } else {
@@ -3186,7 +3366,7 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         }
         "rhetsim-io-i2c-dw" => {
             let base = cfg_u64(&desc.config, "base", 0x9140_5000);
-            Ok(Box::new(build_i2c(desc, base)))
+            Ok(Box::new(build_i2c(desc, base, None)))
         }
         "rhetsim-io-gpio-k230" => {
             let base = cfg_u64(&desc.config, "base", 0x9140_B000);
@@ -3195,6 +3375,30 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         "rhetsim-misc-k230-sysctl" => {
             let base = cfg_u64(&desc.config, "base", 0x9110_0000);
             Ok(Box::new(rhetsim_misc_k230::K230Sysctl::new(&desc.id, base)))
+        }
+        "rhetsim-io-k230-csi" => {
+            let base = cfg_u64(&desc.config, "base", 0x9000_9000);
+            Ok(Box::new(rhetsim_io_k230_media::K230Csi::new(
+                &desc.id, base,
+            )))
+        }
+        "rhetsim-io-k230-isp" => {
+            let base = cfg_u64(&desc.config, "base", 0x9000_0000);
+            Ok(Box::new(rhetsim_io_k230_media::K230Isp::new(
+                &desc.id, base,
+            )))
+        }
+        "rhetsim-io-k230-vse" => {
+            let base = cfg_u64(&desc.config, "base", 0x9000_8000);
+            let vse = rhetsim_io_k230_media::K230Vse::new(&desc.id, base);
+            vse.set_initiator(cfg_u64(&desc.config, "initiator_id", 4) as u32);
+            Ok(Box::new(vse))
+        }
+        "rhetsim-io-k230-dsi" => {
+            let base = cfg_u64(&desc.config, "base", 0x9085_0000);
+            Ok(Box::new(rhetsim_io_k230_media::K230Dsi::new(
+                &desc.id, base,
+            )))
         }
         "rhetsim-io-sdhci" => {
             let base = cfg_u64(&desc.config, "base", 0x9158_0000);
@@ -3320,7 +3524,11 @@ fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String
 }
 
 /// Build a DesignWare I2C controller with the slaves named in its config.
-fn build_i2c(desc: &UnitDesc, base: u64) -> rhetsim_io_i2c_dw::DwI2c {
+fn build_i2c(
+    desc: &UnitDesc,
+    base: u64,
+    isp: Option<&Arc<rhetsim_io_k230_media::K230Isp>>,
+) -> rhetsim_io_i2c_dw::DwI2c {
     let mut i2c = rhetsim_io_i2c_dw::DwI2c::new(&desc.id, base);
     if let Some(devices) = desc
         .config
@@ -3337,9 +3545,20 @@ fn build_i2c(desc: &UnitDesc, base: u64) -> rhetsim_io_i2c_dw::DwI2c {
                 .and_then(|value| value.as_str())
                 .unwrap_or("")
             {
-                "ov5647" => {
-                    i2c.attach_device(address, Box::new(rhetsim_io_i2c_dw::ov5647(address)))
-                }
+                "ov5647" => match isp {
+                    Some(isp) => {
+                        let isp = isp.clone();
+                        let hook: rhetsim_io_i2c_dw::StreamHook =
+                            Arc::new(move |enabled| isp.sensor_stream(enabled));
+                        i2c.attach_device(
+                            address,
+                            Box::new(rhetsim_io_i2c_dw::ov5647_with_hook(address, hook)),
+                        );
+                    }
+                    None => {
+                        i2c.attach_device(address, Box::new(rhetsim_io_i2c_dw::ov5647(address)));
+                    }
+                },
                 "lt9611" => {
                     i2c.attach_device(address, Box::new(rhetsim_io_i2c_dw::lt9611(address)))
                 }

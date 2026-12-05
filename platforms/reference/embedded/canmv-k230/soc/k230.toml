@@ -76,10 +76,41 @@ kind = "rhetsim-accel-ai2d"
 base         = 0x80400C00
 initiator_id = 3
 
+# Media pipeline: CSI/VI, ISP and the DeWarp/VSE frame writer. The VSE writes
+# synthetic frames into the VB buffers the kernel programs and raises the
+# frame-done interrupt (PLIC 204).
+[[units]]
+id   = "csi0"
+kind = "rhetsim-io-k230-csi"
+[units.config]
+base = 0x90009000
+
+[[units]]
+id   = "isp0"
+kind = "rhetsim-io-k230-isp"
+[units.config]
+base         = 0x90000000
+initiator_id = 5
+
+[[units]]
+id   = "vse0"
+kind = "rhetsim-io-k230-vse"
+[units.config]
+base         = 0x90008000
+initiator_id = 4
+
+# MIPI DSI host. The display thread polls the DSI PHY lock bit before the
+# demo joins it and enters its inference loop.
+[[units]]
+id   = "dsi0"
+kind = "rhetsim-io-k230-dsi"
+[units.config]
+base = 0x90850000
+
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
-initiators = ["rv-core0", "rv-core1", "kpu0", "ai2d0"]
+initiators = ["rv-core0", "rv-core1", "kpu0", "ai2d0", "isp0", "vse0"]
 
 [[buses.targets]]
 unit = "clint0"
@@ -110,6 +141,26 @@ size = 0xC00
 unit = "ai2d0"
 base = 0x80400C00
 size = 0x400
+
+[[buses.targets]]
+unit = "csi0"
+base = 0x90009000
+size = 0x7000
+
+[[buses.targets]]
+unit = "isp0"
+base = 0x90000000
+size = 0x8000
+
+[[buses.targets]]
+unit = "vse0"
+base = 0x90008000
+size = 0x1000
+
+[[buses.targets]]
+unit = "dsi0"
+base = 0x90850000
+size = 0x1000
 
 [[buses]]
 kind = "irq"
@@ -167,6 +218,36 @@ from = "ai2d0"
 to = "plic0"
 port = "irq"
 irq = 191
+
+[[buses.connections]]
+from = "isp0"
+to = "plic0"
+port = "mi"
+irq = 127
+
+[[buses.connections]]
+from = "isp0"
+to = "plic0"
+port = "fe"
+irq = 128
+
+[[buses.connections]]
+from = "isp0"
+to = "plic0"
+port = "irq"
+irq = 129
+
+[[buses.connections]]
+from = "vse0"
+to = "plic0"
+port = "dwe"
+irq = 130
+
+[[buses.connections]]
+from = "vse0"
+to = "plic0"
+port = "irq"
+irq = 204
 
 [[buses.connections]]
 from = "i2c0"

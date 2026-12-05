@@ -22,7 +22,14 @@ use tracing_subscriber::prelude::*;
 /// Log targets that belong to the simulator. The `rhetsim` prefix covers
 /// library module targets such as `rhetsim_runtime::boot`.
 const LOG_TARGETS: &[&str] = &[
-    "cli", "platform", "boot", "loader", "console", "sched", "rhetsim",
+    "cli",
+    "platform",
+    "boot",
+    "loader",
+    "console",
+    "sched",
+    "rhetsim",
+    "rhetsim_io_k230_media",
 ];
 
 #[derive(Debug, Clone)]
