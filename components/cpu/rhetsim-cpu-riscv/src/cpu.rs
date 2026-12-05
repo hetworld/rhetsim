@@ -2410,6 +2410,8 @@ impl RiscvCpu {
                 0 | 3 | 4 => true,
                 _ => false,
             },
+            // Integer division/remainder (vv/vx).
+            0x20..=0x23 => matches!(funct3, 2 | 6),
             0x25 => matches!(funct3, 2 | 6),
             0x27 => funct3 == 3 && vm == 1 && matches!(rs1, 0 | 1 | 3 | 7),
             0x28 | 0x29 => matches!(funct3, 0 | 3 | 4),
@@ -2913,6 +2915,59 @@ impl RiscvCpu {
                 if active {
                     self.vreg_write_elem(vd, i, sew, a.wrapping_mul(b) & mask);
                 }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // Integer division and remainder (vv/vx), following the scalar
+        // RISC-V corner cases: division by zero yields all ones, remainder
+        // by zero returns the dividend, and INT_MIN / -1 overflows to
+        // INT_MIN (remainder 0).
+        if (0x20..=0x23).contains(&funct6) && (funct3 == 2 || funct3 == 6) {
+            let signed_min: i64 = if bits == 64 {
+                i64::MIN
+            } else {
+                -(1i64 << (bits - 1))
+            };
+            for i in start..vl {
+                let active = vm != 0 || self.vmask_bit(i);
+                if !active {
+                    continue;
+                }
+                let a = self.vreg_read_elem(vs2, i, sew);
+                let b = if funct3 == 6 {
+                    self.regs[rs1 as usize]
+                } else {
+                    self.vreg_read_elem(rs1, i, sew)
+                };
+                let result = match funct6 {
+                    0x20 => (a & mask).checked_div(b & mask).unwrap_or(mask),
+                    0x21 => {
+                        let a = sext(a);
+                        let b = sext(b);
+                        if a == signed_min && b == -1 {
+                            signed_min as u64
+                        } else {
+                            a.checked_div(b).map(|value| value as u64).unwrap_or(mask)
+                        }
+                    }
+                    0x22 => (a & mask).checked_rem(b & mask).unwrap_or(a & mask),
+                    _ => {
+                        let a = sext(a);
+                        let b = sext(b);
+                        if a == signed_min && b == -1 {
+                            0
+                        } else {
+                            a.checked_rem(b)
+                                .map(|value| value as u64)
+                                .unwrap_or(a as u64)
+                        }
+                    }
+                };
+                self.vreg_write_elem(vd, i, sew, result & mask);
             }
             self.csr.vstart = 0;
             self.mark_vector_dirty();
@@ -5659,6 +5714,7 @@ mod tests {
             vector_alu_word(0x25, 3, 1, 2, 3), // vmul.vi (does not exist)
             vector_alu_word(0x28, 2, 1, 2, 3), // vsrl with an OPMVV funct3
             vector_alu_word(0x17, 6, 1, 2, 3), // vmerge with an OPMVX funct3
+            vector_alu_word(0x21, 3, 1, 3, 4), // vdiv.vi (does not exist)
         ] {
             expect_vector_trap(&[raw]);
         }
@@ -5852,6 +5908,44 @@ mod tests {
         assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xFF);
         assert_eq!(cpu.vreg_read_elem(11, 2, 1), 1);
         assert_eq!(cpu.vreg_read_elem(11, 3, 1), 2);
+    }
+
+    /// Run an OPMVV `vv` binary op on e8/m1 with vd=v11, vs2=v3, vs1=v4.
+    fn run_vector_binary(funct6: u32, lhs: [u64; 4], rhs: [u64; 4]) -> [u64; 4] {
+        let mut cpu = vector_cpu(&[vector_alu_word(funct6, 2, 1, 3, 4)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 4;
+        for i in 0..4u64 {
+            cpu.vreg_write_elem(3, i, 1, lhs[i as usize]);
+            cpu.vreg_write_elem(4, i, 1, rhs[i as usize]);
+        }
+        cpu.exec(1).unwrap();
+        [0, 1, 2, 3].map(|i| cpu.vreg_read_elem(11, i as u64, 1))
+    }
+
+    #[test]
+    fn test_vector_div_rem() {
+        // Unsigned division/remainder, including division by zero.
+        assert_eq!(
+            run_vector_binary(0x20, [100, 7, 255, 8], [7, 0, 1, 2]),
+            [14, 255, 255, 4]
+        );
+        assert_eq!(
+            run_vector_binary(0x22, [100, 7, 255, 8], [7, 0, 1, 3]),
+            [2, 7, 0, 2]
+        );
+        // Signed division: INT_MIN / -1 overflows to INT_MIN, division by
+        // zero gives -1, and the quotient truncates toward zero.
+        assert_eq!(
+            run_vector_binary(0x21, [0x80, 0xFD, 7, 0xF9], [0xFF, 2, 0, 2]),
+            [0x80, 0xFF, 0xFF, 0xFD]
+        );
+        // Signed remainder follows the dividend; INT_MIN % -1 is 0.
+        assert_eq!(
+            run_vector_binary(0x23, [0x80, 7, 0xF9, 0xFB], [0xFF, 0, 2, 2]),
+            [0, 7, 0xFF, 0xFF]
+        );
     }
 
     #[test]
