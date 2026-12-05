@@ -83,6 +83,8 @@ pub enum Fault {
     Unsupported { pc: u32, mnemonic: &'static str },
     /// Signed or unsigned division/remainder by zero.
     DivideByZero { pc: u32, mnemonic: &'static str },
+    /// An L2 bank address is outside the modeled bank.
+    L2OutOfRange { pc: u32, addr: u32, len: usize },
 }
 
 impl fmt::Display for Fault {
@@ -100,11 +102,53 @@ impl fmt::Display for Fault {
             Fault::DivideByZero { pc, mnemonic } => {
                 write!(f, "division by zero ({mnemonic}) at pc={pc:#010x}")
             }
+            Fault::L2OutOfRange { pc, addr, len } => {
+                write!(
+                    f,
+                    "L2 access {addr:#010x}+{len} outside the bank at pc={pc:#010x}"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for Fault {}
+
+/// Number of internal L2 banks selected by address bits [31:28].
+pub const L2_BANKS: usize = 16;
+/// Capacity of one L2 bank (the vendor C-model allocates 4 MiB per bank).
+pub const L2_BANK_SIZE: usize = 4 << 20;
+
+/// Per-dimension strides stored by `SS_PACK_STRIDE`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Strides {
+    pub n: u32,
+    pub c: u32,
+    pub h: u32,
+}
+
+/// `L2_LOAD_CONF` / `L2_STORE_CONF` state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct L2Config {
+    /// Destination strides (shape-register operands are element counts).
+    pub stride_d: Strides,
+    /// Source strides.
+    pub stride_s: Strides,
+    /// `L2_DATATYPE`: 0=i8, 1=fp16, 2=i16.
+    pub l2_datatype: u8,
+    /// `DDR_DATATYPE`: 0=i8, 1=fp16, 2=fp32, 3=i4, 4=i6, 5=i16.
+    pub ddr_datatype: u8,
+}
+
+/// `L2_LOAD_W_CONF` state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct L2LoadWConfig {
+    pub len_compressed: u32,
+    pub len_decompressed: u32,
+    pub l2_datatype: u8,
+    pub ddr_datatype: u8,
+    pub enable_decompress: bool,
+}
 
 /// Interpreted GNNE machine state.
 pub struct Vm<'a> {
@@ -116,6 +160,10 @@ pub struct Vm<'a> {
     ccr_count: u32,
     mmu: [MmuItem; 16],
     pc: u32,
+    l2: Vec<Vec<u8>>,
+    l2_load_conf: L2Config,
+    l2_store_conf: L2Config,
+    l2_load_w_conf: L2LoadWConfig,
 }
 
 impl<'a> Vm<'a> {
@@ -130,6 +178,10 @@ impl<'a> Vm<'a> {
             ccr_count: 0,
             mmu: [MmuItem::default(); 16],
             pc: 0,
+            l2: (0..L2_BANKS).map(|_| vec![0u8; L2_BANK_SIZE]).collect(),
+            l2_load_conf: L2Config::default(),
+            l2_store_conf: L2Config::default(),
+            l2_load_w_conf: L2LoadWConfig::default(),
         }
     }
 
@@ -192,6 +244,199 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Read `len` bytes from the KPU's internal L2 at a banked address.
+    pub fn l2_read(&self, addr: u32, len: usize) -> Result<&[u8], Fault> {
+        let bank = (addr >> 28) as usize;
+        let offset = (addr & 0x0fff_ffff) as usize;
+        let end = offset.checked_add(len).ok_or(Fault::L2OutOfRange {
+            pc: self.pc,
+            addr,
+            len,
+        })?;
+        self.l2
+            .get(bank)
+            .and_then(|data| data.get(offset..end))
+            .ok_or(Fault::L2OutOfRange {
+                pc: self.pc,
+                addr,
+                len,
+            })
+    }
+
+    /// Write bytes into the KPU internal (banked) memory.
+    pub fn l2_write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
+        let bank = (addr >> 28) as usize;
+        let offset = (addr & 0x0fff_ffff) as usize;
+        let end = offset.checked_add(data.len()).ok_or(Fault::L2OutOfRange {
+            pc: self.pc,
+            addr,
+            len: data.len(),
+        })?;
+        let slot = self
+            .l2
+            .get_mut(bank)
+            .and_then(|bank| bank.get_mut(offset..end))
+            .ok_or(Fault::L2OutOfRange {
+                pc: self.pc,
+                addr,
+                len: data.len(),
+            })?;
+        slot.copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Transfer one tensor between DDR (through the bus) and the internal
+    /// L2 banks using the `L2_LOAD_CONF`/`L2_STORE_CONF` stride and datatype
+    /// rules.
+    fn l2_transfer(
+        &mut self,
+        l2_addr: u32,
+        ddr_addr: u32,
+        shape: Shape,
+        cfg: L2Config,
+        load: bool,
+    ) -> Result<(), Fault> {
+        if shape.n == 0 || shape.c == 0 || shape.h == 0 || shape.w == 0 {
+            return Ok(());
+        }
+        // The vendor C-model uses one-byte elements for i8 and two-byte
+        // elements otherwise; f32->f16 loads read four-byte elements.
+        let convert = cfg.l2_datatype == 1 && cfg.ddr_datatype == 2;
+        let element = if cfg.l2_datatype == 0 { 1u32 } else { 2u32 };
+        let src_element = if load && convert { 4 } else { element };
+        let dst_element = if !load && convert { 4 } else { element };
+        let row_bytes = shape.w * element;
+        for n in 0..shape.n {
+            for c in 0..shape.c {
+                for h in 0..shape.h {
+                    let src_off = n * cfg.stride_s.n + c * cfg.stride_s.c + h * cfg.stride_s.h;
+                    let dst_off = n * cfg.stride_d.n + c * cfg.stride_d.c + h * cfg.stride_d.h;
+                    if load && convert {
+                        let src = u64::from(ddr_addr) + u64::from(src_off) * 4;
+                        let bytes = self.read_mem_u64(src, row_bytes as usize * 2)?;
+                        let mut out = vec![0u8; row_bytes as usize];
+                        for i in 0..shape.w as usize {
+                            let value = f32::from_le_bytes([
+                                bytes[i * 4],
+                                bytes[i * 4 + 1],
+                                bytes[i * 4 + 2],
+                                bytes[i * 4 + 3],
+                            ]);
+                            out[i * 2..i * 2 + 2].copy_from_slice(&f32_to_f16(value).to_le_bytes());
+                        }
+                        let dst = u64::from(l2_addr) + u64::from(dst_off) * 2;
+                        let dst = self.checked_addr(dst, out.len())?;
+                        self.l2_write(dst, &out)?;
+                    } else if !load && convert {
+                        let src = u64::from(l2_addr) + u64::from(src_off) * 2;
+                        let src = self.checked_addr(src, row_bytes as usize)?;
+                        let bytes = self.l2_read(src, row_bytes as usize)?.to_vec();
+                        let mut out = vec![0u8; row_bytes as usize * 2];
+                        for i in 0..shape.w as usize {
+                            let value = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+                            out[i * 4..i * 4 + 4].copy_from_slice(&f16_to_f32(value).to_le_bytes());
+                        }
+                        let dst = u64::from(ddr_addr) + u64::from(dst_off) * 4;
+                        let dst = self.checked_addr(dst, out.len())?;
+                        self.write_mem(dst, &out)?;
+                    } else if load {
+                        let src = u64::from(ddr_addr) + u64::from(src_off) * u64::from(src_element);
+                        let bytes = self.read_mem_u64(src, row_bytes as usize)?;
+                        let dst = u64::from(l2_addr) + u64::from(dst_off) * u64::from(dst_element);
+                        let dst = self.checked_addr(dst, bytes.len())?;
+                        self.l2_write(dst, &bytes)?;
+                    } else {
+                        let src = u64::from(l2_addr) + u64::from(src_off) * u64::from(src_element);
+                        let src = self.checked_addr(src, row_bytes as usize)?;
+                        let bytes = self.l2_read(src, row_bytes as usize)?.to_vec();
+                        let dst = u64::from(ddr_addr) + u64::from(dst_off) * u64::from(dst_element);
+                        let dst = self.checked_addr(dst, bytes.len())?;
+                        self.write_mem(dst, &bytes)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy a weight block from DDR into L2 with the `L2_LOAD_W_CONF`
+    /// layout transform. Only the uncompressed fp16/i8/fp32 paths are
+    /// modeled for now.
+    fn l2_load_weights(
+        &mut self,
+        l2_addr: u32,
+        ddr_addr: u32,
+        valid_c_num: u32,
+        cfg: L2LoadWConfig,
+    ) -> Result<(), Fault> {
+        if cfg.enable_decompress || cfg.ddr_datatype == 3 || cfg.ddr_datatype == 4 {
+            return Err(Fault::Unsupported {
+                pc: self.pc,
+                mnemonic: "L2_LOAD_W (compressed)",
+            });
+        }
+        let element = match cfg.ddr_datatype {
+            0 => 1u32,
+            1 | 5 => 2,
+            2 => 4,
+            _ => {
+                return Err(Fault::Unsupported {
+                    pc: self.pc,
+                    mnemonic: "L2_LOAD_W (datatype)",
+                })
+            }
+        };
+        let len = cfg.len_decompressed;
+        if len == 0 {
+            return Ok(());
+        }
+        let temp = self.read_mem_u64(u64::from(ddr_addr), (len * element) as usize)?;
+        let l2_element = if cfg.l2_datatype == 0 { 1usize } else { 2 };
+        let convert = cfg.l2_datatype == 1 && cfg.ddr_datatype == 2;
+        let group = valid_c_num + 1;
+        let mut out = Vec::with_capacity(len as usize * l2_element);
+        for i in 0..len {
+            let index = (i / group) * 24 + (i % group);
+            let offset = index as usize * l2_element;
+            if out.len() < offset + l2_element {
+                out.resize(offset + l2_element, 0);
+            }
+            if convert {
+                let value = f32::from_le_bytes([
+                    temp[i as usize * 4],
+                    temp[i as usize * 4 + 1],
+                    temp[i as usize * 4 + 2],
+                    temp[i as usize * 4 + 3],
+                ]);
+                out[offset..offset + 2].copy_from_slice(&f32_to_f16(value).to_le_bytes());
+            } else if cfg.l2_datatype == 0 {
+                out[offset] = temp[i as usize];
+            } else {
+                let at = i as usize * 2;
+                out[offset..offset + 2].copy_from_slice(&temp[at..at + 2]);
+            }
+        }
+        self.l2_write(l2_addr, &out)
+    }
+
+    fn checked_addr(&self, addr: u64, len: usize) -> Result<u32, Fault> {
+        let end = addr + len as u64;
+        if end > u64::from(u32::MAX) + 1 {
+            return Err(Fault::L2OutOfRange {
+                pc: self.pc,
+                addr: addr as u32,
+                len,
+            });
+        }
+        Ok(addr as u32)
+    }
+
+    fn read_mem_u64(&self, addr: u64, len: usize) -> Result<Vec<u8>, Fault> {
+        self.bus
+            .read_bytes(addr, len, self.initiator)
+            .map_err(|error| Fault::Memory { pc: self.pc, error })
+    }
+
     fn fetch(&self, pc: u32) -> Result<(Decoded, usize), Fault> {
         let half = self.read_u16(pc)?;
         let opcode = (half & 0x7f) as u8;
@@ -209,11 +454,6 @@ impl<'a> Vm<'a> {
     fn read_u16(&self, addr: u32) -> Result<u16, Fault> {
         let bytes = self.read_mem(addr, 2)?;
         Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn read_u32(&self, addr: u32) -> Result<u32, Fault> {
-        let bytes = self.read_mem(addr, 4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     fn write_mem(&self, addr: u32, data: &[u8]) -> Result<(), Fault> {
@@ -293,42 +533,51 @@ impl<'a> Vm<'a> {
                 }
                 self.set_gpr(rd, a % b);
             }
+            // Scalar loads and stores address the KPU's internal banked
+            // memory (the vendor C-model resolves them through the 16-bank
+            // table, not through DDR). Runtime tensor address tables live in
+            // bank 0.
             "LB" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
-                let value = self.read_mem(addr, 1)?[0] as i8 as i32 as u32;
+                let value = self.l2_read(addr, 1)?[0] as i8 as i32 as u32;
                 self.set_gpr(rd, value);
             }
             "LBU" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
-                self.set_gpr(rd, u32::from(self.read_mem(addr, 1)?[0]));
+                self.set_gpr(rd, u32::from(self.l2_read(addr, 1)?[0]));
             }
             "LH" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
-                let bytes = self.read_mem(addr, 2)?;
+                let bytes = self.l2_read(addr, 2)?;
                 let value = i16::from_le_bytes([bytes[0], bytes[1]]) as i32 as u32;
                 self.set_gpr(rd, value);
             }
             "LHU" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
-                let bytes = self.read_mem(addr, 2)?;
+                let bytes = self.l2_read(addr, 2)?;
                 self.set_gpr(rd, u32::from(u16::from_le_bytes([bytes[0], bytes[1]])));
             }
             "LW" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
-                self.set_gpr(rd, self.read_u32(addr)?);
+                let bytes = self.l2_read(addr, 4)?;
+                self.set_gpr(
+                    rd,
+                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                );
             }
             "SB" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
-                self.write_mem(addr, &[(self.gpr(rd) & 0xff) as u8])?;
+                let value = (self.gpr(rd) & 0xff) as u8;
+                self.l2_write(addr, &[value])?;
             }
             "SH" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
                 let value = (self.gpr(rd) & 0xffff) as u16;
-                self.write_mem(addr, &value.to_le_bytes())?;
+                self.l2_write(addr, &value.to_le_bytes())?;
             }
             "SW" => {
                 let addr = self.gpr(rs).wrapping_add(off12);
-                self.write_mem(addr, &self.gpr(rd).to_le_bytes())?;
+                self.l2_write(addr, &self.gpr(rd).to_le_bytes())?;
             }
             "BEQ" => {
                 if self.gpr(rs1) == self.gpr(rs2) {
@@ -401,10 +650,12 @@ impl<'a> Vm<'a> {
                 }
             }
             "SS_PACK_STRIDE" => {
+                // The C-model packs strides as (n << 32) | (c << 16) | h,
+                // unlike the (n, c, h, w) shape packing.
                 let rss = self.value(insn, "rss") as usize;
-                let packed = (u64::from(self.gpr(self.value(insn, "rn") as usize)) << 48)
-                    | (u64::from(self.gpr(self.value(insn, "rc") as usize)) << 32)
-                    | (u64::from(self.gpr(self.value(insn, "rh") as usize)) << 16);
+                let packed = (u64::from(self.gpr(self.value(insn, "rn") as usize)) << 32)
+                    | (u64::from(self.gpr(self.value(insn, "rc") as usize)) << 16)
+                    | u64::from(self.gpr(self.value(insn, "rh") as usize));
                 if let Some(slot) = self.shape.get_mut(rss) {
                     *slot = packed;
                 }
@@ -424,14 +675,53 @@ impl<'a> Vm<'a> {
                 let bank = (mmu_id as u32 & 0xf) << 28;
                 self.set_gpr(rd, bank | (self.gpr(rd) & 0x0fff_ffff));
             }
+            "L2_LOAD_CONF" | "L2_STORE_CONF" => {
+                let stride_d = strides(self.shape(self.value(insn, "rstride_d") as usize));
+                let stride_s = strides(self.shape(self.value(insn, "rstride_s") as usize));
+                let conf = L2Config {
+                    stride_d,
+                    stride_s,
+                    l2_datatype: self.value(insn, "l2_datatype") as u8,
+                    ddr_datatype: self.value(insn, "ddr_datatype") as u8,
+                };
+                if insn.mnemonic() == "L2_LOAD_CONF" {
+                    self.l2_load_conf = conf;
+                } else {
+                    self.l2_store_conf = conf;
+                }
+            }
+            "L2_LOAD_W_CONF" => {
+                self.l2_load_w_conf = L2LoadWConfig {
+                    len_compressed: self.gpr(self.value(insn, "rlen_compressed") as usize),
+                    len_decompressed: self.gpr(self.value(insn, "rlen_decompressed") as usize),
+                    l2_datatype: self.value(insn, "l2_datatype") as u8,
+                    ddr_datatype: self.value(insn, "ddr_datatype") as u8,
+                    enable_decompress: self.value(insn, "enable_decompress") != 0,
+                };
+            }
+            "L2_LOAD" => {
+                let l2_addr = self.gpr(self.value(insn, "raddr_d") as usize);
+                let ddr_addr = self.gpr(self.value(insn, "raddr_s") as usize);
+                let shape = unpack_shape(self.shape(self.value(insn, "rshape") as usize));
+                let conf = self.l2_load_conf;
+                self.l2_transfer(l2_addr, ddr_addr, shape, conf, true)?;
+            }
+            "L2_STORE" => {
+                let ddr_addr = self.gpr(self.value(insn, "raddr_d") as usize);
+                let l2_addr = self.gpr(self.value(insn, "raddr_s") as usize);
+                let shape = unpack_shape(self.shape(self.value(insn, "rshape") as usize));
+                let conf = self.l2_store_conf;
+                self.l2_transfer(l2_addr, ddr_addr, shape, conf, false)?;
+            }
+            "L2_LOAD_W" => {
+                let l2_addr = self.gpr(self.value(insn, "raddr_d") as usize);
+                let ddr_addr = self.gpr(self.value(insn, "raddr_s") as usize);
+                let valid_c_num = self.gpr(self.value(insn, "rvalid_c_num") as usize);
+                let cfg = self.l2_load_w_conf;
+                self.l2_load_weights(l2_addr, ddr_addr, valid_c_num, cfg)?;
+            }
             "EXTRW"
             | "EXTRAW"
-            | "L2_LOAD"
-            | "L2_STORE"
-            | "L2_LOAD_CONF"
-            | "L2_LOAD_W"
-            | "L2_LOAD_W_CONF"
-            | "L2_STORE_CONF"
             | "DM_CONF_BROADCAST"
             | "DM_LOAD_L1_CONF"
             | "DM_LOAD_W_CONF"
@@ -499,6 +789,103 @@ impl<'a> Vm<'a> {
         self.pc = pc_next;
         Ok(None)
     }
+}
+
+/// Tensor dimensions packed in a shape register.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub n: u32,
+    pub c: u32,
+    pub h: u32,
+    pub w: u32,
+}
+
+/// Unpack `SS_PACK_SHAPE` (`n << 48 | c << 32 | h << 16 | w`).
+fn unpack_shape(value: u64) -> Shape {
+    Shape {
+        n: ((value >> 48) & 0xffff) as u32,
+        c: ((value >> 32) & 0xffff) as u32,
+        h: ((value >> 16) & 0xffff) as u32,
+        w: (value & 0xffff) as u32,
+    }
+}
+
+/// Unpack `SS_PACK_STRIDE` (`n << 32 | c << 16 | h`).
+fn strides(value: u64) -> Strides {
+    Strides {
+        n: ((value >> 32) & 0xffff) as u32,
+        c: ((value >> 16) & 0xffff) as u32,
+        h: (value & 0xffff) as u32,
+    }
+}
+
+/// IEEE binary32 to binary16 with round-to-nearest-even; NaNs become
+/// `0x7e00` (quiet), matching the vendor C-model.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | if mant != 0 { 0x7e00 } else { 0x7c00 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = mant | 0x80_0000;
+        let shift = (14 - new_exp) as u32;
+        let half = (mant >> shift) as u16;
+        let rem = mant & ((1 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        let round = rem > halfway || (rem == halfway && (half & 1) == 1);
+        return sign | (half + u16::from(round));
+    }
+    let mut half_exp = new_exp as u32;
+    let mut half_mant = mant >> 13;
+    let rem = mant & 0x1fff;
+    let round = rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) == 1);
+    if round {
+        half_mant += 1;
+        if half_mant == 0x400 {
+            half_mant = 0;
+            half_exp += 1;
+            if half_exp >= 0x1f {
+                return sign | 0x7c00;
+            }
+        }
+    }
+    sign | ((half_exp as u16) << 10) | half_mant as u16
+}
+
+/// IEEE binary16 to binary32.
+pub fn f16_to_f32(value: u16) -> f32 {
+    let sign = u32::from(value & 0x8000) << 16;
+    let exp = u32::from((value >> 10) & 0x1f);
+    let mant = u32::from(value & 0x3ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Normalize the subnormal.
+            let mut exp = 127 - 15 + 1;
+            let mut mant = mant;
+            while mant & 0x400 == 0 {
+                mant <<= 1;
+                exp -= 1;
+            }
+            sign | ((exp as u32) << 23) | ((mant & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
 }
 
 /// Sign-extend the low `bits` of `value`.
@@ -638,8 +1025,9 @@ mod tests {
         }
     }
 
-    fn with_vm(
+    fn with_vm_data(
         program: &Program,
+        data: &[(u32, Vec<u8>)],
         max_steps: u64,
         check: impl FnOnce(&mut Vm<'_>, &MemBus, Result<Stop, Fault>),
     ) {
@@ -649,9 +1037,21 @@ mod tests {
             .expect("map test ram");
         bus.write_bytes(u64::from(BASE), &program.bytes, 2)
             .expect("program image");
+        for (addr, bytes) in data {
+            bus.write_bytes(u64::from(*addr), bytes, 2)
+                .expect("test data");
+        }
         let mut vm = Vm::new(&bus, 2);
         let result = vm.run(BASE, BASE + program.bytes.len() as u32 - 1, max_steps);
         check(&mut vm, &bus, result);
+    }
+
+    fn with_vm(
+        program: &Program,
+        max_steps: u64,
+        check: impl FnOnce(&mut Vm<'_>, &MemBus, Result<Stop, Fault>),
+    ) {
+        with_vm_data(program, &[], max_steps, check);
     }
 
     fn expect_end(result: &Result<Stop, Fault>) {
@@ -725,9 +1125,9 @@ mod tests {
             .push("SH", &[("rd", 2), ("rs", 1), ("offset", 6)])
             .push("LH", &[("rd", 10), ("rs", 1), ("offset", 6)])
             .push("END", &[("rs", 0)]);
-        with_vm(&program, 100, |vm, bus, result| {
+        with_vm(&program, 100, |vm, _, result| {
             expect_end(&result);
-            // LUI x1, 2 -> 0x2000, which is inside the test RAM (0x1000+0x3000).
+            // LUI x1, 2 -> 0x2000 (bank 0 offset 0x2000).
             assert_eq!(vm.gpr(1), 0x2000);
             assert_eq!(vm.gpr(3), 0xffff_ffff);
             assert_eq!(vm.gpr(4), 0xff);
@@ -737,10 +1137,8 @@ mod tests {
             assert_eq!(vm.gpr(8), 0xffff_ffff);
             assert_eq!(vm.gpr(9), 0xff);
             assert_eq!(vm.gpr(10), 0xffff_ffff);
-            let byte = bus.read(0x2004, MemAccessSize::U8, 2).expect("byte");
-            assert_eq!(byte, 0xff);
-            let half = bus.read(0x2006, MemAccessSize::U16, 2).expect("half");
-            assert_eq!(half, 0xffff);
+            assert_eq!(vm.l2_read(0x2004, 1).expect("byte"), [0xff]);
+            assert_eq!(vm.l2_read(0x2006, 2).expect("half"), [0xff, 0xff]);
         });
     }
 
@@ -853,7 +1251,7 @@ mod tests {
         with_vm(&program, 100, |vm, _, result| {
             expect_end(&result);
             assert_eq!(vm.shape(1), (2u64 << 48) | (3 << 32) | (4 << 16) | 5);
-            assert_eq!(vm.shape(2), (2u64 << 48) | (3 << 32) | (4 << 16));
+            assert_eq!(vm.shape(2), (2u64 << 32) | (3 << 16) | 4);
             assert_eq!(vm.mmu(3), MmuItem { start: 2, depth: 3 });
             assert_eq!(vm.gpr(5), 0x7000_0123);
             assert_eq!(vm.ccr_count(), 2);
@@ -864,12 +1262,9 @@ mod tests {
     #[test]
     fn compute_instructions_fault_as_unsupported() {
         let mut program = Program::new();
-        program.push(
-            "L2_LOAD",
-            &[("raddr_d", 16), ("raddr_s", 15), ("rshape", 2)],
-        );
+        program.push("PU_COMPUTE", &[("tcu_id", 0)]);
         with_vm(&program, 100, |_, _, result| match result {
-            Err(Fault::Unsupported { mnemonic, .. }) => assert_eq!(mnemonic, "L2_LOAD"),
+            Err(Fault::Unsupported { mnemonic, .. }) => assert_eq!(mnemonic, "PU_COMPUTE"),
             other => panic!("expected Unsupported, got {other:?}"),
         });
     }
@@ -893,6 +1288,122 @@ mod tests {
         with_vm(&program, 50, |_, _, result| match result {
             Ok(Stop::StepLimit { steps, .. }) => assert_eq!(steps, 50),
             other => panic!("expected StepLimit, got {other:?}"),
+        });
+    }
+
+    #[test]
+    fn float16_conversions_match_ieee() {
+        let cases: &[(f32, u16)] = &[
+            (0.0, 0x0000),
+            (-0.0, 0x8000),
+            (1.0, 0x3c00),
+            (-2.0, 0xc000),
+            (65504.0, 0x7bff),
+            (65520.0, 0x7c00),
+            (2f32.powi(-24), 0x0001),
+            (2f32.powi(-25), 0x0000),
+            (3.0 * 2f32.powi(-25), 0x0002),
+            (1.0 + 2f32.powi(-10), 0x3c01),
+            (1.0 + 2f32.powi(-11), 0x3c00),
+            (1e-8, 0x0000),
+            (f32::from_bits(0x4049_0fd0), 0x4248),
+            (-0.1, 0xae66),
+            (f32::INFINITY, 0x7c00),
+            (f32::NEG_INFINITY, 0xfc00),
+        ];
+        for (value, bits) in cases {
+            assert_eq!(f32_to_f16(*value), *bits, "f32 {value} -> f16");
+        }
+        assert_eq!(f32_to_f16(f32::NAN), 0x7e00);
+        assert_eq!(f32_to_f16(-f32::NAN), 0xfe00);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    fn l2_program(l2_datatype: u32, ddr_datatype: u32, ddr_store: u32, w: u32) -> Program {
+        let mut program = Program::new();
+        program
+            .push("LUI", &[("rd", 1), ("imm", 0x10000)])
+            .push("LUI", &[("rd", 2), ("imm", 2)])
+            .push("ADDI", &[("rd", 3), ("rs", 0), ("imm", w)])
+            .push("ADDI", &[("rd", 4), ("rs", 0), ("imm", 1)])
+            .push("ADDI", &[("rd", 5), ("rs", 0), ("imm", 1)])
+            .push("ADDI", &[("rd", 6), ("rs", 0), ("imm", 1)])
+            .push(
+                "SS_PACK_SHAPE",
+                &[("rn", 4), ("rc", 5), ("rh", 6), ("rw", 3), ("rss", 1)],
+            )
+            .push(
+                "L2_LOAD_CONF",
+                &[
+                    ("rstride_d", 0),
+                    ("rstride_s", 0),
+                    ("l2_datatype", l2_datatype),
+                    ("ddr_datatype", ddr_datatype),
+                ],
+            )
+            .push("L2_LOAD", &[("raddr_d", 1), ("raddr_s", 2), ("rshape", 1)])
+            .push("LUI", &[("rd", 7), ("imm", ddr_store >> 12)])
+            .push("ADDI", &[("rd", 7), ("rs", 7), ("imm", ddr_store & 0xfff)])
+            .push(
+                "L2_STORE_CONF",
+                &[
+                    ("rstride_d", 0),
+                    ("rstride_s", 0),
+                    ("l2_datatype", l2_datatype),
+                    ("ddr_datatype", ddr_datatype),
+                ],
+            )
+            .push("L2_STORE", &[("raddr_d", 7), ("raddr_s", 1), ("rshape", 1)])
+            .push("END", &[("rs", 0)]);
+        program
+    }
+
+    #[test]
+    fn l2_load_store_raw_bytes() {
+        let payload: Vec<u8> = (0..16u8).collect();
+        let program = l2_program(0, 0, 0x2100, 16);
+        let data = vec![(0x2000u32, payload.clone())];
+        with_vm_data(&program, &data, 100, |vm, bus, result| {
+            expect_end(&result);
+            assert_eq!(vm.l2_read(0x1000_0000, 16).expect("l2"), payload.as_slice());
+            let out = bus.read_bytes(0x2100, 16, 2).expect("ddr");
+            assert_eq!(out, payload);
+        });
+    }
+
+    #[test]
+    fn l2_load_store_convert_f32_f16() {
+        let values: [f32; 4] = [1.0, -2.5, 0.25, 65504.0];
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let program = l2_program(1, 2, 0x2200, 4);
+        let data = vec![(0x2000u32, bytes)];
+        with_vm_data(&program, &data, 100, |vm, bus, result| {
+            expect_end(&result);
+            let expected: Vec<u8> = values
+                .iter()
+                .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+                .collect();
+            assert_eq!(
+                vm.l2_read(0x1000_0000, expected.len()).expect("l2"),
+                expected.as_slice()
+            );
+            let out = bus.read_bytes(0x2200, expected.len() * 2, 2).expect("ddr");
+            for (i, value) in values.iter().enumerate() {
+                let got = f32::from_le_bytes([
+                    out[i * 4],
+                    out[i * 4 + 1],
+                    out[i * 4 + 2],
+                    out[i * 4 + 3],
+                ]);
+                assert_eq!(got, f16_to_f32(f32_to_f16(*value)));
+            }
         });
     }
 
