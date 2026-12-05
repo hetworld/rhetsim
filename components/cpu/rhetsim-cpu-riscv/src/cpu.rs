@@ -2244,16 +2244,21 @@ impl RiscvCpu {
 
     /// Current (sew bytes, lmul, vlmax) derived from the vtype CSR, or None
     /// when the configuration is illegal.
-    fn vector_config(&self) -> Option<(u64, u64, u64)> {
+    /// `(sew_bytes, lmul_num, lmul_den, vlmax)`; fractional LMUL (mf2/mf4/
+    /// mf8) is used by libstdc++'s vectorised locale tables.
+    fn vector_config(&self) -> Option<(u64, u64, u64, u64)> {
         let vt = self.csr.vtype;
         if vt & (1u64 << 63) != 0 || (vt >> 8) != 0 {
             return None;
         }
-        let lmul = match vt & 7 {
-            0 => 1,
-            1 => 2,
-            2 => 4,
-            3 => 8,
+        let (lmul_num, lmul_den) = match vt & 7 {
+            0 => (1, 1),
+            1 => (2, 1),
+            2 => (4, 1),
+            3 => (8, 1),
+            5 => (1, 8),
+            6 => (1, 4),
+            7 => (1, 2),
             _ => return None,
         };
         let sew = match (vt >> 3) & 7 {
@@ -2263,8 +2268,8 @@ impl RiscvCpu {
             3 => 8,
             _ => return None,
         };
-        let vlmax = (csr::VLEN_BITS / (sew * 8)) * lmul;
-        Some((sew, lmul, vlmax))
+        let vlmax = (csr::VLEN_BITS / (sew * 8)) * lmul_num / lmul_den;
+        Some((sew, lmul_num, lmul_den, vlmax))
     }
 
     fn vector_set_vl(&mut self, raw: u32) -> bool {
@@ -2297,12 +2302,21 @@ impl RiscvCpu {
             )
         };
         let vtype = vtype & !(1u64 << 63);
-        let legal = (vtype & 7) <= 3 && ((vtype >> 3) & 7) <= 3 && (vtype >> 8) == 0;
+        let (lmul_num, lmul_den) = match vtype & 7 {
+            0 => (1, 1),
+            1 => (2, 1),
+            2 => (4, 1),
+            3 => (8, 1),
+            5 => (1, 8),
+            6 => (1, 4),
+            7 => (1, 2),
+            _ => (0, 1),
+        };
+        let legal = lmul_num != 0 && ((vtype >> 3) & 7) <= 3 && (vtype >> 8) == 0;
         if legal {
             self.csr.vtype = vtype;
             let sew = 1u64 << ((vtype >> 3) & 7);
-            let lmul = 1u64 << (vtype & 7);
-            let vlmax = (csr::VLEN_BITS / (sew * 8)) * lmul;
+            let vlmax = (csr::VLEN_BITS / (sew * 8)) * lmul_num / lmul_den;
             self.csr.vl = avl.min(vlmax);
         } else {
             self.csr.vtype = 1u64 << 63;
@@ -2332,7 +2346,7 @@ impl RiscvCpu {
         let vm = (raw >> 25) & 1;
         let sumop = (raw >> 20) & 0x1F;
         let nf = (raw >> 29) & 7;
-        let (_, lmul, _) = match self.vector_config() {
+        let (_, lmul_num, lmul_den, _) = match self.vector_config() {
             Some(cfg) => cfg,
             None => {
                 self.illegal_insn();
@@ -2350,7 +2364,7 @@ impl RiscvCpu {
                 self.illegal_insn();
                 return false;
             }
-            let bytes = (Self::VREG_BYTES * lmul) as usize;
+            let bytes = (Self::VREG_BYTES * lmul_num / lmul_den) as usize;
             let start = self.csr.vstart as usize;
             for i in start..bytes {
                 let va = base.wrapping_add(i as u64);
@@ -2389,7 +2403,12 @@ impl RiscvCpu {
                     // Field f occupies the register group starting at
                     // vd + f * LMUL (EMUL = LMUL for all our SEW/LMUL
                     // combinations).
-                    let reg = (vd as u64 + f * lmul) as u8;
+                    let lmul_step = if lmul_num >= lmul_den {
+                        lmul_num / lmul_den
+                    } else {
+                        0
+                    };
+                    let reg = (vd as u64 + f * lmul_step) as u8;
                     let result = if store {
                         let val = self.vreg_read_elem(reg, i, sew);
                         self.translate(va, mmu::AccessType::Store, sew)
@@ -2453,7 +2472,7 @@ impl RiscvCpu {
     }
 
     fn vector_alu(&mut self, raw: u32, funct3: u8, vd: u8, vs2: u8, rs1: u8) -> bool {
-        let (sew, _lmul, _vlmax) = match self.vector_config() {
+        let (sew, _lmul_num, _lmul_den, _vlmax) = match self.vector_config() {
             Some(cfg) => cfg,
             None => {
                 self.illegal_insn();
@@ -2559,6 +2578,58 @@ impl RiscvCpu {
                     self.vmask_set(vd, i);
                 } else {
                     self.vmask_clear(vd, i);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vmv1r.v .. vmv8r.v: whole-register group move; the vs1 field
+        // encodes N-1 (0/1/3/7 for 1/2/4/8 registers).
+        if funct3 == 3 && funct6 == 0x27 {
+            let registers = rs1 as u64 + 1;
+            if !matches!(registers, 1 | 2 | 4 | 8) {
+                self.illegal_insn();
+                return false;
+            }
+            for k in 0..registers {
+                let src = ((vs2 as u64 + k) % 32) as u8;
+                let dst = ((vd as u64 + k) % 32) as u8;
+                for b in 0..Self::VREG_BYTES as usize {
+                    let value = self.vreg_read_byte(src, b);
+                    self.vreg_write_byte(dst, b, value);
+                }
+            }
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vncvt.x.x.w: narrow each 2*SEW-bit source element to SEW bits
+        // (truncating); used with fractional LMUL by libstdc++ locale code.
+        if funct6 == 0x2C && (funct3 == 0 || funct3 == 4) {
+            if sew >= 8 {
+                self.illegal_insn();
+                return false;
+            }
+            for i in start..vl {
+                if vm != 0 || self.vmask_bit(i) {
+                    let wide = self.vreg_read_elem(vs2, i, sew * 2);
+                    self.vreg_write_elem(vd, i, sew, wide & mask);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vid.v vd: vd[i] = i (the element index).
+        if funct3 == 2 && funct6 == 0x14 {
+            for i in start..vl {
+                if vm != 0 || self.vmask_bit(i) {
+                    self.vreg_write_elem(vd, i, sew, i & mask);
                 }
             }
             self.csr.vstart = 0;
@@ -5122,6 +5193,67 @@ mod tests {
         }
         // vs1[0] = 5, plus 16 elements of 2.
         assert_eq!(cpu.phys_read(0x8000_0300, 1), 37);
+    }
+
+    #[test]
+    fn test_vector_vid() {
+        // vid.v v1 with e8/m1 stores the element index 0..15.
+        let mut cpu = cpu_with(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x5208a0d7, // vid.v v1
+            0x020080a7, // vse8.v v1, (x1)
+            0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(10).unwrap();
+        for i in 0..16u64 {
+            assert_eq!(cpu.phys_read(0x8000_0200 + i, 1), i);
+        }
+    }
+
+    #[test]
+    fn test_vector_vmv1r() {
+        // vid.v v1; vmv1r.v v2, v1; store v2 -> 0..15.
+        let mut cpu = cpu_with(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x5208a0d7, // vid.v v1
+            0x9e103157, // vmv1r.v v2, v1
+            0x02008127, // vse8.v v2, (x1)
+            0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(10).unwrap();
+        for i in 0..16u64 {
+            assert_eq!(cpu.phys_read(0x8000_0200 + i, 1), i);
+        }
+    }
+
+    #[test]
+    fn test_vector_fractional_lmul_vncvt() {
+        // The libstdc++ locale widen table: e64 vid, then an mf2 vncvt to
+        // e32.  vl for e32/mf2 is 2, so two 64-bit elements narrow to two
+        // 32-bit elements.
+        let mut cpu = cpu_with(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x05807757, // vsetvli a4, zero, e64, m1, ta
+            0x5208acd7, // vid.v v25
+            0x9f903c57, // vmv1r.v v24, v25
+            0x05707057, // vsetvli zero, zero, e32, mf2, ta
+            0xb3804c57, // vncvt.x.x.w v24, v24
+            0x0200ec27, // vse32.v v24, (x1)
+            0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(10).unwrap();
+        for i in 0..2u64 {
+            let value = cpu.phys_read(0x8000_0200 + i * 4, 4);
+            assert_eq!(value, i);
+        }
     }
 
     #[test]
