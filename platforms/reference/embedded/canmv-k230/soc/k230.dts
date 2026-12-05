@@ -85,7 +85,10 @@
 			interrupt-controller;
 			#address-cells = <0>;
 			#interrupt-cells = <1>;
-			riscv,ndev = <208>;
+			/* Highest PLIC source ID: external sources are IDs 16-223
+			 * (208 sources). Linux treats ndev as the maximum hwirq.
+			 */
+			riscv,ndev = <223>;
 			riscv,max-priority = <7>;
 			/* One M-mode and one S-mode context per hart. */
 			interrupts-extended = <&cpu0_intc 11 &cpu0_intc 9
