@@ -5,8 +5,13 @@
 //! last word at `0x8C`. Completion raises PLIC source 191; the kernel driver
 //! acknowledges by writing `1,0,0,0` at `0xA0`.
 //!
-//! K3.0 models the register file, the trigger/ack handshake and the interrupt
-//! with immediate completion. The functional resize/pad pipeline is K3.2.
+//! K3.0 modelled the register file, the trigger/ack handshake and the
+//! interrupt; K3.2 adds the functional resize/pad pipeline (see `job`): a
+//! trigger runs the programmed tile synchronously, exactly like the KPU
+//! enable path, and unsupported configurations report `intr_num = 2`
+//! instead of hanging.
+
+pub mod job;
 
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace;
@@ -241,14 +246,39 @@ impl MemTarget for Ai2d {
                 trigger = word & 0x8000_0000 != 0;
             }
             if trigger {
-                // K3.0: complete immediately; the resize/pad pipeline is K3.2.
                 state.intr_num = INTR_OK;
                 state.irq_raised = true;
                 state.jobs = state.jobs.saturating_add(1);
+                let bus = self.bus.read().expect("ai2d bus lock poisoned").clone();
+                if let Some(bus) = bus {
+                    let mut words = [0u32; 36];
+                    for (index, word) in words.iter_mut().enumerate() {
+                        *word = state.read_u32(index as u64 * 4);
+                    }
+                    match job::execute(&words, &bus, self.initiator) {
+                        Ok(outcome) => {
+                            state.intr_num = INTR_OK;
+                            if outcome.cmd_id {
+                                // The KPU driver polls the status instead of
+                                // taking the CPU interrupt.
+                                state.irq_raised = false;
+                            }
+                        }
+                        Err(reason) => {
+                            state.intr_num = INTR_EXCEPTION;
+                            tracing::warn!(
+                                target: "rhetsim_accel_ai2d",
+                                reason,
+                                "ai2d: unsupported configuration"
+                            );
+                        }
+                    }
+                }
                 tracing::trace!(
                     target: trace::MMIO,
                     unit = "ai2d",
                     jobs = state.jobs,
+                    intr = state.intr_num,
                     "ai2d: trigger"
                 );
             }
