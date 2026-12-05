@@ -193,6 +193,23 @@ pub trait MemTarget: Send + Sync {
     /// 向目标地址空间写入
     fn write(&self, offset: u64, size: MemAccessSize, val: u64) -> OmniResult<()>;
 
+    /// 携带访问发起者（hart 序号或 DMA 设备 id）的读取。需要按发起者区分
+    /// 本地视图的目标（如 K230 的 CLINT/PLIC）覆盖此方法；默认忽略发起者。
+    fn read_from(&self, offset: u64, size: MemAccessSize, _initiator: u32) -> OmniResult<u64> {
+        self.read(offset, size)
+    }
+
+    /// 携带访问发起者的写入。语义同 [`MemTarget::read_from`]。
+    fn write_from(
+        &self,
+        offset: u64,
+        size: MemAccessSize,
+        val: u64,
+        _initiator: u32,
+    ) -> OmniResult<()> {
+        self.write(offset, size, val)
+    }
+
     /// 原子读取。默认实现等价于 `read`；RAM 类目标应覆盖为真正的原子访问。
     fn atomic_load(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
         self.read(offset, size)

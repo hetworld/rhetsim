@@ -1287,6 +1287,10 @@ pub(crate) fn boot_riscv_linux(
     // The K230 PLIC auto-completes a claim read: the vendor RT-Smart handler
     // claims in a loop and never writes the completion register.
     let plic_auto_complete = cfg_bool(&plic_desc.config, "auto_complete_claims", false);
+    // The K230's two core subsystems have separate hart-id namespaces: each
+    // sees local hart 0 and its own M/S CLINT/PLIC view.
+    let local_core_view = cfg_bool(&clint_desc.config, "local_core_view", false)
+        || cfg_bool(&plic_desc.config, "local_core_view", false);
 
     // Optional big-core firmware: the extra harts boot their own image (K230:
     // big-core OpenSBI with an RT-Smart payload) instead of the little-core
@@ -1594,6 +1598,7 @@ pub(crate) fn boot_riscv_linux(
             clint_harts,
             clint_base,
         ));
+        clint.set_local_core_view(cfg_bool(&clint_desc.config, "local_core_view", false));
         let plic = Arc::new(rhetsim_intc_plic::Plic::new(
             &plic_desc.id,
             plic_sources,
@@ -1601,6 +1606,7 @@ pub(crate) fn boot_riscv_linux(
             plic_base,
         ));
         plic.set_auto_complete_claims(plic_auto_complete);
+        plic.set_local_core_view(cfg_bool(&plic_desc.config, "local_core_view", false));
         let mut bus = MemBus::new("sys-bus");
         bus.map(
             dram.clone() as Arc<dyn MemTarget>,
@@ -1944,7 +1950,8 @@ pub(crate) fn boot_riscv_linux(
             );
             let time_clint = clint.clone();
             cpu.set_time_source(Arc::new(move || time_clint.mtime()));
-            cpu.set_hartid(hart as u64);
+            cpu.set_hartid(if local_core_view { 0 } else { hart as u64 });
+            cpu.set_initiator(hart as u32);
             cpu.set_irq_line(
                 RiscvIrqLine::MTimer,
                 Arc::new(ClintLine::new(clint.clone(), hart, true)),
@@ -1960,6 +1967,17 @@ pub(crate) fn boot_riscv_linux(
             cpu.set_irq_line(
                 RiscvIrqLine::SExt,
                 Arc::new(PlicContextLine::new(plic.clone(), hart * 2 + 1)),
+            );
+            // K230-style supervisor CLINT windows (sip/stimecmp). On other
+            // platforms the compare registers stay at their reset value and
+            // the lines never assert.
+            cpu.set_irq_line(
+                RiscvIrqLine::SSoft,
+                Arc::new(ClintLine::new_supervisor_soft(clint.clone(), hart)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::STimer,
+                Arc::new(ClintLine::new_supervisor_timer(clint.clone(), hart)),
             );
             cpus.push(cpu);
         }
@@ -2046,7 +2064,7 @@ pub(crate) fn boot_riscv_linux(
             if let Some((dram_ptr, dram_host_base, dram_sz)) = direct_dram {
                 cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
             }
-            cpu.set_reg(10, hart as u64); // a0 = hartid
+            cpu.set_reg(10, if local_core_view { 0 } else { hart as u64 }); // a0 = hartid
             if hart > 0 && big_core_data.is_some() {
                 // The big-core image carries its own FW_FDT; a1 is unused.
                 cpu.set_reg(11, 0);
@@ -2989,9 +3007,9 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);
             let base = cfg_u64(&desc.config, "base", 0x0200_0000);
-            Ok(Box::new(rhetsim_intc_clint::Clint::new(
-                &desc.id, num_harts, base,
-            )))
+            let clint = rhetsim_intc_clint::Clint::new(&desc.id, num_harts, base);
+            clint.set_local_core_view(cfg_bool(&desc.config, "local_core_view", false));
+            Ok(Box::new(clint))
         }
         "rhetsim-intc-plic" => {
             let num_sources = cfg_usize(&desc.config, "num_sources", 64);
@@ -2999,6 +3017,7 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             let base = cfg_u64(&desc.config, "base", 0x0C00_0000);
             let plic = rhetsim_intc_plic::Plic::new(&desc.id, num_sources, num_contexts, base);
             plic.set_auto_complete_claims(cfg_bool(&desc.config, "auto_complete_claims", false));
+            plic.set_local_core_view(cfg_bool(&desc.config, "local_core_view", false));
             Ok(Box::new(plic))
         }
         "rhetsim-intc-gicv3" => {

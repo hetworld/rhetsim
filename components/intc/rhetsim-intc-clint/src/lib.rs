@@ -4,8 +4,12 @@
 //!   0x0000 ..= 0x3FFF  msip[hart]      (4 bytes each, bit 0 = MSIP)
 //!   0x4000 ..= 0xBFF7  mtimecmp[hart]   (8 bytes each)
 //!   0xBFF8 ..= 0xBFFF  mtime            (8 bytes, shared)
+//!   0xC000 ..= 0xCFFF  ssip[hart]       (4 bytes each, bit 0 = SSIP)
+//!   0xD000 ..          stimecmp[hart]   (8 bytes each, supervisor timer)
 //!
-//! Total size: 0xC000 (48 KiB)
+//! The sip/stimecmp windows are the SiFive-style supervisor extension that the
+//! K230 vendors use from S-mode (the RT-Smart BSP programs stimecmp directly
+//! instead of using SBI). Total size: 0xD000 + 8 * harts.
 
 use rhetsim_core::diag::trace as trace_cat;
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -13,13 +17,14 @@ use rhetsim_core::irq::{IrqLineSource, IrqSink};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_core::wake::WakeHook;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 const MSIP_BASE: u64 = 0x0000;
 const MTIMECMP_BASE: u64 = 0x4000;
 const MTIME_OFFSET: u64 = 0xBFF8;
-const CLINT_SIZE: u64 = 0xC000;
+const SSIP_BASE: u64 = 0xC000;
+const STIMECMP_BASE: u64 = 0xD000;
 const MAX_HARTS: usize = 4095;
 
 pub struct Clint {
@@ -29,6 +34,15 @@ pub struct Clint {
     mtime: Arc<AtomicU64>,
     msip: RwLock<Vec<u32>>,
     mtimecmp: RwLock<Vec<u64>>,
+    /// Supervisor software interrupt pending (SiFive `sip` window).
+    ssip: RwLock<Vec<u32>>,
+    /// Supervisor timer compare (SiFive `stimecmp` window): the K230 vendor
+    /// BSP programs this from S-mode instead of using `sbi_set_timer`.
+    stimecmp: RwLock<Vec<u64>>,
+    /// K230-style local-core view: each core's "hart 0" registers belong to
+    /// the accessing core (the two core subsystems have separate hart-id
+    /// namespaces and CLINT views).
+    local_core_view: AtomicBool,
     wake_hook: Mutex<Option<WakeHook>>,
 }
 
@@ -42,14 +56,51 @@ impl Clint {
             mtime: Arc::new(AtomicU64::new(0)),
             msip: RwLock::new(vec![0u32; num_harts]),
             mtimecmp: RwLock::new(vec![u64::MAX; num_harts]),
+            ssip: RwLock::new(vec![0u32; num_harts]),
+            stimecmp: RwLock::new(vec![u64::MAX; num_harts]),
+            local_core_view: AtomicBool::new(false),
             wake_hook: Mutex::new(None),
         }
+    }
+
+    /// Size of the register window, including the supervisor extension.
+    fn window_size(&self) -> u64 {
+        STIMECMP_BASE + 8 * self.num_harts as u64
     }
 
     /// Shared handle to the CLINT's `mtime` atomic. The MTTCG runtime uses the
     /// same atomic as its platform clock so `time`, Sstc and MTIP agree.
     pub fn shared_clock(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.mtime)
+    }
+
+    /// Enable the K230 per-core local view: accesses from core `i` to the
+    /// "hart 0" register window are routed to hart `i`'s registers.
+    pub fn set_local_core_view(&self, enabled: bool) {
+        self.local_core_view.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Translate a guest offset for the accessing core. Only the local
+    /// "hart 0" windows are remapped; other harts pass through.
+    fn local_offset(&self, offset: u64, initiator: u32) -> u64 {
+        let hart = initiator as usize;
+        if !self.local_core_view.load(Ordering::Relaxed) || initiator == 0 || hart >= self.num_harts
+        {
+            return offset;
+        }
+        if (MSIP_BASE..MTIMECMP_BASE).contains(&offset) && offset / 4 == 0 {
+            return offset + 4 * hart as u64;
+        }
+        if (MTIMECMP_BASE..MTIME_OFFSET).contains(&offset) && (offset - MTIMECMP_BASE) / 8 == 0 {
+            return offset + 8 * hart as u64;
+        }
+        if (SSIP_BASE..SSIP_BASE + 4).contains(&offset) {
+            return offset + 4 * hart as u64;
+        }
+        if (STIMECMP_BASE..STIMECMP_BASE + 8).contains(&offset) {
+            return offset + 8 * hart as u64;
+        }
+        offset
     }
 
     /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
@@ -99,27 +150,79 @@ impl Clint {
         let msip = self.msip.read().unwrap();
         msip[hart] & 1 != 0
     }
+
+    /// Supervisor timer interrupt pending (SiFive `stimecmp` window).
+    pub fn stimer_pending(&self, hart: usize) -> bool {
+        if hart >= self.num_harts {
+            return false;
+        }
+        let mtime = self.mtime.load(Ordering::Relaxed);
+        let stimecmp = self.stimecmp.read().unwrap();
+        mtime >= stimecmp[hart]
+    }
+
+    /// Supervisor software interrupt pending (SiFive `sip` window).
+    pub fn ssoft_pending(&self, hart: usize) -> bool {
+        if hart >= self.num_harts {
+            return false;
+        }
+        let ssip = self.ssip.read().unwrap();
+        ssip[hart] & 1 != 0
+    }
+}
+
+/// Which CLINT interrupt output a line carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClintLineKind {
+    MachineTimer,
+    MachineSoft,
+    SupervisorTimer,
+    SupervisorSoft,
 }
 
 /// CLINT 的 timer/software 输出线，可由 RISC-V CPU 轮询同步到 mip。
 pub struct ClintLine {
     clint: Arc<Clint>,
     hart: usize,
-    timer: bool,
+    kind: ClintLineKind,
 }
 
 impl ClintLine {
     pub fn new(clint: Arc<Clint>, hart: usize, timer: bool) -> Self {
-        Self { clint, hart, timer }
+        let kind = if timer {
+            ClintLineKind::MachineTimer
+        } else {
+            ClintLineKind::MachineSoft
+        };
+        Self { clint, hart, kind }
+    }
+
+    /// Supervisor timer line (`mip.STIP`) driven by the `stimecmp` window.
+    pub fn new_supervisor_timer(clint: Arc<Clint>, hart: usize) -> Self {
+        Self {
+            clint,
+            hart,
+            kind: ClintLineKind::SupervisorTimer,
+        }
+    }
+
+    /// Supervisor software line (`mip.SSIP`) driven by the `sip` window.
+    pub fn new_supervisor_soft(clint: Arc<Clint>, hart: usize) -> Self {
+        Self {
+            clint,
+            hart,
+            kind: ClintLineKind::SupervisorSoft,
+        }
     }
 }
 
 impl IrqLineSource for ClintLine {
     fn is_asserted(&self) -> bool {
-        if self.timer {
-            self.clint.timer_pending(self.hart)
-        } else {
-            self.clint.sw_pending(self.hart)
+        match self.kind {
+            ClintLineKind::MachineTimer => self.clint.timer_pending(self.hart),
+            ClintLineKind::MachineSoft => self.clint.sw_pending(self.hart),
+            ClintLineKind::SupervisorTimer => self.clint.stimer_pending(self.hart),
+            ClintLineKind::SupervisorSoft => self.clint.ssoft_pending(self.hart),
         }
     }
 }
@@ -151,6 +254,16 @@ impl Unit for Clint {
             .write()
             .map_err(|e| OmniError::Internal(e.to_string()))?;
         mtimecmp.fill(u64::MAX);
+        let mut ssip = self
+            .ssip
+            .write()
+            .map_err(|e| OmniError::Internal(e.to_string()))?;
+        ssip.fill(0);
+        let mut stimecmp = self
+            .stimecmp
+            .write()
+            .map_err(|e| OmniError::Internal(e.to_string()))?;
+        stimecmp.fill(u64::MAX);
         Ok(())
     }
 }
@@ -163,7 +276,21 @@ impl MemTarget for Clint {
         self.base
     }
     fn size(&self) -> u64 {
-        CLINT_SIZE
+        self.window_size()
+    }
+
+    fn read_from(&self, offset: u64, size: MemAccessSize, initiator: u32) -> OmniResult<u64> {
+        self.read(self.local_offset(offset, initiator), size)
+    }
+
+    fn write_from(
+        &self,
+        offset: u64,
+        size: MemAccessSize,
+        val: u64,
+        initiator: u32,
+    ) -> OmniResult<()> {
+        self.write(self.local_offset(offset, initiator), size, val)
     }
 
     fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
@@ -196,6 +323,32 @@ impl MemTarget for Clint {
                     .map_err(|e| OmniError::Internal(e.to_string()))?;
                 let byte_off = (rel % 4) as usize;
                 return Ok(extract_bytes(msip[hart] as u64, byte_off, size));
+            }
+        }
+
+        if (SSIP_BASE..STIMECMP_BASE).contains(&offset) {
+            let rel = offset - SSIP_BASE;
+            let hart = (rel / 4) as usize;
+            if hart < self.num_harts {
+                let ssip = self
+                    .ssip
+                    .read()
+                    .map_err(|e| OmniError::Internal(e.to_string()))?;
+                let byte_off = (rel % 4) as usize;
+                return Ok(extract_bytes(ssip[hart] as u64, byte_off, size));
+            }
+        }
+
+        if (STIMECMP_BASE..self.window_size()).contains(&offset) {
+            let rel = offset - STIMECMP_BASE;
+            let hart = (rel / 8) as usize;
+            if hart < self.num_harts {
+                let stimecmp = self
+                    .stimecmp
+                    .read()
+                    .map_err(|e| OmniError::Internal(e.to_string()))?;
+                let byte_off = (rel % 8) as usize;
+                return Ok(extract_bytes(stimecmp[hart], byte_off, size));
             }
         }
 
@@ -256,6 +409,42 @@ impl MemTarget for Clint {
                     .map_err(|e| OmniError::Internal(e.to_string()))?;
                 msip[hart] = (val as u32) & 1;
                 tracing::trace!(target: trace_cat::CLINT, hart, msip = msip[hart], "write msip");
+            }
+            self.notify_wake();
+            return Ok(());
+        }
+
+        if (SSIP_BASE..STIMECMP_BASE).contains(&offset) {
+            let rel = offset - SSIP_BASE;
+            let hart = (rel / 4) as usize;
+            if hart < self.num_harts && rel.is_multiple_of(4) {
+                let mut ssip = self
+                    .ssip
+                    .write()
+                    .map_err(|e| OmniError::Internal(e.to_string()))?;
+                ssip[hart] = (val as u32) & 1;
+                tracing::trace!(target: trace_cat::CLINT, hart, ssip = ssip[hart], "write ssip");
+            }
+            self.notify_wake();
+            return Ok(());
+        }
+
+        if (STIMECMP_BASE..self.window_size()).contains(&offset) {
+            let rel = offset - STIMECMP_BASE;
+            let hart = (rel / 8) as usize;
+            if hart < self.num_harts {
+                let mut stimecmp = self
+                    .stimecmp
+                    .write()
+                    .map_err(|e| OmniError::Internal(e.to_string()))?;
+                let byte_off = (rel % 8) as usize;
+                stimecmp[hart] = deposit_bytes(stimecmp[hart], byte_off, size, val);
+                tracing::trace!(
+                    target: trace_cat::CLINT,
+                    hart,
+                    stimecmp = format_args!("0x{:016X}", stimecmp[hart]),
+                    "write stimecmp"
+                );
             }
             self.notify_wake();
             return Ok(());
@@ -423,6 +612,67 @@ mod tests {
             .unwrap();
         let full = clint.read(MTIME_OFFSET, MemAccessSize::U64).unwrap();
         assert_eq!(full, 0xCAFEBABE_DEADBEEF);
+    }
+
+    #[test]
+    fn test_supervisor_timer_window() {
+        let clint = Clint::new("clint0", 2, 0);
+        assert!(!clint.stimer_pending(0));
+
+        clint.write(STIMECMP_BASE, MemAccessSize::U64, 100).unwrap();
+        assert!(!clint.stimer_pending(0));
+
+        clint.tick(100);
+        assert!(clint.stimer_pending(0));
+        assert!(!clint.stimer_pending(1));
+
+        let lo = clint.read(STIMECMP_BASE, MemAccessSize::U32).unwrap();
+        assert_eq!(lo, 100);
+        let hi = clint.read(STIMECMP_BASE + 4, MemAccessSize::U32).unwrap();
+        assert_eq!(hi, 0);
+    }
+
+    #[test]
+    fn test_supervisor_soft_window() {
+        let clint = Clint::new("clint0", 2, 0);
+        assert!(!clint.ssoft_pending(0));
+
+        clint.write(SSIP_BASE, MemAccessSize::U32, 1).unwrap();
+        assert!(clint.ssoft_pending(0));
+        assert!(!clint.ssoft_pending(1));
+
+        clint.write(SSIP_BASE, MemAccessSize::U32, 0).unwrap();
+        assert!(!clint.ssoft_pending(0));
+    }
+
+    #[test]
+    fn test_local_core_view_routes_supervisor_windows() {
+        let clint = Clint::new("clint0", 2, 0);
+        clint.set_local_core_view(true);
+
+        // Initiator 1 sees its own local hart 0: the stimecmp/sip windows are
+        // routed to model hart 1, leaving hart 0 untouched.
+        clint
+            .write_from(STIMECMP_BASE, MemAccessSize::U64, 0x1000, 1)
+            .unwrap();
+        assert_eq!(
+            clint
+                .read_from(STIMECMP_BASE + 8, MemAccessSize::U64, 0)
+                .unwrap(),
+            0x1000
+        );
+        assert_eq!(
+            clint
+                .read_from(STIMECMP_BASE, MemAccessSize::U64, 0)
+                .unwrap(),
+            u64::MAX
+        );
+
+        clint
+            .write_from(SSIP_BASE, MemAccessSize::U32, 1, 1)
+            .unwrap();
+        assert!(clint.ssoft_pending(1));
+        assert!(!clint.ssoft_pending(0));
     }
 
     #[test]

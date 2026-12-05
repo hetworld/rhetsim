@@ -53,6 +53,9 @@ pub struct Plic {
     /// gating further interrupts until a completion write. The vendor
     /// RT-Smart PLIC handler claims in a loop and never writes completion.
     auto_complete_claims: AtomicBool,
+    /// K230-style local-core view: each core accesses the local M/S contexts
+    /// 0/1; the SoC routes them to that core's context pair.
+    local_core_view: AtomicBool,
     wake_hook: Arc<Mutex<Option<WakeHook>>>,
 }
 
@@ -79,6 +82,7 @@ impl Plic {
             })),
             smp_claim: AtomicBool::new(false),
             auto_complete_claims: AtomicBool::new(false),
+            local_core_view: AtomicBool::new(false),
             wake_hook: Arc::new(Mutex::new(None)),
         }
     }
@@ -95,6 +99,38 @@ impl Plic {
     /// loop and never completes, so the level line must keep re-arming.
     pub fn set_auto_complete_claims(&self, enabled: bool) {
         self.auto_complete_claims.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Enable the K230 per-core local view: accesses from core `i` to
+    /// contexts 0/1 (its local M/S contexts) are routed to the model's
+    /// context pair `2*i`/`2*i+1`.
+    pub fn set_local_core_view(&self, enabled: bool) {
+        self.local_core_view.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Translate a guest offset for the accessing core's local PLIC view.
+    fn local_offset(&self, offset: u64, initiator: u32) -> u64 {
+        let shift = 2 * initiator as usize;
+        if !self.local_core_view.load(Ordering::Relaxed) || initiator == 0 {
+            return offset;
+        }
+        if (ENABLE_BASE..CONTEXT_BASE).contains(&offset) {
+            let rel = offset - ENABLE_BASE;
+            let ctx = (rel / ENABLE_STRIDE) as usize;
+            if ctx < 2 {
+                return ENABLE_BASE + ((ctx + shift) as u64) * ENABLE_STRIDE + rel % ENABLE_STRIDE;
+            }
+        }
+        if offset >= CONTEXT_BASE {
+            let rel = offset - CONTEXT_BASE;
+            let ctx = (rel / CONTEXT_STRIDE) as usize;
+            if ctx < 2 {
+                return CONTEXT_BASE
+                    + ((ctx + shift) as u64) * CONTEXT_STRIDE
+                    + rel % CONTEXT_STRIDE;
+            }
+        }
+        offset
     }
 
     /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
@@ -254,6 +290,20 @@ impl MemTarget for Plic {
     }
     fn size(&self) -> u64 {
         PLIC_SIZE
+    }
+
+    fn read_from(&self, offset: u64, size: MemAccessSize, initiator: u32) -> OmniResult<u64> {
+        self.read(self.local_offset(offset, initiator), size)
+    }
+
+    fn write_from(
+        &self,
+        offset: u64,
+        size: MemAccessSize,
+        val: u64,
+        initiator: u32,
+    ) -> OmniResult<()> {
+        self.write(self.local_offset(offset, initiator), size, val)
     }
 
     fn read(&self, offset: u64, _size: MemAccessSize) -> OmniResult<u64> {

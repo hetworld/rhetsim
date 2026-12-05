@@ -14,6 +14,9 @@ kind = "rhetsim-intc-clint"
 [units.config]
 num_harts = 2
 base      = 0xf04000000
+# The two K230 core subsystems have separate hart-id namespaces (each sees
+# local hart 0) and their own CLINT/PLIC views at the same addresses.
+local_core_view = true
 
 [[units]]
 id   = "plic0"
@@ -25,6 +28,7 @@ base         = 0xf00000000
 # The K230 PLIC re-arms a claimed source without a completion write; the
 # vendor RT-Smart handler claims in a loop and never completes.
 auto_complete_claims = true
+local_core_view      = true
 
 [[units]]
 id   = "rv-core0"

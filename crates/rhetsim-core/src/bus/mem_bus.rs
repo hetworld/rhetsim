@@ -217,7 +217,7 @@ impl MemBus {
     pub fn read(&self, addr: u64, size: MemAccessSize, initiator_id: u32) -> OmniResult<u64> {
         self.check_access(addr, size, MemAccessKind::Read, initiator_id)?;
         let m = self.find(addr, initiator_id)?;
-        m.target.read(addr - m.base, size)
+        m.target.read_from(addr - m.base, size, initiator_id)
     }
 
     /// 以指定发起者身份写入地址
@@ -230,7 +230,7 @@ impl MemBus {
     ) -> OmniResult<()> {
         self.check_access(addr, size, MemAccessKind::Write, initiator_id)?;
         let m = self.find(addr, initiator_id)?;
-        m.target.write(addr - m.base, size, val)
+        m.target.write_from(addr - m.base, size, val, initiator_id)
     }
 
     /// 以指定发起者身份原子读取地址

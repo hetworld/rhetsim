@@ -56,9 +56,13 @@ pub enum RiscvIrqLine {
     MExt = 2,
     /// Supervisor external interrupt (PLIC S-mode context)
     SExt = 3,
+    /// Supervisor software interrupt (CLINT `sip` window, K230)
+    SSoft = 4,
+    /// Supervisor timer interrupt (CLINT `stimecmp` window, K230)
+    STimer = 5,
 }
 
-const IRQ_LINE_COUNT: usize = 4;
+const IRQ_LINE_COUNT: usize = 6;
 
 fn priv_name(mode: u8) -> &'static str {
     match mode {
@@ -93,6 +97,9 @@ pub struct RiscvCpu {
     halted: bool,
     mem_base: u64,
     insn_count: u64,
+    /// Bus initiator id for this hart (distinct from `mhartid`). Platforms
+    /// with per-core local CLINT/PLIC views route MMIO by this id.
+    initiator: u32,
     /// The hart is parked after executing WFI until an interrupt is pending.
     wfi: bool,
     /// Set by a WFI execution so `exec` can stop at the WFI boundary; the
@@ -126,6 +133,11 @@ pub struct RiscvCpu {
     sfence_count: u64,
     satp_writes: u64,
     irq_lines: [Option<Arc<dyn IrqLineSource>>; IRQ_LINE_COUNT],
+    /// `mip.STIP`/`mip.SSIP` were raised by the platform supervisor lines and
+    /// must be cleared when the line deasserts (M-mode software latches the
+    /// same bits for SBI timer injection and must keep working).
+    stip_line_owned: bool,
+    ssip_line_owned: bool,
 }
 
 unsafe impl Send for RiscvCpu {}
@@ -146,6 +158,7 @@ impl RiscvCpu {
             halted: false,
             mem_base,
             insn_count: 0,
+            initiator: 0,
             wfi: false,
             wfi_pulse: false,
             idle_time: 0,
@@ -172,6 +185,8 @@ impl RiscvCpu {
             sfence_count: 0,
             satp_writes: 0,
             irq_lines: std::array::from_fn(|_| None),
+            stip_line_owned: false,
+            ssip_line_owned: false,
         }
     }
 
@@ -194,6 +209,7 @@ impl RiscvCpu {
             halted: false,
             mem_base,
             insn_count: 0,
+            initiator: 0,
             wfi: false,
             wfi_pulse: false,
             idle_time: 0,
@@ -216,6 +232,8 @@ impl RiscvCpu {
             sfence_count: 0,
             satp_writes: 0,
             irq_lines: std::array::from_fn(|_| None),
+            stip_line_owned: false,
+            ssip_line_owned: false,
         }
     }
 
@@ -249,6 +267,11 @@ impl RiscvCpu {
     /// the CPU starts (OpenSBI and Linux use it to identify the hart).
     pub fn set_hartid(&mut self, hartid: u64) {
         self.csr.mhartid = hartid;
+    }
+
+    /// Set the bus initiator id used for this hart's memory accesses.
+    pub fn set_initiator(&mut self, initiator: u32) {
+        self.initiator = initiator;
     }
 
     /// Enable or disable the JIT. Trace consumers that need instruction
@@ -489,11 +512,31 @@ impl RiscvCpu {
         let sext = self.irq_lines[RiscvIrqLine::SExt as usize]
             .as_ref()
             .map(|l| l.is_asserted());
+        let ssoft = self.irq_lines[RiscvIrqLine::SSoft as usize]
+            .as_ref()
+            .map(|l| l.is_asserted());
+        let stimer = self.irq_lines[RiscvIrqLine::STimer as usize]
+            .as_ref()
+            .map(|l| l.is_asserted());
 
         Self::apply_mip_bit(&mut self.csr.mip, csr::MIP_MSIP, msoft);
         Self::apply_mip_bit(&mut self.csr.mip, csr::MIP_MTIP, mtimer);
         Self::apply_mip_bit(&mut self.csr.mip, csr::MIP_MEIP, mext);
         Self::apply_mip_bit(&mut self.csr.mip, csr::MIP_SEIP, sext);
+
+        // Supervisor lines from the K230 CLINT extension (`sip`/`stimecmp`
+        // windows). Unlike the M-mode bits above, these share mip bits with
+        // M-mode software latches (OpenSBI injects STIP for SBI timers), so
+        // only clear a bit that this line itself raised.
+        if let Some(asserted) = ssoft {
+            if asserted {
+                self.csr.mip |= csr::MIP_SSIP;
+                self.ssip_line_owned = true;
+            } else if self.ssip_line_owned {
+                self.csr.mip &= !csr::MIP_SSIP;
+                self.ssip_line_owned = false;
+            }
+        }
 
         // Sstc: stimecmp is compared against the time CSR (we model time
         // as insn_count). OpenSBI uses this path when it detects SSTC,
@@ -501,6 +544,14 @@ impl RiscvCpu {
         if self.csr.sstc_active {
             let stip = self.time() >= self.csr.stimecmp;
             Self::apply_mip_bit(&mut self.csr.mip, csr::MIP_STIP, Some(stip));
+        } else if let Some(asserted) = stimer {
+            if asserted {
+                self.csr.mip |= csr::MIP_STIP;
+                self.stip_line_owned = true;
+            } else if self.stip_line_owned {
+                self.csr.mip &= !csr::MIP_STIP;
+                self.stip_line_owned = false;
+            }
         }
     }
 
@@ -552,7 +603,7 @@ impl RiscvCpu {
                     8 => MemAccessSize::U64,
                     _ => MemAccessSize::U8,
                 };
-                bus.read(addr, access_size, 0).unwrap_or(0)
+                bus.read(addr, access_size, self.initiator).unwrap_or(0)
             }
         }
     }
@@ -585,7 +636,7 @@ impl RiscvCpu {
                     8 => MemAccessSize::U64,
                     _ => MemAccessSize::U8,
                 };
-                let _ = bus.write(addr, access_size, val, 0);
+                let _ = bus.write(addr, access_size, val, self.initiator);
             }
         }
     }
@@ -595,13 +646,15 @@ impl RiscvCpu {
     fn phys_atomic_load(&self, addr: u64, size: MemAccessSize) -> u64 {
         match &self.backend {
             MemBackend::Flat { .. } => self.phys_read(addr, size as usize),
-            MemBackend::Bus { bus } => bus.atomic_load(addr, size, 0).unwrap_or(0),
+            MemBackend::Bus { bus } => bus.atomic_load(addr, size, self.initiator).unwrap_or(0),
         }
     }
 
     fn phys_atomic_rmw(&mut self, addr: u64, size: MemAccessSize, op: AtomicOp, src: u64) -> u64 {
         if let MemBackend::Bus { bus } = &self.backend {
-            return bus.atomic_rmw(addr, size, op, src, 0).unwrap_or(0);
+            return bus
+                .atomic_rmw(addr, size, op, src, self.initiator)
+                .unwrap_or(0);
         }
         let old = self.phys_read(addr, size as usize);
         let new = apply_atomic_op(old, src, size, op);
@@ -611,7 +664,9 @@ impl RiscvCpu {
 
     fn phys_atomic_cas(&mut self, addr: u64, size: MemAccessSize, expected: u64, new: u64) -> u64 {
         if let MemBackend::Bus { bus } = &self.backend {
-            return bus.atomic_cas(addr, size, expected, new, 0).unwrap_or(0);
+            return bus
+                .atomic_cas(addr, size, expected, new, self.initiator)
+                .unwrap_or(0);
         }
         let old = self.phys_read(addr, size as usize);
         if old == (expected & access_mask(size)) {
