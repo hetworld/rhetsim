@@ -5,9 +5,9 @@
 //! PLIC and the 16550 UART. Addresses and sizes come from the manifest's
 //! memory map so the generated tree cannot drift from the simulated hardware.
 
-use rhetsim_riscv_isa::RiscvCpuType;
 use rhetsim_fdt::{Fdt, Node, Property};
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
+use rhetsim_riscv_isa::RiscvCpuType;
 use std::path::Path;
 use thiserror::Error;
 
@@ -116,7 +116,7 @@ impl<'a> DtbBuilder<'a> {
     pub fn build_tree(&self) -> Result<Fdt, DtbError> {
         let units = self.collect_units()?;
         let cpu_count = units.cpus.len();
-        let isa = self.common_isa(&units.cpus)?;
+        let cpu_isas = self.cpu_isas(&units.cpus)?;
         let cpu_sockets = self.cpu_sockets(&units.cpus)?;
 
         let mut next_phandle = 1u32;
@@ -180,7 +180,7 @@ impl<'a> DtbBuilder<'a> {
             node.set_property(Property::cells("reg", &[index as u32]));
             node.set_property(Property::string("status", "okay"));
             node.set_property(Property::string("compatible", "riscv"));
-            node.set_property(Property::string("riscv,isa", isa));
+            node.set_property(Property::string("riscv,isa", cpu_isas[index]));
             node.set_property(Property::string("mmu-type", "riscv,sv39"));
             if let Some(phandles) = &cpu_phandles {
                 node.set_property(Property::cells("phandle", &[phandles[index]]));
@@ -373,8 +373,8 @@ impl<'a> DtbBuilder<'a> {
         })
     }
 
-    fn common_isa(&self, cpus: &[&UnitDesc]) -> Result<&'static str, DtbError> {
-        let mut common: Option<&'static str> = None;
+    fn cpu_isas(&self, cpus: &[&UnitDesc]) -> Result<Vec<&'static str>, DtbError> {
+        let mut isas = Vec::with_capacity(cpus.len());
         for cpu in cpus {
             let cpu_type = cpu
                 .config
@@ -389,18 +389,12 @@ impl<'a> DtbBuilder<'a> {
                     cpu.id
                 ))
             })?;
-            match common {
-                None => common = Some(isa),
-                Some(existing) if existing != isa => {
-                    return Err(DtbError::invalid(format!(
-                        "CPU unit '{}' uses '{isa}', but another hart uses '{existing}'",
-                        cpu.id
-                    )))
-                }
-                _ => {}
-            }
+            isas.push(isa);
         }
-        common.ok_or_else(|| DtbError::invalid("manifest has no CPU profiles"))
+        if isas.is_empty() {
+            return Err(DtbError::invalid("manifest has no CPU profiles"));
+        }
+        Ok(isas)
     }
 
     /// Read the optional per-CPU `socket` config key.
@@ -708,6 +702,37 @@ mod tests {
                 .expect("isa");
             assert!(isa.starts_with(prefix), "{path}: {isa}");
         }
+    }
+
+    #[test]
+    fn builds_per_hart_isa_from_profiles() {
+        let mut manifest = load_from_file(&reference("embedded/k230/machine.toml")).expect("load");
+        let mut cpus: Vec<&mut UnitDesc> = manifest
+            .units
+            .iter_mut()
+            .filter(|unit| unit.kind == "rhetsim-cpu-riscv")
+            .collect();
+        assert_eq!(cpus.len(), 2);
+        cpus[1].config["cpu_type"] = serde_json::Value::String("thead-c908-v".to_string());
+
+        let bytes = DtbBuilder::new(&manifest, &RiscvProfileSource)
+            .expect("builder")
+            .build()
+            .expect("build DTB");
+        let fdt = Fdt::parse(&bytes).expect("parse");
+        let cpu0 = fdt
+            .find("/cpus/cpu@0")
+            .expect("cpu0")
+            .string("riscv,isa")
+            .expect("isa0");
+        let cpu1 = fdt
+            .find("/cpus/cpu@1")
+            .expect("cpu1")
+            .string("riscv,isa")
+            .expect("isa1");
+        assert!(cpu0.starts_with("rv64imafdc_"), "{cpu0}");
+        assert!(cpu1.starts_with("rv64imafdcv_"), "{cpu1}");
+        assert_ne!(cpu0, cpu1);
     }
 
     #[test]
