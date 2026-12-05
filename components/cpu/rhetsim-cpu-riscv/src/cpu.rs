@@ -703,7 +703,9 @@ impl RiscvCpu {
     /// Implementation-specific PTE attribute bits (T-Head C908 uses 59-63).
     fn pte_attr_mask(&self) -> u64 {
         match self.cpu_type {
-            RiscvCpuType::THeadC908 | RiscvCpuType::THeadC908Full => 0x1F << 59,
+            RiscvCpuType::THeadC908 | RiscvCpuType::THeadC908Full | RiscvCpuType::THeadC908V => {
+                0x1F << 59
+            }
             _ => 0,
         }
     }

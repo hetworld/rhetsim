@@ -350,6 +350,28 @@ const THEAD_C908_FULL_PROFILE: CpuProfile = CpuProfile {
     mimpid: 0,
 };
 
+/// C908 with the 128-bit RVV 1.0 vector unit (the K230 big core).
+///
+/// Only a subset of the vector ISA is implemented today; the vector
+/// execution gate in `rhetsim-cpu-riscv` requires this profile bit, and every
+/// unsupported encoding must trap illegal instead of aliasing another
+/// instruction.
+const THEAD_C908_V_PROFILE: CpuProfile = CpuProfile {
+    name: "thead-c908-v",
+    vendor: "T-Head",
+    declared: THEAD_C908_FULL_PROFILE
+        .declared
+        .union(IsaExtensions::V),
+    implemented: THEAD_C908_FULL_PROFILE
+        .implemented
+        .union(IsaExtensions::V),
+    dts_isa: "rv64imafdcv_zicsr_zifencei_zba_zbb_zbc_zbs_zbkc_zkt_zicbom_zicboz_zihintpause_svinval_svnapot_svpbmt_sstc_sscofpmf_xtheadba_xtheadbb_xtheadbs_xtheadcmo_xtheadcondmov_xtheadfmemidx_xtheadfmv_xtheadmac_xtheadmemidx_xtheadmempair_xtheadsync",
+    dts_compatible: &["thead,c908"],
+    mvendorid: 0x5b7,
+    marchid: 0x8d143000,
+    mimpid: 0,
+};
+
 /// Supported CPU type selectors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RiscvCpuType {
@@ -364,6 +386,8 @@ pub enum RiscvCpuType {
     THeadC908,
     /// T-Head C908 with the remaining XThead vendor extensions and Smepmp.
     THeadC908Full,
+    /// T-Head C908 with the 128-bit RVV 1.0 vector unit (K230 big core).
+    THeadC908V,
     /// Test fixture without the C extension, used by gating tests.
     RhetSimRv64Ima,
 }
@@ -375,6 +399,7 @@ impl RiscvCpuType {
         Self::SiFiveU74,
         Self::THeadC908,
         Self::THeadC908Full,
+        Self::THeadC908V,
     ];
 
     pub fn parse(value: &str) -> Result<Self, String> {
@@ -394,6 +419,10 @@ impl RiscvCpuType {
             || value.eq_ignore_ascii_case("c908-full")
         {
             Ok(Self::THeadC908Full)
+        } else if value.eq_ignore_ascii_case("thead-c908-v")
+            || value.eq_ignore_ascii_case("c908-v")
+        {
+            Ok(Self::THeadC908V)
         } else if value.eq_ignore_ascii_case("thead-c908")
             || value.eq_ignore_ascii_case("xuantie-c908")
             || value.eq_ignore_ascii_case("c908")
@@ -418,6 +447,7 @@ impl RiscvCpuType {
             Self::SiFiveU74 => &SIFIVE_U74_PROFILE,
             Self::THeadC908 => &THEAD_C908_PROFILE,
             Self::THeadC908Full => &THEAD_C908_FULL_PROFILE,
+            Self::THeadC908V => &THEAD_C908_V_PROFILE,
             Self::RhetSimRv64Ima => &RHETSIM_IMA_PROFILE,
         }
     }
@@ -428,6 +458,11 @@ impl RiscvCpuType {
 
     pub fn has_compressed(self) -> bool {
         self.profile().implemented.contains(IsaExtensions::C)
+    }
+
+    /// True when the profile implements the vector extension.
+    pub fn has_vector(self) -> bool {
+        self.profile().implemented.contains(IsaExtensions::V)
     }
 
     pub fn misa(self) -> u64 {
@@ -525,6 +560,25 @@ mod tests {
             .profile()
             .declared
             .contains(IsaExtensions::V));
+
+        assert!(RiscvCpuType::THeadC908V.ensure_implemented().is_ok());
+        assert!(RiscvCpuType::THeadC908V
+            .profile()
+            .declared
+            .contains(IsaExtensions::V));
+        assert!(RiscvCpuType::THeadC908V.has_vector());
+        assert!(!RiscvCpuType::THeadC908Full.has_vector());
+        assert!(RiscvCpuType::THeadC908V
+            .profile()
+            .dts_isa
+            .starts_with("rv64imafdcv_"));
+    }
+
+    #[test]
+    fn c908_v_misa_contains_vector() {
+        let misa = RiscvCpuType::THeadC908V.misa();
+        assert!(misa & (1 << 21) != 0); // V
+        assert_eq!(RiscvCpuType::THeadC908Full.misa() & (1 << 21), 0);
     }
 
     #[test]
@@ -567,6 +621,10 @@ mod tests {
         assert_eq!(
             RiscvCpuType::parse("thead-c908-full").unwrap(),
             RiscvCpuType::THeadC908Full
+        );
+        assert_eq!(
+            RiscvCpuType::parse("c908-v").unwrap(),
+            RiscvCpuType::THeadC908V
         );
         assert!(RiscvCpuType::parse("rv64gcv").is_err());
     }

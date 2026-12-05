@@ -123,6 +123,7 @@ impl QuickConfig {
             "u74" => "sifive-u74",
             "c908" => "thead-c908",
             "c908-full" => "thead-c908-full",
+            "c908-v" => "thead-c908-v",
             other => other,
         };
         let cpu = RiscvCpuType::parse(alias)
@@ -1015,6 +1016,7 @@ mod tests {
             ("u74", "sifive-u74"),
             ("c908", "thead-c908"),
             ("c908-full", "thead-c908-full"),
+            ("c908-v", "thead-c908-v"),
         ] {
             let config = QuickConfig {
                 cpu: Some(alias.to_string()),
