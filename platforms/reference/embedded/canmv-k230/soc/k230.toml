@@ -167,3 +167,33 @@ from = "ai2d0"
 to = "plic0"
 port = "irq"
 irq = 191
+
+[[buses.connections]]
+from = "i2c0"
+to = "plic0"
+port = "irq"
+irq = 21
+
+[[buses.connections]]
+from = "i2c1"
+to = "plic0"
+port = "irq"
+irq = 22
+
+[[buses.connections]]
+from = "i2c2"
+to = "plic0"
+port = "irq"
+irq = 23
+
+[[buses.connections]]
+from = "i2c3"
+to = "plic0"
+port = "irq"
+irq = 24
+
+[[buses.connections]]
+from = "i2c4"
+to = "plic0"
+port = "irq"
+irq = 25

@@ -653,6 +653,7 @@ dependencies = [
  "rhetsim-intc-clint",
  "rhetsim-intc-gicv3",
  "rhetsim-intc-plic",
+ "rhetsim-io-i2c-dw",
  "rhetsim-io-mailbox",
  "rhetsim-io-rng",
  "rhetsim-io-sdhci",
@@ -661,6 +662,7 @@ dependencies = [
  "rhetsim-mem-dram",
  "rhetsim-mem-gddr",
  "rhetsim-mem-sram",
+ "rhetsim-misc-k230",
  "rhetsim-misc-sifive-test",
  "rhetsim-runtime",
  "rhetsim-virtio",
@@ -804,6 +806,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-io-i2c-dw"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "tracing",
+]
+
+[[package]]
 name = "rhetsim-io-mailbox"
 version = "0.1.0"
 dependencies = [
@@ -866,6 +876,13 @@ dependencies = [
 
 [[package]]
 name = "rhetsim-mem-sram"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+]
+
+[[package]]
+name = "rhetsim-misc-k230"
 version = "0.1.0"
 dependencies = [
  "rhetsim-core",

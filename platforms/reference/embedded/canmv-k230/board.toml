@@ -36,6 +36,47 @@ kind = "rhetsim-io-rng"
 id   = "mb0"
 kind = "rhetsim-io-mailbox"
 
+# DesignWare I2C controllers. The CANMV media path probes the OV5647 sensor on
+# i2c3 (0x36) and the LT9611 HDMI bridge on i2c4 (0x3b); transfers run
+# synchronously against register-file stubs.
+[[units]]
+id   = "i2c0"
+kind = "rhetsim-io-i2c-dw"
+
+[[units]]
+id   = "i2c1"
+kind = "rhetsim-io-i2c-dw"
+
+[[units]]
+id   = "i2c2"
+kind = "rhetsim-io-i2c-dw"
+
+[[units]]
+id   = "i2c3"
+kind = "rhetsim-io-i2c-dw"
+[units.config]
+devices = [{ address = 0x36, model = "ov5647" }]
+
+[[units]]
+id   = "i2c4"
+kind = "rhetsim-io-i2c-dw"
+[units.config]
+devices = [{ address = 0x3B, model = "lt9611" }]
+
+# GPIO banks (sensor reset on GPIO0 bit 0, LT9611 reset on GPIO1 bit 10) and
+# the CMU/RMU/SYSCTL window used for media clocks, resets and power domains.
+[[units]]
+id   = "gpio0"
+kind = "rhetsim-io-gpio-k230"
+
+[[units]]
+id   = "gpio1"
+kind = "rhetsim-io-gpio-k230"
+
+[[units]]
+id   = "sysctl0"
+kind = "rhetsim-misc-k230-sysctl"
+
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
@@ -73,3 +114,43 @@ unit = "mb0"
 # Mailbox / IPCM doorbell block (CPU0 <-> CPU1).
 base = 0x91104000
 size = 0x1000
+
+[[buses.targets]]
+unit = "i2c0"
+base = 0x91405000
+size = 0x1000
+
+[[buses.targets]]
+unit = "i2c1"
+base = 0x91406000
+size = 0x1000
+
+[[buses.targets]]
+unit = "i2c2"
+base = 0x91407000
+size = 0x1000
+
+[[buses.targets]]
+unit = "i2c3"
+base = 0x91408000
+size = 0x1000
+
+[[buses.targets]]
+unit = "i2c4"
+base = 0x91409000
+size = 0x1000
+
+[[buses.targets]]
+unit = "gpio0"
+base = 0x9140B000
+size = 0x1000
+
+[[buses.targets]]
+unit = "gpio1"
+base = 0x9140C000
+size = 0x1000
+
+[[buses.targets]]
+unit = "sysctl0"
+base = 0x91100000
+size = 0x4000

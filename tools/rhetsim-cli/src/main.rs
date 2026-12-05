@@ -1695,6 +1695,65 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "boot", "  SDHCI   @ 0x{:08X}  (IRQ {})", sd_base, sd_irq);
         }
 
+        // DesignWare I2C controllers with their attached register-file
+        // slaves (the media path probes OV5647 on i2c3 and LT9611 on i2c4).
+        for desc in manifest
+            .units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-io-i2c-dw")
+        {
+            let base = find_target_base(manifest, &desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x9140_5000);
+            let mut i2c = build_i2c(desc, base);
+            if let Some(irq) = find_irq_number(manifest, &desc.id) {
+                i2c.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            let i2c = Arc::new(i2c);
+            bus.map(
+                i2c.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  I2C     @ 0x{:08X}  ({})", base, desc.id);
+        }
+
+        // GPIO banks and the CMU/RMU/SYSCTL window used by the media path.
+        for desc in manifest
+            .units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-io-gpio-k230")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9140_B000);
+            let gpio = Arc::new(rhetsim_misc_k230::K230Gpio::new(&desc.id, base));
+            bus.map(
+                gpio.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  GPIO    @ 0x{:08X}  ({})", base, desc.id);
+        }
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-misc-k230-sysctl")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9110_0000);
+            let sysctl = Arc::new(rhetsim_misc_k230::K230Sysctl::new(&desc.id, base));
+            bus.map(
+                sysctl.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  SYSCTL  @ 0x{:08X}", base);
+        }
+
         // Optional K230 mailbox / IPCM doorbell. Four interrupt groups map to
         // PLIC sources 109..112; both cores share each group's line.
         if let Some(desc) = manifest
@@ -2909,6 +2968,9 @@ fn component_registry() -> ComponentRegistry {
 
     for kind in [
         "rhetsim-io-uart",
+        "rhetsim-io-i2c-dw",
+        "rhetsim-io-gpio-k230",
+        "rhetsim-misc-k230-sysctl",
         "rhetsim-intc-clint",
         "rhetsim-intc-plic",
         "rhetsim-intc-gicv3",
@@ -2918,7 +2980,7 @@ fn component_registry() -> ComponentRegistry {
     ] {
         let caps = if matches!(
             kind,
-            "rhetsim-accel-npu" | "rhetsim-accel-kpu" | "rhetsim-accel-ai2d"
+            "rhetsim-accel-npu" | "rhetsim-accel-kpu" | "rhetsim-accel-ai2d" | "rhetsim-io-i2c-dw"
         ) {
             UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
         } else {
@@ -3122,6 +3184,18 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             let shift = cfg_u64(&desc.config, "reg_shift", 0) as u32;
             Ok(Box::new(rhetsim_io_uart::Uart::with_shift(&desc.id, shift)))
         }
+        "rhetsim-io-i2c-dw" => {
+            let base = cfg_u64(&desc.config, "base", 0x9140_5000);
+            Ok(Box::new(build_i2c(desc, base)))
+        }
+        "rhetsim-io-gpio-k230" => {
+            let base = cfg_u64(&desc.config, "base", 0x9140_B000);
+            Ok(Box::new(rhetsim_misc_k230::K230Gpio::new(&desc.id, base)))
+        }
+        "rhetsim-misc-k230-sysctl" => {
+            let base = cfg_u64(&desc.config, "base", 0x9110_0000);
+            Ok(Box::new(rhetsim_misc_k230::K230Sysctl::new(&desc.id, base)))
+        }
         "rhetsim-io-sdhci" => {
             let base = cfg_u64(&desc.config, "base", 0x9158_0000);
             Ok(Box::new(rhetsim_io_sdhci::Sdhci::new(&desc.id, base, None)))
@@ -3243,6 +3317,40 @@ fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String
     let cpu_type = RiscvCpuType::parse(name)?;
     cpu_type.ensure_implemented()?;
     Ok(cpu_type)
+}
+
+/// Build a DesignWare I2C controller with the slaves named in its config.
+fn build_i2c(desc: &UnitDesc, base: u64) -> rhetsim_io_i2c_dw::DwI2c {
+    let mut i2c = rhetsim_io_i2c_dw::DwI2c::new(&desc.id, base);
+    if let Some(devices) = desc
+        .config
+        .get("devices")
+        .and_then(|value| value.as_array())
+    {
+        for device in devices {
+            let address = device
+                .get("address")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as u8;
+            match device
+                .get("model")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+            {
+                "ov5647" => {
+                    i2c.attach_device(address, Box::new(rhetsim_io_i2c_dw::ov5647(address)))
+                }
+                "lt9611" => {
+                    i2c.attach_device(address, Box::new(rhetsim_io_i2c_dw::lt9611(address)))
+                }
+                other => warn!(
+                    target: "boot",
+                    "i2c {}: unknown device model '{}'", desc.id, other
+                ),
+            }
+        }
+    }
+    i2c
 }
 
 fn cfg_u64(config: &serde_json::Value, key: &str, default: u64) -> u64 {
