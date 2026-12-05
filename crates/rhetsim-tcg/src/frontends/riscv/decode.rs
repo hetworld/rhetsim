@@ -142,6 +142,11 @@ pub enum Instruction {
     Thead {
         raw: u32,
     },
+    /// Vector instruction (OP-V, vector loads/stores). Always interpreted;
+    /// the JIT bails out of blocks that contain one.
+    Vector {
+        raw: u32,
+    },
     // Atomics (A extension)
     Amo {
         funct5: u8,
@@ -249,6 +254,8 @@ pub fn decode(insn: u32) -> Instruction {
                 rs1: rs1(insn),
                 offset: i_imm(insn),
             },
+            // Vector unit-stride / strided / indexed loads (e8/e16/e32/e64).
+            0 | 5..=7 => Instruction::Vector { raw: insn },
             _ => Instruction::Unknown(insn),
         },
         0x23 => Instruction::Store {
@@ -270,6 +277,8 @@ pub fn decode(insn: u32) -> Instruction {
                 rs2: rs2(insn),
                 offset: s_imm(insn),
             },
+            // Vector unit-stride / strided / indexed stores.
+            0 | 5..=7 => Instruction::Vector { raw: insn },
             _ => Instruction::Unknown(insn),
         },
         0x53 => Instruction::FpOp {
@@ -443,6 +452,7 @@ pub fn decode(insn: u32) -> Instruction {
             },
             _ => Instruction::Fence,
         },
+        0x57 => Instruction::Vector { raw: insn },
         0x2F => {
             // A extension (atomics)
             let f5 = (insn >> 27) & 0x1F;

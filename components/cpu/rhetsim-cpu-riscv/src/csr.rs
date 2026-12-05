@@ -5,6 +5,17 @@ use crate::profile::RiscvCpuType;
 
 // ── CSR addresses ─────────────────────────────────────────────
 
+// Vector extension (RVV 1.0)
+pub const VSTART: u16 = 0x008;
+pub const VCSR: u16 = 0x00F;
+pub const VL: u16 = 0xC20;
+pub const VTYPE: u16 = 0xC21;
+pub const VLENB: u16 = 0xC22;
+/// VLEN of the vector unit in bits (K230 C908: 128-bit).
+pub const VLEN_BITS: u64 = 128;
+/// `VLENB` = VLEN / 8 bytes.
+pub const VLENB_VALUE: u64 = VLEN_BITS / 8;
+
 // S-mode
 pub const SSTATUS: u16 = 0x100;
 pub const SIE: u16 = 0x104;
@@ -86,6 +97,11 @@ pub const MSTATUS_MPP_MASK: u64 = 3 << 11;
 pub const MSTATUS_MPP_M: u64 = 3 << 11;
 pub const MSTATUS_FS_MASK: u64 = 3 << 13;
 pub const MSTATUS_FS_DIRTY: u64 = 3 << 13;
+/// Vector state status (Off/Initial/Clean/Dirty).
+pub const MSTATUS_VS_MASK: u64 = 3 << 9;
+pub const MSTATUS_VS_INITIAL: u64 = 1 << 9;
+pub const MSTATUS_VS_CLEAN: u64 = 2 << 9;
+pub const MSTATUS_VS_DIRTY: u64 = 3 << 9;
 pub const MSTATUS_MPRV: u64 = 1 << 17;
 pub const MSTATUS_SUM: u64 = 1 << 18;
 pub const MSTATUS_MXR: u64 = 1 << 19;
@@ -105,6 +121,7 @@ const MSTATUS_WRITABLE: u64 = MSTATUS_SIE
     | MSTATUS_MPIE
     | MSTATUS_SPP
     | MSTATUS_MPP_MASK
+    | MSTATUS_VS_MASK
     | MSTATUS_FS_MASK
     | MSTATUS_MPRV
     | MSTATUS_SUM
@@ -116,6 +133,7 @@ const MSTATUS_WRITABLE: u64 = MSTATUS_SIE
 const SSTATUS_MASK: u64 = MSTATUS_SIE
     | MSTATUS_SPIE
     | MSTATUS_SPP
+    | MSTATUS_VS_MASK
     | (3 << 13)
     | (3 << 15)
     | MSTATUS_SUM
@@ -123,8 +141,20 @@ const SSTATUS_MASK: u64 = MSTATUS_SIE
     | MSTATUS_UXL_MASK
     | (1u64 << 63);
 
-const SSTATUS_WRITABLE: u64 =
-    MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP | MSTATUS_FS_MASK | MSTATUS_SUM | MSTATUS_MXR;
+const SSTATUS_WRITABLE: u64 = MSTATUS_SIE
+    | MSTATUS_SPIE
+    | MSTATUS_SPP
+    | MSTATUS_VS_MASK
+    | MSTATUS_FS_MASK
+    | MSTATUS_SUM
+    | MSTATUS_MXR;
+
+/// Vector CSRs are only accessible while the vector unit is on
+/// (`mstatus.VS != Off`); a disabled access raises an illegal instruction
+/// that the RT-Smart trap handler recovers by enabling VS and retrying.
+pub fn is_vector_csr(addr: u16) -> bool {
+    matches!(addr, VSTART | VCSR | VL | VTYPE | VLENB)
+}
 
 // ── mie/mip bit positions ─────────────────────────────────────
 
@@ -163,6 +193,11 @@ pub const PRV_M: u8 = 3;
 pub struct CsrFile {
     // Floating-point control and status
     pub fcsr: u32,
+    // Vector configuration and status (RVV)
+    pub vstart: u64,
+    pub vl: u64,
+    pub vtype: u64,
+    pub vcsr: u64,
     // M-mode
     pub mstatus: u64,
     pub mie: u64,
@@ -215,6 +250,10 @@ impl CsrFile {
         let profile = cpu_type.profile();
         Self {
             fcsr: 0,
+            vstart: 0,
+            vl: 0,
+            vtype: 0,
+            vcsr: 0,
             mstatus: MSTATUS_UXL_64 | MSTATUS_SXL_64,
             mie: 0,
             mip: 0,
@@ -253,6 +292,11 @@ impl CsrFile {
 
     pub fn read(&self, addr: u16, insn_count: u64) -> Option<u64> {
         match addr {
+            VSTART => Some(self.vstart),
+            VCSR => Some(self.vcsr),
+            VL => Some(self.vl),
+            VTYPE => Some(self.vtype),
+            VLENB => Some(VLENB_VALUE),
             FFLAGS => Some((self.fcsr & 0x1F) as u64),
             FRM => Some(((self.fcsr >> 5) & 0x7) as u64),
             FCSR => Some((self.fcsr & 0xFF) as u64),
@@ -316,6 +360,8 @@ impl CsrFile {
 
     pub fn write(&mut self, addr: u16, val: u64) {
         match addr {
+            VSTART => self.vstart = val,
+            VCSR => self.vcsr = val & 0x7,
             FFLAGS => self.fcsr = (self.fcsr & !0x1F) | (val as u32 & 0x1F),
             FRM => self.fcsr = (self.fcsr & !(0x7 << 5)) | ((val as u32 & 0x7) << 5),
             FCSR => self.fcsr = val as u32 & 0xFF,
@@ -382,6 +428,10 @@ impl CsrFile {
 
     pub fn reset(&mut self) {
         self.fcsr = 0;
+        self.vstart = 0;
+        self.vl = 0;
+        self.vtype = 0;
+        self.vcsr = 0;
         self.mstatus = MSTATUS_UXL_64 | MSTATUS_SXL_64;
         self.mie = 0;
         self.mip = 0;

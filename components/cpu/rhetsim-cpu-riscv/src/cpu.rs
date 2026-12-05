@@ -138,6 +138,12 @@ pub struct RiscvCpu {
     /// same bits for SBI timer injection and must keep working).
     stip_line_owned: bool,
     ssip_line_owned: bool,
+    /// Vector register file: 32 registers of VLEN bits (128-bit = 2×u64).
+    vregs: [[u64; 2]; 32],
+    /// Raw instruction of the current step, used as `stval`/`mtval` on
+    /// illegal-instruction traps. The RT-Smart trap handler decodes it to
+    /// enable the vector unit lazily and retry the instruction.
+    cur_raw: u32,
 }
 
 unsafe impl Send for RiscvCpu {}
@@ -187,6 +193,8 @@ impl RiscvCpu {
             irq_lines: std::array::from_fn(|_| None),
             stip_line_owned: false,
             ssip_line_owned: false,
+            vregs: [[0; 2]; 32],
+            cur_raw: 0,
         }
     }
 
@@ -234,6 +242,8 @@ impl RiscvCpu {
             irq_lines: std::array::from_fn(|_| None),
             stip_line_owned: false,
             ssip_line_owned: false,
+            vregs: [[0; 2]; 32],
+            cur_raw: 0,
         }
     }
 
@@ -1004,7 +1014,7 @@ impl RiscvCpu {
             2 => {
                 // TRAP (unknown instruction)
                 self.pc = state.exit_pc;
-                self.take_trap(2, 0);
+                self.illegal_insn();
             }
             4 => {
                 // CSR — fall back to interpreter for this instruction
@@ -1016,7 +1026,7 @@ impl RiscvCpu {
                 self.pc = state.exit_pc;
                 self.insn_count += 1;
                 if self.priv_mode != csr::PRV_M {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                 } else {
                     let (pc, mode) = self.csr.mret();
                     self.trace_trap_return("mret", pc, mode);
@@ -1031,7 +1041,7 @@ impl RiscvCpu {
                 if self.priv_mode < csr::PRV_S
                     || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TSR != 0)
                 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                 } else {
                     let (pc, mode) = self.csr.sret();
                     self.trace_trap_return("sret", pc, mode);
@@ -1044,7 +1054,7 @@ impl RiscvCpu {
                 self.pc = state.exit_pc;
                 self.insn_count += 1;
                 if self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TW != 0 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                 } else {
                     self.wfi = true;
                     self.wfi_pulse = true;
@@ -1061,7 +1071,7 @@ impl RiscvCpu {
                 if self.priv_mode < csr::PRV_S
                     || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TVM != 0)
                 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                 } else {
                     self.pc += 4;
                     self.sfence_count += 1;
@@ -1123,7 +1133,7 @@ impl RiscvCpu {
 
         let (raw_insn, insn) = if half & 0x3 != 0x3 {
             if !self.cpu_type.has_compressed() {
-                self.take_trap(2, 0);
+                self.illegal_insn();
                 return;
             }
             self.insn_size = 2;
@@ -1155,6 +1165,7 @@ impl RiscvCpu {
             (raw, decode(raw))
         };
 
+        self.cur_raw = raw_insn;
         tracing::trace!(
             target: trace_cat::EXEC,
             step = self.insn_count,
@@ -1203,11 +1214,34 @@ impl RiscvCpu {
     /// `mstatus.FS` is Off.
     fn require_fp(&mut self) -> bool {
         if self.csr.mstatus & csr::MSTATUS_FS_MASK == 0 {
-            self.take_trap(2, 0);
+            self.illegal_insn();
             false
         } else {
             true
         }
+    }
+
+    /// Illegal-instruction trap carrying the faulting instruction bits in
+    /// `stval`/`mtval` (required by the RT-Smart lazy vector-enable handler).
+    fn illegal_insn(&mut self) {
+        let raw = self.cur_raw;
+        self.take_trap(2, raw as u64);
+    }
+
+    /// Vector instructions are illegal while `mstatus.VS` is Off. The kernel
+    /// sets VS to Initial and retries after seeing the trap.
+    fn require_vector(&mut self) -> bool {
+        if self.csr.mstatus & csr::MSTATUS_VS_MASK == 0 {
+            self.illegal_insn();
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Mark the vector state dirty whenever an instruction modifies it.
+    fn mark_vector_dirty(&mut self) {
+        self.csr.mstatus = (self.csr.mstatus & !csr::MSTATUS_VS_MASK) | csr::MSTATUS_VS_DIRTY;
     }
 
     // ── Floating-point helpers ────────────────────────────────
@@ -1552,7 +1586,7 @@ impl RiscvCpu {
             0x78 => self.set_fp32_bits(rd, self.regs[rs1 as usize] as u32),
             0x79 => self.fregs[rd as usize] = self.regs[rs1 as usize],
             _ => {
-                self.take_trap(2, 0);
+                self.illegal_insn();
                 return;
             }
         }
@@ -1623,7 +1657,7 @@ impl RiscvCpu {
                 }
             }
             _ => {
-                self.take_trap(2, 0);
+                self.illegal_insn();
                 return;
             }
         }
@@ -1646,7 +1680,7 @@ impl RiscvCpu {
                 if rd == 0 && (raw >> 25) & 0x7F <= 1 {
                     self.pc += self.insn_size;
                 } else {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                 }
             }
             1 => self.execute_thead_alu(raw, rd, rs1, rs2, hi6),
@@ -1678,7 +1712,7 @@ impl RiscvCpu {
                 let funct7 = ((raw >> 25) & 0x7F) as u8;
                 // These encodings fix the rs2 field to zero.
                 if rs2 != 0 && matches!(funct7, 0x40..=0x43 | 0x48 | 0x50 | 0x60) {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 match funct7 {
@@ -1747,7 +1781,7 @@ impl RiscvCpu {
                         }
                     }
                     _ => {
-                        self.take_trap(2, 0);
+                        self.illegal_insn();
                         return;
                     }
                 }
@@ -1829,7 +1863,7 @@ impl RiscvCpu {
         if let Some((size, signed)) = inc {
             if load {
                 if rs1 == rd {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 let preinc = hi5 & 0x2 == 0;
@@ -1841,7 +1875,7 @@ impl RiscvCpu {
                 self.set_rd(rd, val);
             } else {
                 if !matches!(hi5, 0x0F | 0x0D | 0x0B | 0x09 | 0x07 | 0x05 | 0x03 | 0x01) {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 let preinc = hi5 & 0x2 == 0;
@@ -1876,7 +1910,7 @@ impl RiscvCpu {
         };
         if let Some((size, signed, zext_offs)) = idx {
             if !load && !matches!(hi5, 0x0C | 0x08 | 0x04 | 0x00 | 0x0E | 0x0A | 0x06 | 0x02) {
-                self.take_trap(2, 0);
+                self.illegal_insn();
                 return;
             }
             let offset = if zext_offs {
@@ -1907,7 +1941,7 @@ impl RiscvCpu {
             matches!(hi5, 0x1F | 0x1C)
         };
         if !pair_ok {
-            self.take_trap(2, 0);
+            self.illegal_insn();
             return;
         }
         let (size, signed, shamt) = match hi5 {
@@ -1916,7 +1950,7 @@ impl RiscvCpu {
             _ => (4, true, 3),
         };
         if load && (rs1 == rd || rs1 == rs2 || rd == rs2) {
-            self.take_trap(2, 0);
+            self.illegal_insn();
             return;
         }
         let imm = (imm2 as u64) << shamt;
@@ -1954,7 +1988,7 @@ impl RiscvCpu {
             0x0E => (8, true),
             0x0A => (4, true),
             _ => {
-                self.take_trap(2, 0);
+                self.illegal_insn();
                 return;
             }
         };
@@ -2030,7 +2064,7 @@ impl RiscvCpu {
             (0x3B, 0x30, 1) => (a as u32).rotate_left((b & 31) as u32) as i32 as i64 as u64,
             (0x3B, 0x30, 5) => (a as u32).rotate_right((b & 31) as u32) as i32 as i64 as u64,
             _ => {
-                self.take_trap(2, 0);
+                self.illegal_insn();
                 return;
             }
         };
@@ -2069,7 +2103,7 @@ impl RiscvCpu {
                 f if (0x600..0x640).contains(&f) => a.rotate_right((f & 0x3F) as u32),
                 f if (0x480..0x4C0).contains(&f) => (a >> (f & 0x3F)) & 1,
                 _ => {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
             }
@@ -2080,13 +2114,13 @@ impl RiscvCpu {
                 0x602 => (a as u32).count_ones() as u64,
                 f if f >> 5 == 0x04 || f >> 5 == 0x05 => (a as u32 as u64) << (f & 0x3F),
                 _ => {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
             }
         } else if opcode == 0x1B && funct3 == 5 {
             if !(0x600..0x640).contains(&funct12) {
-                self.take_trap(2, 0);
+                self.illegal_insn();
                 return;
             }
             (a as u32).rotate_right((funct12 & 0x1F) as u32) as i32 as i64 as u64
@@ -2101,16 +2135,473 @@ impl RiscvCpu {
                 f if (0x480..0x4C0).contains(&f) => a & !(1u64 << (f & 0x3F)),
                 f if (0x680..0x6C0).contains(&f) => a ^ (1u64 << (f & 0x3F)),
                 _ => {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
             }
         } else {
-            self.take_trap(2, 0);
+            self.illegal_insn();
             return;
         };
         self.set_rd(rd, value);
         self.pc += self.insn_size;
+    }
+
+    // ── Vector extension (RVV 1.0 subset, VLEN = 128) ─────────
+
+    /// Bytes per vector register.
+    const VREG_BYTES: u64 = csr::VLEN_BITS / 8;
+
+    fn vreg_read_byte(&self, reg: u8, byte: usize) -> u8 {
+        let r = (reg as usize) % 32;
+        let word = byte / 8;
+        if word < 2 {
+            ((self.vregs[r][word] >> ((byte % 8) * 8)) & 0xFF) as u8
+        } else {
+            0
+        }
+    }
+
+    fn vreg_write_byte(&mut self, reg: u8, byte: usize, val: u8) {
+        let r = (reg as usize) % 32;
+        let word = byte / 8;
+        if word < 2 {
+            let shift = (byte % 8) * 8;
+            self.vregs[r][word] =
+                (self.vregs[r][word] & !(0xFFu64 << shift)) | ((val as u64) << shift);
+        }
+    }
+
+    /// Read element `idx` of the vector register group starting at `base`.
+    fn vreg_read_elem(&self, base: u8, idx: u64, sew: u64) -> u64 {
+        let byte_off = idx * sew;
+        let reg = ((base as u64 + byte_off / Self::VREG_BYTES) % 32) as u8;
+        let start = (byte_off % Self::VREG_BYTES) as usize;
+        let mut val = 0u64;
+        for i in 0..sew as usize {
+            val |= (self.vreg_read_byte(reg, start + i) as u64) << (i * 8);
+        }
+        val
+    }
+
+    fn vreg_write_elem(&mut self, base: u8, idx: u64, sew: u64, val: u64) {
+        let byte_off = idx * sew;
+        let reg = ((base as u64 + byte_off / Self::VREG_BYTES) % 32) as u8;
+        let start = (byte_off % Self::VREG_BYTES) as usize;
+        for i in 0..sew as usize {
+            self.vreg_write_byte(reg, start + i, (val >> (i * 8)) as u8);
+        }
+    }
+
+    /// Mask bit `i` (v0 bit vector layout).
+    fn vmask_bit(&self, i: u64) -> bool {
+        (self.vreg_read_byte(0, (i / 8) as usize) >> (i % 8)) & 1 != 0
+    }
+
+    fn vmask_set(&mut self, reg: u8, i: u64) {
+        let byte = (i / 8) as usize;
+        let bit = 1u8 << (i % 8);
+        let old = self.vreg_read_byte(reg, byte);
+        self.vreg_write_byte(reg, byte, old | bit);
+    }
+
+    fn vmask_clear(&mut self, reg: u8, i: u64) {
+        let byte = (i / 8) as usize;
+        let bit = 1u8 << (i % 8);
+        let old = self.vreg_read_byte(reg, byte);
+        self.vreg_write_byte(reg, byte, old & !bit);
+    }
+
+    /// Current (sew bytes, lmul, vlmax) derived from the vtype CSR, or None
+    /// when the configuration is illegal.
+    fn vector_config(&self) -> Option<(u64, u64, u64)> {
+        let vt = self.csr.vtype;
+        if vt & (1u64 << 63) != 0 || (vt >> 8) != 0 {
+            return None;
+        }
+        let lmul = match vt & 7 {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => return None,
+        };
+        let sew = match (vt >> 3) & 7 {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => return None,
+        };
+        let vlmax = (csr::VLEN_BITS / (sew * 8)) * lmul;
+        Some((sew, lmul, vlmax))
+    }
+
+    fn vector_set_vl(&mut self, raw: u32) -> bool {
+        let rd = ((raw >> 7) & 0x1F) as u8;
+        let rs1 = ((raw >> 15) & 0x1F) as u8;
+        let rs2 = ((raw >> 20) & 0x1F) as u8;
+        let (vtype, avl) = if raw & 0x8000_0000 == 0 {
+            // vsetvli rd, rs1, vtypei
+            (
+                ((raw >> 20) & 0x7FF) as u64,
+                if rs1 != 0 {
+                    self.regs[rs1 as usize]
+                } else {
+                    u64::MAX
+                },
+            )
+        } else if raw & 0x0200_0000 == 0 {
+            // vsetivli rd, uimm, vtypei
+            (((raw >> 20) & 0x3FF) as u64, rs1 as u64)
+        } else {
+            // vsetvl rd, rs1, rs2
+            (
+                self.regs[rs2 as usize],
+                if rs1 != 0 {
+                    self.regs[rs1 as usize]
+                } else {
+                    u64::MAX
+                },
+            )
+        };
+        let vtype = vtype & !(1u64 << 63);
+        let legal = (vtype & 7) <= 3 && ((vtype >> 3) & 7) <= 3 && (vtype >> 8) == 0;
+        if legal {
+            self.csr.vtype = vtype;
+            let sew = 1u64 << ((vtype >> 3) & 7);
+            let lmul = 1u64 << (vtype & 7);
+            let vlmax = (csr::VLEN_BITS / (sew * 8)) * lmul;
+            self.csr.vl = avl.min(vlmax);
+        } else {
+            self.csr.vtype = 1u64 << 63;
+            self.csr.vl = 0;
+        }
+        self.csr.vstart = 0;
+        let vl = self.csr.vl;
+        self.set_rd(rd, vl);
+        self.mark_vector_dirty();
+        self.pc += self.insn_size;
+        true
+    }
+
+    fn vector_load_store(&mut self, raw: u32, funct3: u8, vd: u8, rs1: u8, store: bool) -> bool {
+        let sew = match funct3 {
+            0 => 1u64,
+            5 => 2,
+            6 => 4,
+            7 => 8,
+            _ => {
+                self.illegal_insn();
+                return false;
+            }
+        };
+        let mew = (raw >> 28) & 1;
+        let mop = (raw >> 26) & 3;
+        let vm = (raw >> 25) & 1;
+        let sumop = (raw >> 20) & 0x1F;
+        let nf = (raw >> 29) & 7;
+        let (_, lmul, _) = match self.vector_config() {
+            Some(cfg) => cfg,
+            None => {
+                self.illegal_insn();
+                return false;
+            }
+        };
+        if mew != 0 || nf != 0 {
+            self.illegal_insn();
+            return false;
+        }
+        let base = self.regs[rs1 as usize];
+        if mop == 0 && sumop == 0x08 {
+            // Whole register: transfer VLEN/8 * LMUL bytes.
+            let bytes = (Self::VREG_BYTES * lmul) as usize;
+            let start = self.csr.vstart as usize;
+            for i in start..bytes {
+                let va = base.wrapping_add(i as u64);
+                let result = if store {
+                    let val = self.vreg_read_byte(vd, i);
+                    self.translate(va, mmu::AccessType::Store, 1)
+                        .map(|pa| self.phys_write(pa, 1, val as u64))
+                } else {
+                    self.translate(va, mmu::AccessType::Load, 1).map(|pa| {
+                        let val = self.phys_read(pa, 1);
+                        self.vreg_write_byte(vd, i, val as u8);
+                    })
+                };
+                if let Err(fault) = result {
+                    self.csr.vstart = i as u64;
+                    self.take_trap(fault.cause, fault.tval);
+                    return false;
+                }
+            }
+            self.csr.vstart = 0;
+        } else if mop == 0 && sumop == 0x00 {
+            let vl = self.csr.vl;
+            let start = self.csr.vstart.min(vl);
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let va = base.wrapping_add(i * sew);
+                let result = if store {
+                    let val = self.vreg_read_elem(vd, i, sew);
+                    self.translate(va, mmu::AccessType::Store, sew)
+                        .map(|pa| self.phys_write(pa, sew as usize, val))
+                } else {
+                    self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
+                        let val = self.phys_read(pa, sew as usize);
+                        self.vreg_write_elem(vd, i, sew, val);
+                    })
+                };
+                if let Err(fault) = result {
+                    self.csr.vstart = i;
+                    self.take_trap(fault.cause, fault.tval);
+                    return false;
+                }
+            }
+            self.csr.vstart = 0;
+        } else if mop == 0 && sumop == 0x10 && !store {
+            // Fault-only-first: stop at the first faulting element and
+            // shorten vl instead of raising the exception.
+            let vl = self.csr.vl;
+            let start = self.csr.vstart.min(vl);
+            let mut loaded = vl;
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let va = base.wrapping_add(i * sew);
+                let result = self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
+                    let val = self.phys_read(pa, sew as usize);
+                    self.vreg_write_elem(vd, i, sew, val);
+                });
+                if result.is_err() {
+                    loaded = i;
+                    break;
+                }
+            }
+            self.csr.vl = loaded;
+            self.csr.vstart = 0;
+        } else if mop == 2 {
+            // Strided: address = base + i * stride (stride is a GPR).
+            let stride = self.regs[sumop as usize];
+            let vl = self.csr.vl;
+            let start = self.csr.vstart.min(vl);
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let va = base.wrapping_add(i.wrapping_mul(stride));
+                let result = if store {
+                    let val = self.vreg_read_elem(vd, i, sew);
+                    self.translate(va, mmu::AccessType::Store, sew)
+                        .map(|pa| self.phys_write(pa, sew as usize, val))
+                } else {
+                    self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
+                        let val = self.phys_read(pa, sew as usize);
+                        self.vreg_write_elem(vd, i, sew, val);
+                    })
+                };
+                if let Err(fault) = result {
+                    self.csr.vstart = i;
+                    self.take_trap(fault.cause, fault.tval);
+                    return false;
+                }
+            }
+            self.csr.vstart = 0;
+        } else {
+            // Indexed forms are not modelled yet.
+            self.illegal_insn();
+            return false;
+        }
+        self.mark_vector_dirty();
+        self.pc += self.insn_size;
+        true
+    }
+
+    fn vector_alu(&mut self, raw: u32, funct3: u8, vd: u8, vs2: u8, rs1: u8) -> bool {
+        let (sew, _lmul, _vlmax) = match self.vector_config() {
+            Some(cfg) => cfg,
+            None => {
+                self.illegal_insn();
+                return false;
+            }
+        };
+        let funct6 = (raw >> 26) & 0x3F;
+        let vm = (raw >> 25) & 1;
+        let vl = self.csr.vl;
+        let start = self.csr.vstart.min(vl);
+        let bits = sew * 8;
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let sign = 1u64 << (bits - 1);
+        let sext = |v: u64| -> i64 {
+            let v = v & mask;
+            if v & sign != 0 {
+                (v | !mask) as i64
+            } else {
+                v as i64
+            }
+        };
+        let shamt_mask = bits - 1;
+
+        // Operand modes: OPIVV 000, OPIVX 100, OPIVI 011, OPMVV 010, OPMVX 110.
+        let scalar_imm = funct3 == 3;
+        let scalar_op = funct3 == 4 || funct3 == 6;
+        // 5-bit signed immediate for VI forms.
+        let imm5 = ((((raw >> 15) & 0x1F) as i64) << 59) >> 59;
+        let xval = if scalar_imm {
+            imm5 as u64
+        } else if scalar_op {
+            self.regs[rs1 as usize]
+        } else {
+            0
+        };
+
+        // vmv.x.s / vmv.s.x (OPMVV/OPMVX funct6 0x10).
+        if funct6 == 0x10 && (funct3 == 2 || funct3 == 6) {
+            if funct3 == 2 {
+                // vmv.x.s rd, vs2
+                let val = self.vreg_read_elem(vs2, 0, sew);
+                let val = if bits < 64 {
+                    let s = sext(val);
+                    s as u64
+                } else {
+                    val
+                };
+                self.set_rd(vd, val);
+            } else {
+                // vmv.s.x vd, rs1
+                self.vreg_write_elem(vd, 0, sew, xval);
+            }
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        let is_compare = (0x18..=0x1F).contains(&funct6);
+        for i in start..vl {
+            let active = vm != 0 || self.vmask_bit(i);
+            let a = self.vreg_read_elem(vs2, i, sew);
+            let b = if scalar_imm {
+                imm5 as u64
+            } else if scalar_op {
+                xval
+            } else {
+                self.vreg_read_elem(rs1, i, sew)
+            };
+            // vmerge.vv*/vx*/vi* (vm=0) or vmv.v.* (vm=1).
+            if funct6 == 0x17 {
+                let val = if vm == 0 && !active { a } else { b };
+                self.vreg_write_elem(vd, i, sew, val & mask);
+                continue;
+            }
+            // Comparison results are mask bits, not element values.
+            if is_compare {
+                if !active {
+                    continue;
+                }
+                let taken = match funct6 {
+                    0x18 => (a & mask) == (b & mask),
+                    0x19 => (a & mask) != (b & mask),
+                    0x1A => (a & mask) < (b & mask),
+                    0x1B => sext(a) < sext(b),
+                    0x1C => (a & mask) <= (b & mask),
+                    0x1D => sext(a) <= sext(b),
+                    0x1E => (a & mask) > (b & mask),
+                    _ => sext(a) > sext(b),
+                };
+                if taken {
+                    self.vmask_set(vd, i);
+                } else {
+                    self.vmask_clear(vd, i);
+                }
+                continue;
+            }
+            if !active {
+                continue;
+            }
+            let result = match funct6 {
+                0x00 => a.wrapping_add(b),
+                0x02 => a.wrapping_sub(b),
+                0x03 => b.wrapping_sub(a),
+                0x04 => {
+                    if (a & mask) <= (b & mask) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                0x05 => {
+                    if sext(a) <= sext(b) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                0x06 => {
+                    if (a & mask) >= (b & mask) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                0x07 => {
+                    if sext(a) >= sext(b) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                0x09 => a & b,
+                0x0A => a | b,
+                0x0B => a ^ b,
+                0x25 => a.wrapping_shl((b & shamt_mask) as u32),
+                0x28 => (a & mask).wrapping_shr((b & shamt_mask) as u32),
+                0x29 => sext(a).wrapping_shr((b & shamt_mask) as u32) as u64,
+                _ => {
+                    self.illegal_insn();
+                    return false;
+                }
+            };
+            self.vreg_write_elem(vd, i, sew, result & mask);
+        }
+        self.csr.vstart = 0;
+        self.mark_vector_dirty();
+        self.pc += self.insn_size;
+        true
+    }
+
+    fn execute_vector(&mut self, raw: u32) {
+        if !self.require_vector() {
+            return;
+        }
+        let opcode = raw & 0x7F;
+        let funct3 = ((raw >> 12) & 7) as u8;
+        let vd = ((raw >> 7) & 0x1F) as u8;
+        let rs1 = ((raw >> 15) & 0x1F) as u8;
+        let vs2 = ((raw >> 20) & 0x1F) as u8;
+        match opcode {
+            0x07 => {
+                self.vector_load_store(raw, funct3, vd, rs1, false);
+            }
+            0x27 => {
+                self.vector_load_store(raw, funct3, vd, rs1, true);
+            }
+            0x57 => match funct3 {
+                7 => {
+                    self.vector_set_vl(raw);
+                }
+                _ => {
+                    self.vector_alu(raw, funct3, vd, vs2, rs1);
+                }
+            },
+            _ => self.illegal_insn(),
+        }
     }
 
     fn execute(&mut self, insn: Instruction) {
@@ -2396,7 +2887,13 @@ impl RiscvCpu {
             } => {
                 let csr_priv = ((csr >> 8) & 0x3) as u8;
                 if csr_priv > self.priv_mode {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
+                    return;
+                }
+                // Vector CSRs are inaccessible while mstatus.VS is Off; the
+                // RT-Smart handler enables VS and retries the access.
+                if csr::is_vector_csr(csr) && self.csr.mstatus & csr::MSTATUS_VS_MASK == 0 {
+                    self.illegal_insn();
                     return;
                 }
                 if matches!(csr, csr::FFLAGS | csr::FRM | csr::FCSR) && !self.require_fp() {
@@ -2406,7 +2903,7 @@ impl RiscvCpu {
                     && self.priv_mode == csr::PRV_S
                     && self.csr.mstatus & csr::MSTATUS_TVM != 0
                 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 let writes = match funct3 {
@@ -2417,14 +2914,14 @@ impl RiscvCpu {
                 // CSR addresses with bits [11:10] == 11 are read-only; a
                 // writing instruction targeting one is illegal.
                 if writes && (csr >> 10) & 0x3 == 0x3 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 let old = match self.csr.read(csr, self.time()) {
                     Some(v) => v,
                     None => {
                         // Unsupported CSR: illegal instruction.
-                        self.take_trap(2, 0);
+                        self.illegal_insn();
                         return;
                     }
                 };
@@ -2514,7 +3011,7 @@ impl RiscvCpu {
             }
             Instruction::Mret => {
                 if self.priv_mode != csr::PRV_M {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 let (pc, mode) = self.csr.mret();
@@ -2526,7 +3023,7 @@ impl RiscvCpu {
                 if self.priv_mode < csr::PRV_S
                     || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TSR != 0)
                 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 let (pc, mode) = self.csr.sret();
@@ -2536,7 +3033,7 @@ impl RiscvCpu {
             }
             Instruction::Wfi => {
                 if self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TW != 0 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 self.wfi = true;
@@ -2547,7 +3044,7 @@ impl RiscvCpu {
                 if self.priv_mode < csr::PRV_S
                     || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TVM != 0)
                 {
-                    self.take_trap(2, 0);
+                    self.illegal_insn();
                     return;
                 }
                 self.tlb.flush();
@@ -2608,8 +3105,11 @@ impl RiscvCpu {
                 }
                 self.pc += self.insn_size;
             }
+            Instruction::Vector { raw } => {
+                self.execute_vector(raw);
+            }
             Instruction::Unknown(_) => {
-                self.take_trap(2, 0);
+                self.illegal_insn();
             }
         }
     }
@@ -2894,6 +3394,8 @@ impl Unit for RiscvCpu {
         self.reservation = None;
         self.priv_mode = csr::PRV_M;
         self.insn_size = 4;
+        self.vregs = [[0; 2]; 32];
+        self.cur_raw = 0;
         if let MemBackend::Flat { uart_output, .. } = &mut self.backend {
             uart_output.clear();
         }
@@ -4363,6 +4865,66 @@ mod tests {
         cpu.exec(1).unwrap();
         assert!(!cpu.is_waiting_for_interrupt());
         assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mepc, 0x8000_0000);
+        assert_eq!(cpu.pc(), 0x8000_0100);
+    }
+
+    fn enable_vector(cpu: &mut RiscvCpu) {
+        cpu.csr_mut().mstatus |= csr::MSTATUS_VS_INITIAL;
+    }
+
+    #[test]
+    fn test_vector_vsetvli_vmv_vse8() {
+        let mut cpu = cpu_with(&[
+            0x00000097, // auipc x1, 0
+            0x10008093, // addi x1, x1, 0x100
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x5e03b0d7, // vmv.v.i v1, 7
+            0x020080a7, // vse8.v v1, (x1)
+            0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(10).unwrap();
+        assert_eq!(cpu.reg(5), 16); // vl = VLMAX for e8/m1 at VLEN=128
+        for i in 0..16 {
+            assert_eq!(cpu.phys_read(0x8000_0100 + i, 1), 7);
+        }
+    }
+
+    #[test]
+    fn test_vector_load_add_store() {
+        let mut cpu = cpu_with(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x00000117, // auipc x2, 0 (pc = base + 8)
+            0x2f810113, // addi x2, x2, 0x2f8 -> base + 0x300
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x02008087, // vle8.v v1, (x1)
+            0x00a00193, // addi x3, x0, 10
+            0x0211c157, // vadd.vx v2, v1, x3
+            0x02010127, // vse8.v v2, (x2)
+            0x00000073, // ecall
+        ]);
+        cpu.load_binary(
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            0x200,
+        );
+        enable_vector(&mut cpu);
+        cpu.exec(20).unwrap();
+        for i in 0..16u64 {
+            assert_eq!(cpu.phys_read(0x8000_0300 + i, 1), i + 11);
+        }
+    }
+
+    #[test]
+    fn test_vector_illegal_while_vs_off() {
+        let mut cpu = cpu_with(&[
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+        ]);
+        cpu.csr_mut().mtvec = 0x8000_0100;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, 0x040072d7);
         assert_eq!(cpu.csr().mepc, 0x8000_0000);
         assert_eq!(cpu.pc(), 0x8000_0100);
     }

@@ -308,9 +308,9 @@ impl RiscvFrontend {
                 (decode(raw as u32), 4u64)
             };
 
-            // T-Head vendor instructions other than the sync barrier still
-            // execute in the interpreter.
-            if matches!(insn, Instruction::Thead { .. }) {
+            // T-Head vendor instructions other than the sync barrier and all
+            // vector instructions execute in the interpreter.
+            if matches!(insn, Instruction::Thead { .. } | Instruction::Vector { .. }) {
                 return None;
             }
 
@@ -1084,7 +1084,7 @@ impl RiscvFrontend {
                     }
 
                     Instruction::TheadSync => { /* no architectural state */ }
-                    Instruction::Thead { .. } => return None,
+                    Instruction::Thead { .. } | Instruction::Vector { .. } => return None,
                     Instruction::Fence => {
                         if self.smp {
                             emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_FENCE, idx, 0);
