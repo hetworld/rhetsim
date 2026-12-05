@@ -20,7 +20,7 @@
 pub mod isa;
 pub mod vm;
 
-use crate::vm::{Stop, Vm};
+use crate::vm::{Stop, Vm, L2_BANKS, L2_BANK_SIZE};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace;
 use rhetsim_core::error::OmniResult;
@@ -101,6 +101,9 @@ struct KpuState {
     jobs: u64,
     last_start_pc: u32,
     last_end_pc: u32,
+    /// Internal L2 banks, created on the first job and preserved across
+    /// jobs like the real KPU's work memory. Reset clears them.
+    l2: Option<Vec<Vec<u8>>>,
 }
 
 impl Default for KpuState {
@@ -117,6 +120,7 @@ impl Default for KpuState {
             jobs: 0,
             last_start_pc: 0,
             last_end_pc: 0,
+            l2: None,
         };
         state.refresh_status();
         state
@@ -249,7 +253,12 @@ impl Kpu {
             state.complete_job();
             return;
         };
-        let mut vm = Vm::new(&bus, self.initiator);
+        // The KPU's internal L2 is device memory: carry it across jobs.
+        let l2 = state
+            .l2
+            .take()
+            .unwrap_or_else(|| (0..L2_BANKS).map(|_| vec![0u8; L2_BANK_SIZE]).collect());
+        let mut vm = Vm::with_l2_storage(&bus, self.initiator, l2);
         // Mirror the CPU-visible L2 window into internal bank 0 before the
         // program reads the tensor address table.
         if let Ok(table) = bus.read_bytes(L2_WINDOW_BASE, L2_WINDOW_LEN, self.initiator) {
@@ -262,7 +271,9 @@ impl Kpu {
             timeout.saturating_mul(1000).min(MAX_STEP_BUDGET)
         };
         let start = state.last_start_pc;
-        match vm.run(start, state.last_end_pc, budget) {
+        let outcome = vm.run(start, state.last_end_pc, budget);
+        state.l2 = Some(vm.into_l2());
+        match outcome {
             Ok(Stop::End { steps, .. }) | Ok(Stop::Interrupt { steps, .. }) => {
                 tracing::trace!(
                     target: trace::MMIO,

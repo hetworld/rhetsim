@@ -319,6 +319,17 @@ pub struct Vm<'a> {
 impl<'a> Vm<'a> {
     /// Create a VM that accesses memory through `bus` as `initiator`.
     pub fn new(bus: &'a MemBus, initiator: u32) -> Self {
+        Self::with_l2_storage(
+            bus,
+            initiator,
+            (0..L2_BANKS).map(|_| vec![0u8; L2_BANK_SIZE]).collect(),
+        )
+    }
+
+    /// Create a VM over caller-owned L2 banks. The KPU's internal L2 is
+    /// device state that persists across jobs, so the device moves its
+    /// banks into each VM and takes them back after the run.
+    pub fn with_l2_storage(bus: &'a MemBus, initiator: u32, l2: Vec<Vec<u8>>) -> Self {
         Self {
             bus,
             initiator,
@@ -328,7 +339,7 @@ impl<'a> Vm<'a> {
             ccr_count: 0,
             mmu: [MmuItem::default(); 16],
             pc: 0,
-            l2: (0..L2_BANKS).map(|_| vec![0u8; L2_BANK_SIZE]).collect(),
+            l2,
             l2_load_conf: L2Config::default(),
             l2_store_conf: L2Config::default(),
             l2_load_w_conf: L2LoadWConfig::default(),
@@ -339,6 +350,11 @@ impl<'a> Vm<'a> {
             psum_shape: Shape::default(),
             weight_rows: Vec::new(),
         }
+    }
+
+    /// Return the L2 banks so the device can keep them across jobs.
+    pub fn into_l2(self) -> Vec<Vec<u8>> {
+        self.l2
     }
 
     /// Current program counter.
