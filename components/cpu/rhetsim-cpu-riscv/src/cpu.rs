@@ -2395,8 +2395,11 @@ impl RiscvCpu {
                 6 => vm == 1,
                 _ => false,
             },
-            // vid.v only; viota.m is still unsupported.
-            0x14 => funct3 == 2 && vm == 1 && rs1 == 17,
+            // vrgather.vv/vx/vi (unmasked) and vslideup/vslidedown.
+            0x0C => matches!(funct3, 0 | 3 | 4) && vm == 1,
+            0x0E | 0x0F => matches!(funct3, 3 | 4) && vm == 1,
+            // vid.v and viota.m.
+            0x14 => funct3 == 2 && ((rs1 == 17 && vm == 1) || rs1 == 16),
             // Widening zero/sign extension; vs1 selects factor and sign.
             0x12 => funct3 == 2 && vm == 1 && matches!(rs1, 2..=7),
             // vmerge.vv/vx/vi (vm=0) and vmv.v.v/vx/vi (vm=1).
@@ -2562,7 +2565,7 @@ impl RiscvCpu {
     }
 
     fn vector_alu(&mut self, raw: u32, funct3: u8, vd: u8, vs2: u8, rs1: u8) -> bool {
-        let (sew, _lmul_num, _lmul_den, _vlmax) = match self.vector_config() {
+        let (sew, _lmul_num, _lmul_den, vlmax) = match self.vector_config() {
             Some(cfg) => cfg,
             None => {
                 self.illegal_insn();
@@ -2756,8 +2759,85 @@ impl RiscvCpu {
             return true;
         }
 
+        // vrgather.vv/vx/vi: vd[i] = vs2[index], zero outside VLMAX.
+        if funct6 == 0x0C {
+            for i in start..vl {
+                let index = if funct3 == 0 {
+                    self.vreg_read_elem(rs1, i, sew)
+                } else if funct3 == 4 {
+                    self.regs[rs1 as usize]
+                } else {
+                    u64::from((raw >> 15) & 0x1F)
+                };
+                let value = if index < vlmax {
+                    self.vreg_read_elem(vs2, index, sew)
+                } else {
+                    0
+                };
+                self.vreg_write_elem(vd, i, sew, value & mask);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vslideup/vslidedown (unmasked); vd may alias vs2.
+        if funct6 == 0x0E || funct6 == 0x0F {
+            let offset = if funct3 == 4 {
+                self.regs[rs1 as usize]
+            } else {
+                u64::from((raw >> 15) & 0x1F)
+            };
+            if funct6 == 0x0E {
+                // High to low so an aliased vd does not clobber sources.
+                for i in (start..vl).rev() {
+                    if i < offset {
+                        continue;
+                    }
+                    let src = i - offset;
+                    if src < vlmax {
+                        let value = self.vreg_read_elem(vs2, src, sew);
+                        self.vreg_write_elem(vd, i, sew, value & mask);
+                    }
+                }
+            } else {
+                for i in start..vl {
+                    let src = i + offset;
+                    let value = if src < vlmax {
+                        self.vreg_read_elem(vs2, src, sew)
+                    } else {
+                        0
+                    };
+                    self.vreg_write_elem(vd, i, sew, value & mask);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // viota.m: exclusive prefix sum of the vs2 mask bits.
+        if funct6 == 0x14 && funct3 == 2 && rs1 == 16 {
+            let mut sum = 0u64;
+            for i in 0..vl {
+                let bit = self.vreg_mask_bit(vs2, i);
+                if i >= start && (vm != 0 || self.vmask_bit(i)) {
+                    self.vreg_write_elem(vd, i, sew, sum & mask);
+                }
+                if bit {
+                    sum = sum.wrapping_add(1);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
         // vid.v vd: vd[i] = i (the element index).
-        if funct3 == 2 && funct6 == 0x14 {
+        if funct3 == 2 && funct6 == 0x14 && rs1 == 17 {
             for i in start..vl {
                 if vm != 0 || self.vmask_bit(i) {
                     self.vreg_write_elem(vd, i, sew, i & mask);
@@ -5586,8 +5666,8 @@ mod tests {
 
     #[test]
     fn test_vector_selector_fields_are_checked() {
-        // viota.m (vs1=16) is not vid.v (vs1=17).
-        expect_vector_trap(&[vector_alu_word(0x14, 2, 1, 8, 16)]);
+        // Reserved vs1 selector for the 0x14 group.
+        expect_vector_trap(&[vector_alu_word(0x14, 2, 1, 8, 15)]);
         // vid.v must be unmasked.
         expect_vector_trap(&[vector_alu_word(0x14, 2, 0, 8, 17)]);
         // vncvt.x.x.w is OPIVX with vs1=0: vnsrl.wx (rs1=3) traps.
@@ -5596,6 +5676,11 @@ mod tests {
         expect_vector_trap(&[vector_alu_word(0x2C, 0, 1, 8, 3)]);
         // vmvNr.v requires vm=1.
         expect_vector_trap(&[vector_alu_word(0x27, 3, 0, 1, 0)]);
+        // Gather and slide forms are unmasked.
+        expect_vector_trap(&[vector_alu_word(0x0C, 0, 0, 3, 4)]);
+        expect_vector_trap(&[vector_alu_word(0x0E, 3, 0, 3, 2)]);
+        // vslide1* forms are not modelled yet.
+        expect_vector_trap(&[vector_alu_word(0x0E, 6, 1, 3, 2)]);
     }
 
     #[test]
@@ -5697,6 +5782,76 @@ mod tests {
         }
         assert_eq!(cpu.vreg_read_byte(8, 0), 0xA0);
         assert_eq!(cpu.vreg_read_byte(8, 15), 0xAF);
+    }
+
+    #[test]
+    fn test_vector_viota() {
+        let mut cpu = vector_cpu(&[vector_alu_word(0x14, 2, 1, 2, 16)]); // viota.m v11, v2
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 8;
+        for i in [1u64, 3, 5] {
+            cpu.vmask_set(2, i);
+        }
+        cpu.exec(1).unwrap();
+        for (i, expect) in [0u64, 0, 1, 1, 2, 2, 3, 3].iter().enumerate() {
+            assert_eq!(cpu.vreg_read_elem(11, i as u64, 1), *expect, "i={i}");
+        }
+    }
+
+    #[test]
+    fn test_vector_vrgather() {
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0C, 0, 1, 3, 4)]); // vrgather.vv v11, v3, v4
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1 (VLMAX = 16)
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [10u64, 20, 30, 40].iter().enumerate() {
+            cpu.vreg_write_elem(3, i as u64, 1, *value);
+        }
+        for (i, index) in [0u64, 2, 16, 1].iter().enumerate() {
+            cpu.vreg_write_elem(4, i as u64, 1, *index);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 10);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 30);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 0);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 20);
+    }
+
+    #[test]
+    fn test_vector_vslide() {
+        // vslidedown.vx v11, v3, x5 with offset 2.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0F, 4, 1, 3, 5)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 4;
+        cpu.regs[5] = 2;
+        for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+            cpu.vreg_write_elem(3, i as u64, 1, *value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 3);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 4);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 0);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0);
+
+        // vslideup.vx v11, v3, x5 leaves the low elements undisturbed.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0E, 4, 1, 3, 5)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 4;
+        cpu.regs[5] = 2;
+        for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+            cpu.vreg_write_elem(3, i as u64, 1, *value);
+        }
+        for i in 0..4u64 {
+            cpu.vreg_write_elem(11, i, 1, 0xFF);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 0xFF);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xFF);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 1);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 2);
     }
 
     #[test]
