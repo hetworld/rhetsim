@@ -2567,6 +2567,77 @@ impl RiscvCpu {
             return true;
         }
 
+        // OPMVV/OPMVX integer reductions (vredsum/vredand/.../vredmax):
+        // vd[0] = vs1[0] op vs2[0..vl]; only element 0 of vd is written.
+        if funct3 == 2 && funct6 <= 0x07 {
+            let mut acc = self.vreg_read_elem(rs1, 0, sew);
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let v = self.vreg_read_elem(vs2, i, sew);
+                acc = match funct6 {
+                    0x00 => acc.wrapping_add(v),
+                    0x01 => acc & v,
+                    0x02 => acc | v,
+                    0x03 => acc ^ v,
+                    0x04 => {
+                        if (acc & mask) <= (v & mask) {
+                            acc
+                        } else {
+                            v
+                        }
+                    }
+                    0x05 => {
+                        if sext(acc) <= sext(v) {
+                            acc
+                        } else {
+                            v
+                        }
+                    }
+                    0x06 => {
+                        if (acc & mask) >= (v & mask) {
+                            acc
+                        } else {
+                            v
+                        }
+                    }
+                    _ => {
+                        if sext(acc) >= sext(v) {
+                            acc
+                        } else {
+                            v
+                        }
+                    }
+                } & mask;
+            }
+            self.vreg_write_elem(vd, 0, sew, acc & mask);
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // OPMVV/OPMVX integer multiply (vmul.vv/vx).
+        if (funct3 == 2 || funct3 == 6) && funct6 == 0x25 {
+            for i in start..vl {
+                let active = vm != 0 || self.vmask_bit(i);
+                let a = self.vreg_read_elem(vs2, i, sew);
+                let b = if funct3 == 6 {
+                    self.regs[rs1 as usize]
+                } else {
+                    self.vreg_read_elem(rs1, i, sew)
+                };
+                if active {
+                    self.vreg_write_elem(vd, i, sew, a.wrapping_mul(b) & mask);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
         // Integer comparisons: OPIVV/OPIVX/OPIVI only (funct3 2/6 are mask
         // logic / integer multiply forms, handled above or below).
         let is_compare = (0x18..=0x1F).contains(&funct6) && !matches!(funct3, 2 | 6);
@@ -5021,6 +5092,36 @@ mod tests {
         assert_eq!(cpu.reg(10), 0);
         assert_eq!(cpu.reg(11), 16);
         assert_eq!(cpu.reg(12), u64::MAX);
+    }
+
+    #[test]
+    fn test_vector_vmul_and_vredsum() {
+        // OPMVV integer multiply and reduction (used by the nncase K230 CPU
+        // kernels): vmul.vv multiplies element-wise; vredsum.vs writes
+        // vd[0] = vs1[0] + sum(vs2[0..vl]).
+        let mut cpu = cpu_with(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x00000117, // auipc x2, 0
+            0x2f810113, // addi x2, x2, 0x2f8 -> x2 = base + 0x300
+            0x040072d7, // vsetvli t0, zero, e8, m1, ta, mu
+            0x5e0130d7, // vmv.v.i v1, 2
+            0x5e01b157, // vmv.v.i v2, 3
+            0x5e02b1d7, // vmv.v.i v3, 5
+            0x961122d7, // vmul.vv v5, v1, v2
+            0x0211a357, // vredsum.vs v6, v1, v3
+            0x020082a7, // vse8.v v5, (x1)
+            0x10008093, // addi x1, x1, 0x100 -> 0x300
+            0x02008327, // vse8.v v6, (x1)
+            0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.exec(20).unwrap();
+        for i in 0..16u64 {
+            assert_eq!(cpu.phys_read(0x8000_0200 + i, 1), 6);
+        }
+        // vs1[0] = 5, plus 16 elements of 2.
+        assert_eq!(cpu.phys_read(0x8000_0300, 1), 37);
     }
 
     #[test]
