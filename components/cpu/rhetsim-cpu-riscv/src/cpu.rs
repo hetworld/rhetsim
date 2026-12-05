@@ -2337,7 +2337,92 @@ impl RiscvCpu {
         true
     }
 
+    /// True when the vector load/store encoding is implemented.
+    ///
+    /// Called before any lane work so `vl == 0` and fully masked vectors
+    /// cannot silently execute an unsupported form. Architecturally reserved
+    /// fields and forms scheduled for K4.2 (indexed, strided segments,
+    /// multi-register whole-register moves, `vlm`/`vsm`) are rejected here
+    /// and must trap.
+    fn ls_encoding_supported(
+        funct3: u8,
+        mop: u32,
+        sumop: u32,
+        vm: u32,
+        nf: u32,
+        mew: u32,
+        store: bool,
+    ) -> bool {
+        if mew != 0 || !matches!(funct3, 0 | 5 | 6 | 7) {
+            return false;
+        }
+        match mop {
+            0 => match sumop {
+                0x00 => true,
+                // Fault-only-first is a load form; stores have no equivalent.
+                0x10 => !store,
+                // Whole-register moves transfer exactly one register today.
+                0x08 => vm == 1 && nf == 0,
+                0x0B => false,
+                _ => false,
+            },
+            // Strided segment forms are not modelled yet.
+            2 => nf == 0,
+            // Indexed forms are not modelled yet.
+            _ => false,
+        }
+    }
+
+    /// True when the vector ALU encoding is implemented.
+    ///
+    /// Unlike the old per-lane `_ =>` trap, this rejects every unsupported
+    /// operand class and selector before the loop, so an unknown encoding
+    /// always traps regardless of `vl` or the mask.
+    fn alu_encoding_supported(funct3: u8, funct6: u32, vm: u32, rs1: u8) -> bool {
+        match funct6 {
+            // Integer add and reductions; vredand has no elementwise form.
+            0x00 => matches!(funct3, 0 | 2 | 3 | 4),
+            0x01 => funct3 == 2,
+            0x02 => matches!(funct3, 0 | 2 | 4),
+            0x03 => matches!(funct3, 2..=4),
+            0x04..=0x07 => matches!(funct3, 0 | 2 | 3 | 4),
+            // vand/vor/vxor; funct3 2/6 are the fixed-point forms.
+            0x09..=0x0B => matches!(funct3, 0 | 3 | 4),
+            // vmv.x.s/vcpop/vfirst (vs1 selector) and vmv.s.x.
+            0x10 => match funct3 {
+                2 => vm == 1 && matches!(rs1, 0 | 16 | 17),
+                6 => vm == 1,
+                _ => false,
+            },
+            // vid.v only; viota.m is still unsupported.
+            0x14 => funct3 == 2 && vm == 1 && rs1 == 17,
+            // vmerge.vv/vx/vi (vm=0) and vmv.v.v/vx/vi (vm=1).
+            0x17 => matches!(funct3, 0 | 3 | 4),
+            // Mask logic (vm=1) and integer comparisons.
+            0x18..=0x1F => match funct3 {
+                2 => vm == 1,
+                0 | 3 | 4 => true,
+                _ => false,
+            },
+            0x25 => matches!(funct3, 2 | 6),
+            0x27 => funct3 == 3 && vm == 1 && matches!(rs1, 0 | 1 | 3 | 7),
+            0x28 | 0x29 => matches!(funct3, 0 | 3 | 4),
+            // vncvt.x.x.w is OPIVX with vs1=0; vnsrl.wv/wx are not modelled.
+            0x2C => funct3 == 4 && vm == 1 && rs1 == 0,
+            _ => false,
+        }
+    }
+
     fn vector_load_store(&mut self, raw: u32, funct3: u8, vd: u8, rs1: u8, store: bool) -> bool {
+        let mew = (raw >> 28) & 1;
+        let mop = (raw >> 26) & 3;
+        let vm = (raw >> 25) & 1;
+        let sumop = (raw >> 20) & 0x1F;
+        let nf = (raw >> 29) & 7;
+        if !Self::ls_encoding_supported(funct3, mop, sumop, vm, nf, mew, store) {
+            self.illegal_insn();
+            return false;
+        }
         let sew = match funct3 {
             0 => 1u64,
             5 => 2,
@@ -2348,11 +2433,6 @@ impl RiscvCpu {
                 return false;
             }
         };
-        let mew = (raw >> 28) & 1;
-        let mop = (raw >> 26) & 3;
-        let vm = (raw >> 25) & 1;
-        let sumop = (raw >> 20) & 0x1F;
-        let nf = (raw >> 29) & 7;
         let (_, lmul_num, lmul_den, _) = match self.vector_config() {
             Some(cfg) => cfg,
             None => {
@@ -2367,10 +2447,6 @@ impl RiscvCpu {
         let base = self.regs[rs1 as usize];
         if mop == 0 && sumop == 0x08 {
             // Whole register: transfer VLEN/8 * LMUL bytes.
-            if nf != 0 {
-                self.illegal_insn();
-                return false;
-            }
             let bytes = (Self::VREG_BYTES * lmul_num / lmul_den) as usize;
             let start = self.csr.vstart as usize;
             for i in start..bytes {
@@ -2488,6 +2564,10 @@ impl RiscvCpu {
         };
         let funct6 = (raw >> 26) & 0x3F;
         let vm = (raw >> 25) & 1;
+        if !Self::alu_encoding_supported(funct3, funct6, vm, rs1) {
+            self.illegal_insn();
+            return false;
+        }
         let vl = self.csr.vl;
         let start = self.csr.vstart.min(vl);
         let bits = sew * 8;
@@ -2609,6 +2689,8 @@ impl RiscvCpu {
                     self.vreg_write_byte(dst, b, value);
                 }
             }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
             self.pc += self.insn_size;
             return true;
         }
@@ -3797,6 +3879,40 @@ mod tests {
     /// rejects vector instructions on profiles without V.
     fn vector_cpu(insns: &[u32]) -> RiscvCpu {
         cpu_with_type(insns, RiscvCpuType::THeadC908V)
+    }
+
+    fn vector_alu_word(funct6: u32, funct3: u32, vm: u32, vs2: u32, vs1: u32) -> u32 {
+        (funct6 << 26) | (vm << 25) | (vs2 << 20) | (vs1 << 15) | (funct3 << 12) | (11 << 7) | 0x57
+    }
+
+    fn vector_mem_word(
+        opcode: u32,
+        funct3: u32,
+        mop: u32,
+        vm: u32,
+        field: u32,
+        nf: u32,
+        rs1: u32,
+    ) -> u32 {
+        (nf << 29)
+            | (mop << 26)
+            | (vm << 25)
+            | (field << 20)
+            | (rs1 << 15)
+            | (funct3 << 12)
+            | (8 << 7)
+            | opcode
+    }
+
+    /// Run `insns` on a V-capable CPU and require the last one to trap with
+    /// the instruction word in `mtval`.
+    fn expect_vector_trap(insns: &[u32]) {
+        let mut cpu = vector_cpu(insns);
+        enable_vector(&mut cpu);
+        cpu.exec(insns.len() as u64).unwrap();
+        let raw = *insns.last().expect("at least one instruction");
+        assert_eq!(cpu.csr().mcause, 2, "{raw:08x}");
+        assert_eq!(cpu.csr().mtval, u64::from(raw), "{raw:08x}");
     }
 
     fn fp_op(funct7: u32, funct3: u32, rd: u32, rs1: u32, rs2: u32) -> u32 {
@@ -5384,5 +5500,108 @@ mod tests {
             cpu.csr().mstatus & csr::MSTATUS_VS_MASK,
             csr::MSTATUS_VS_INITIAL
         );
+    }
+
+    #[test]
+    fn test_vector_rejects_float_encodings() {
+        for raw in [
+            0x022190d7, // vfadd.vv v1, v3, v2
+            0x0221d0d7, // vfadd.vf v1, v3, f2
+            0x122190d7, // vfmin.vv v1, v3, v2
+            0x262190d7, // vfsgnjn.vv v1, v3, v2
+            0x62219057, // vmfeq.vv v1, v3, v2
+            0x5c21d0d7, // vfmerge.vfm v1, v3, f2, v0
+            0x5e01d0d7, // vfmv.v.f v1, f2
+        ] {
+            expect_vector_trap(&[raw]);
+        }
+    }
+
+    #[test]
+    fn test_vector_rejects_fixed_point_encodings() {
+        for raw in [
+            0x2221a0d7, // vaaddu.vv v1, v3, v2
+            0x2621a0d7, // vaadd.vv v1, v3, v2
+            0x2a21a0d7, // vasubu.vv v1, v3, v2
+            0x2e21a0d7, // vasub.vv v1, v3, v2
+        ] {
+            expect_vector_trap(&[raw]);
+        }
+    }
+
+    #[test]
+    fn test_vector_rejects_reserved_operand_classes() {
+        for raw in [
+            vector_alu_word(0x02, 3, 1, 2, 3), // vsub.vi (does not exist)
+            vector_alu_word(0x03, 0, 1, 2, 3), // vrsub.vv (does not exist)
+            vector_alu_word(0x25, 3, 1, 2, 3), // vmul.vi (does not exist)
+            vector_alu_word(0x28, 2, 1, 2, 3), // vsrl with an OPMVV funct3
+            vector_alu_word(0x17, 6, 1, 2, 3), // vmerge with an OPMVX funct3
+        ] {
+            expect_vector_trap(&[raw]);
+        }
+    }
+
+    #[test]
+    fn test_vector_selector_fields_are_checked() {
+        // viota.m (vs1=16) is not vid.v (vs1=17).
+        expect_vector_trap(&[vector_alu_word(0x14, 2, 1, 8, 16)]);
+        // vid.v must be unmasked.
+        expect_vector_trap(&[vector_alu_word(0x14, 2, 0, 8, 17)]);
+        // vncvt.x.x.w is OPIVX with vs1=0: vnsrl.wx (rs1=3) traps.
+        expect_vector_trap(&[vector_alu_word(0x2C, 4, 1, 8, 3)]);
+        // vnsrl.wv is OPIVV (funct3=0).
+        expect_vector_trap(&[vector_alu_word(0x2C, 0, 1, 8, 3)]);
+        // vmvNr.v requires vm=1.
+        expect_vector_trap(&[vector_alu_word(0x27, 3, 0, 1, 0)]);
+    }
+
+    #[test]
+    fn test_vector_traps_unknown_encoding_with_vl_zero() {
+        let unknown = vector_alu_word(0x3F, 2, 1, 2, 3); // widening form, not modelled
+        let insns = [
+            0xc00072d7, // vsetivli t0, 0, e8, m1, ta, mu -> vl = 0
+            unknown,
+        ];
+        let mut cpu = vector_cpu(&insns);
+        enable_vector(&mut cpu);
+        cpu.exec(2).unwrap();
+        assert_eq!(cpu.csr().vl, 0);
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(unknown));
+    }
+
+    #[test]
+    fn test_vector_supported_encoding_with_vl_zero() {
+        let vid = vector_alu_word(0x14, 2, 1, 8, 17);
+        let insns = [0xc00072d7, vid]; // vsetivli with AVL=0, then vid.v
+        let mut cpu = vector_cpu(&insns);
+        enable_vector(&mut cpu);
+        cpu.exec(2).unwrap();
+        assert_ne!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.pc(), 0x8000_0008);
+    }
+
+    #[test]
+    fn test_vector_rejects_unsupported_load_store_forms() {
+        // Strided segment (mop=2, nf=1).
+        expect_vector_trap(&[vector_mem_word(0x07, 6, 2, 0, 2, 1, 5)]);
+        // Whole-register store with vm=0.
+        expect_vector_trap(&[vector_mem_word(0x27, 6, 0, 0, 0x08, 0, 5)]);
+        // vlm.v / vsm.v (sumop 0x0B).
+        expect_vector_trap(&[vector_mem_word(0x07, 0, 0, 1, 0x0B, 0, 5)]);
+        // Indexed load.
+        expect_vector_trap(&[vector_mem_word(0x07, 6, 1, 0, 2, 0, 5)]);
+        // Fault-only-first store (sumop 0x10 on a store).
+        expect_vector_trap(&[vector_mem_word(0x27, 6, 0, 0, 0x10, 0, 5)]);
+    }
+
+    #[test]
+    fn test_vector_supported_loads_still_execute() {
+        // vle32.v v0, (x1) with vl=0 touches no memory and must not trap.
+        let mut cpu = vector_cpu(&[vector_mem_word(0x07, 6, 0, 0, 0, 0, 1)]);
+        enable_vector(&mut cpu);
+        cpu.exec(1).unwrap();
+        assert_ne!(cpu.csr().mcause, 2);
     }
 }
