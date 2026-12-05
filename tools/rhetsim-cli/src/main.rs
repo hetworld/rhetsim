@@ -1921,10 +1921,13 @@ pub(crate) fn boot_riscv_linux(
                     }
                     match outcome {
                         IdleOutcome::Woke => {
-                            // idle_wait advanced time to the wake event (or an
-                            // external IRQ woke a hart); do not tick again or a newly
-                            // armed timer deadline could be skipped into the past.
-                            tick_time = false;
+                            // When idle_wait advanced time to the wake event, do not
+                            // tick again or a newly armed timer deadline could be
+                            // skipped into the past. A wake from an interrupt that
+                            // was already pending (mtime unchanged) must still let
+                            // virtual time advance: a parked hart that cannot take
+                            // the interrupt would otherwise freeze the clock.
+                            tick_time = mtime_after == mtime_before;
                         }
                         IdleOutcome::Continue => {
                             idle_rounds += 1;
