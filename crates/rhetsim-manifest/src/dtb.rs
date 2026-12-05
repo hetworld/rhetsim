@@ -138,6 +138,40 @@ mod tests {
     }
 
     #[test]
+    fn reads_per_hart_isa_from_canmv_k230() {
+        let path = reference_dtb("embedded/canmv-k230", "k230.dtb");
+        let data = std::fs::read(&path).expect("read k230.dtb");
+        let entries = read_cpu_isa_entries(&data).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].reg, Some(0));
+        assert_eq!(entries[0].isa.as_deref(), Some("rv64imac"));
+        assert_eq!(entries[1].reg, Some(1));
+        assert_eq!(entries[1].isa.as_deref(), Some("rv64imafdcv"));
+    }
+
+    #[test]
+    fn entries_tolerate_missing_reg_and_isa() {
+        let mut root = Node::new("");
+        let mut cpus = Node::new("cpus");
+        let mut first = Node::new("cpu@0");
+        first.set_property(Property::string("device_type", "cpu"));
+        first.set_property(Property::string("riscv,isa", "rv64imac"));
+        cpus.add_child(first);
+        let mut second = Node::new("cpu@1");
+        second.set_property(Property::string("device_type", "cpu"));
+        cpus.add_child(second);
+        root.add_child(cpus);
+
+        let bytes = Fdt { root }.to_bytes().expect("serialize");
+        let entries = read_cpu_isa_entries(&bytes).expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].reg, None);
+        assert_eq!(entries[0].isa.as_deref(), Some("rv64imac"));
+        assert_eq!(entries[1].reg, None);
+        assert_eq!(entries[1].isa, None);
+    }
+
+    #[test]
     fn rejects_non_dtb_data() {
         let err = read_cpu_isa(&[0x55u8; 64]).unwrap_err();
         assert!(err.contains("bad magic"), "{err}");
@@ -149,6 +183,7 @@ mod tests {
             ("embedded/riscv-virt", "riscv-virt.dtb"),
             ("embedded/visionfive2", "u74.dtb"),
             ("embedded/k230", "c908-full.dtb"),
+            ("embedded/canmv-k230", "k230.dtb"),
             ("server/riscv-virt-advanced", "riscv-virt-advanced.dtb"),
         ] {
             let count = count_cpu_nodes_bytes(

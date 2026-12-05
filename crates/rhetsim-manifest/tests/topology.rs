@@ -86,6 +86,7 @@ fn machine_dtbs_exist_under_their_soc_directory() {
     for name in [
         "riscv-virt",
         "k230",
+        "canmv-k230",
         "visionfive2",
         "riscv-virt-advanced",
         "arm-riscv-gpgpu",
@@ -115,6 +116,7 @@ fn name_dir(name: &str) -> &'static str {
     match name {
         "riscv-virt" => "embedded/riscv-virt",
         "k230" => "embedded/k230",
+        "canmv-k230" => "embedded/canmv-k230",
         "visionfive2" => "embedded/visionfive2",
         "riscv-virt-advanced" => "server/riscv-virt-advanced",
         "arm-riscv-gpgpu" => "hetero/arm-riscv-gpgpu",
@@ -159,6 +161,7 @@ fn flattened_manifests_reload() {
     for name in [
         "riscv-virt",
         "k230",
+        "canmv-k230",
         "visionfive2",
         "riscv-virt-advanced",
         "arm-riscv-gpgpu",
@@ -176,10 +179,15 @@ fn flattened_manifests_reload() {
 
 #[test]
 fn named_soc_compositions_load() {
-    for (name, profile) in [
-        ("riscv-virt-advanced", "rhetsim-rv64-advanced"),
-        ("k230", "thead-c908-full"),
-        ("visionfive2", "sifive-u74"),
+    for (name, profiles, initiators) in [
+        (
+            "riscv-virt-advanced",
+            ["rhetsim-rv64-advanced", "rhetsim-rv64-advanced"],
+            2,
+        ),
+        ("k230", ["thead-c908-full", "thead-c908-full"], 2),
+        ("canmv-k230", ["thead-c908-full", "thead-c908-v"], 4),
+        ("visionfive2", ["sifive-u74", "sifive-u74"], 2),
     ] {
         let (manifest, report) =
             load_from_file_with_report(&machine(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -191,7 +199,7 @@ fn named_soc_compositions_load() {
             .filter(|unit| unit.kind == "rhetsim-cpu-riscv")
             .filter_map(|unit| unit.config.get("cpu_type").and_then(|value| value.as_str()))
             .collect();
-        assert_eq!(cpu_types, vec![profile, profile], "{name}");
+        assert_eq!(cpu_types, profiles, "{name}");
 
         let mem = manifest
             .buses
@@ -205,7 +213,7 @@ fn named_soc_compositions_load() {
                 _ => None,
             })
             .expect("mem bus");
-        assert_eq!(mem.0.len(), 2, "{name}");
+        assert_eq!(mem.0.len(), initiators, "{name}");
         let target_units: BTreeSet<&str> =
             mem.1.iter().map(|target| target.unit.as_str()).collect();
         assert!(target_units.contains("dram0"), "{name}");

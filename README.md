@@ -158,9 +158,10 @@ RISC-V CPU units select a profile with `cpu_type` in the platform manifest:
 | `sifive-u74` | RV64GC + Zba/Zbb + Sscofpmf | SiFive U74 alignment |
 | `thead-c908` | RV64GC + B, CMO/vmem, Sstc, Sscofpmf | T-Head C908 base |
 | `thead-c908-full` | C908 + Smepmp + XThead vendor extensions | T-Head C908 full |
+| `thead-c908-v` | C908 full + RVV 1.0 (128-bit) | K230 big core; partial vector subset, unsupported encodings trap |
 
 Reference machines live under `platforms/reference/embedded/` (`riscv-virt`,
-`k230`, `visionfive2`) and `platforms/reference/server/`
+`k230`, `canmv-k230`, `visionfive2`) and `platforms/reference/server/`
 (`riscv-virt-advanced`); each machine directory keeps its SoC profile under
 `soc/`. `rhetsim-rv64-advanced` advertises F/D, but the reference kernel
 config sets `CONFIG_FPU=n`; enable FPU in the kernel and use an lp64d userland

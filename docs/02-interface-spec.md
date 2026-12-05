@@ -2096,13 +2096,19 @@ The loader validates the merged manifest:
    accepted.
 3. Memory targets on a `MemBus` do not overlap unless `overlap = true`; ranges
    come from the target's `size` or the memory unit's `size`/`size_mb`.
-4. Every `cpu_type` in the SoC matches the declared `cpu_profile`.
-5. The ISA declared by the SoC matches `riscv,isa` in the machine's DTB (or the
-   board DTS when no DTB is present); the `g` and `b` aliases are expanded.
+4. Every CPU unit resolves to an implemented CPU profile: an explicit
+   `cpu_type` (or the legacy per-unit `isa`) wins, otherwise the layer
+   `cpu_profile` is the default. Different CPUs may use different profiles.
+5. The SoC `isa` is a common baseline: every CPU node's `riscv,isa` in the
+   machine's DTB (or the board DTS when no DTB is present) must advertise at
+   least those extensions, and may not advertise an extension its CPU's
+   resolved profile does not declare. The `g`/`b` aliases and `NpM` version
+   suffixes are normalized.
 
 Flat manifests skip rules 4–5 and keep working unchanged. Reference machines
 live under `platforms/reference/embedded/` (`riscv-virt`, `k230`,
-`visionfive2`), `platforms/reference/server/` (`riscv-virt-advanced`) and
+`canmv-k230`, `visionfive2`), `platforms/reference/server/`
+(`riscv-virt-advanced`) and
 `platforms/reference/hetero/arm-riscv-gpgpu/`. Each machine directory has
 its own board and `soc/` directory; built-in boards are deliberately not
 shared, while reuse across machines remains a user-side configuration choice.

@@ -152,9 +152,10 @@ RISC-V CPU 单元通过平台 manifest 的 `cpu_type` 选择配置档：
 | `sifive-u74` | RV64GC + Zba/Zbb + Sscofpmf | SiFive U74 对齐 |
 | `thead-c908` | RV64GC + B、CMO/vmem、Sstc、Sscofpmf | 玄铁 C908 基础档 |
 | `thead-c908-full` | C908 + Smepmp + XThead 厂商扩展 | 玄铁 C908 完整档 |
+| `thead-c908-v` | C908 完整档 + RVV 1.0（128 位） | K230 大核；向量子集，未支持编码 trap |
 
 参考机器位于 `platforms/reference/embedded/`（`riscv-virt`、`k230`、
-`visionfive2`）和 `platforms/reference/server/`（`riscv-virt-advanced`）；每个
+`canmv-k230`、`visionfive2`）和 `platforms/reference/server/`（`riscv-virt-advanced`）；每个
 机器目录在 `soc/` 下保存对应的 SoC 配置档。
 `rhetsim-rv64-advanced` 声明了 F/D，但参考内核配置设置 `CONFIG_FPU=n`；要运行
 浮点代码，需在内核中启用 FPU 并使用 lp64d 用户态。

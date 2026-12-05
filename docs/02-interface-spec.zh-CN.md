@@ -2086,13 +2086,15 @@ complex、interconnect 地址模式）会做校验。
    接受 `soc.uart.tx`、`host.pcie-rc.perst#` 这类信号后缀。
 3. `MemBus` 上的内存 target 地址不重叠（除非 `overlap = true`）；范围来自
    target 的 `size` 或内存单元的 `size`/`size_mb`。
-4. SoC 中所有 `cpu_type` 与声明的 `cpu_profile` 一致。
-5. SoC 声明的 ISA 与 machine 的 DTB 中 `riscv,isa` 一致（没有 DTB 时退回
-   board DTS）；`g`、`b` 别名会展开。
+4. 每个 CPU unit 解析到已实现的 CPU profile：优先 `cpu_type`（或旧的 per-unit
+   `isa`），否则使用层的 `cpu_profile` 默认值；不同 CPU 可以使用不同 profile。
+5. SoC `isa` 是公共基线：machine DTB（无 DTB 时退回 board DTS）中每个 CPU
+   节点的 `riscv,isa` 必须至少包含这些扩展，且不得宣传其解析 profile 未声明
+   的扩展；`g`/`b` 别名与 `NpM` 版本后缀会展开/归一化。
 
 扁平 Manifest 跳过第 4、5 条，保持完全兼容。参考 machine 位于
-`platforms/reference/embedded/`（`riscv-virt`、`k230`、`visionfive2`）、
-`platforms/reference/server/`（`riscv-virt-advanced`）和
+`platforms/reference/embedded/`（`riscv-virt`、`k230`、`canmv-k230`、
+`visionfive2`）、`platforms/reference/server/`（`riscv-virt-advanced`）和
 `platforms/reference/hetero/arm-riscv-gpgpu/`。每个机器目录有自己的
 board 和 `soc/` 目录；内置 board 刻意不共享，跨 machine 复用属于用户侧配置
 选择。可用 `rhetsim-cli <machine.toml> --flatten` 生成扁平运行时形式。
