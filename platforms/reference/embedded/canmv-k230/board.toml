@@ -32,6 +32,10 @@ kind = "rhetsim-io-sdhci"
 id   = "trng0"
 kind = "rhetsim-io-rng"
 
+[[units]]
+id   = "mb0"
+kind = "rhetsim-io-mailbox"
+
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
@@ -62,4 +66,10 @@ size = 0x5400
 unit = "trng0"
 # TRNG/PUF window; the driver reads the data register at 0x912132a0.
 base = 0x91213000
+size = 0x1000
+
+[[buses.targets]]
+unit = "mb0"
+# Mailbox / IPCM doorbell block (CPU0 <-> CPU1).
+base = 0x91104000
 size = 0x1000

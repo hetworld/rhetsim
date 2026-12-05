@@ -49,6 +49,10 @@ pub struct Plic {
     num_contexts: usize,
     state: Arc<RwLock<PlicState>>,
     smp_claim: AtomicBool,
+    /// K230-style claim: a claim read returns the pending source without
+    /// gating further interrupts until a completion write. The vendor
+    /// RT-Smart PLIC handler claims in a loop and never writes completion.
+    auto_complete_claims: AtomicBool,
     wake_hook: Arc<Mutex<Option<WakeHook>>>,
 }
 
@@ -74,6 +78,7 @@ impl Plic {
                 owner: vec![0u32; num_sources + 1],
             })),
             smp_claim: AtomicBool::new(false),
+            auto_complete_claims: AtomicBool::new(false),
             wake_hook: Arc::new(Mutex::new(None)),
         }
     }
@@ -82,6 +87,14 @@ impl Plic {
     /// context until it is completed. Off by default.
     pub fn set_smp_claim(&self, enabled: bool) {
         self.smp_claim.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Model a PLIC that auto-completes a claim: the claim read returns the
+    /// pending source but does not block the next claim of the same source
+    /// until a completion write. The K230 vendor RT-Smart handler claims in a
+    /// loop and never completes, so the level line must keep re-arming.
+    pub fn set_auto_complete_claims(&self, enabled: bool) {
+        self.auto_complete_claims.store(enabled, Ordering::Relaxed);
     }
 
     /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
@@ -181,9 +194,11 @@ impl Plic {
             }
         }
         if let Some(irq) = best_irq {
-            let w = irq as usize / 32;
-            let b = irq as usize % 32;
-            state.claimed[context][w] |= 1 << b;
+            if !self.auto_complete_claims.load(Ordering::Relaxed) {
+                let w = irq as usize / 32;
+                let b = irq as usize % 32;
+                state.claimed[context][w] |= 1 << b;
+            }
             if smp {
                 state.owner[irq as usize] = context as u32 + 1;
             }
@@ -552,12 +567,30 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_complete_claim_keeps_a_level_source_claimable() {
+        let plic = Plic::new("plic0", 32, 2, 0x0C00_0000);
+        plic.set_auto_complete_claims(true);
+        plic.write(4, MemAccessSize::U32, 1).unwrap();
+        plic.write(ENABLE_BASE, MemAccessSize::U32, 0x2).unwrap();
+        plic.raise(1).unwrap();
+
+        // The vendor RT-Smart handler claims in a loop without completing.
+        assert_eq!(plic.read(CONTEXT_BASE + 4, MemAccessSize::U32).unwrap(), 1);
+        assert_eq!(plic.pending_irq(0), Some(1));
+        assert_eq!(plic.read(CONTEXT_BASE + 4, MemAccessSize::U32).unwrap(), 1);
+
+        // The line lowers only when the device clears it.
+        plic.lower(1).unwrap();
+        assert_eq!(plic.pending_irq(0), None);
+        assert_eq!(plic.read(CONTEXT_BASE + 4, MemAccessSize::U32).unwrap(), 0);
+    }
+
+    #[test]
     fn test_level_reattach_after_complete() {
         let plic = Plic::new("plic0", 32, 2, 0x0C00_0000);
         plic.write(4, MemAccessSize::U32, 1).unwrap();
         plic.write(ENABLE_BASE, MemAccessSize::U32, 0x2).unwrap();
         plic.raise(1).unwrap();
-
         // Claim + complete while the source line is still asserted.
         assert_eq!(plic.read(CONTEXT_BASE + 4, MemAccessSize::U32).unwrap(), 1);
         plic.write(CONTEXT_BASE + 4, MemAccessSize::U32, 1).unwrap();

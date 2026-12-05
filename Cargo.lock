@@ -635,6 +635,7 @@ dependencies = [
  "rhetsim-intc-clint",
  "rhetsim-intc-gicv3",
  "rhetsim-intc-plic",
+ "rhetsim-io-mailbox",
  "rhetsim-io-rng",
  "rhetsim-io-sdhci",
  "rhetsim-io-uart",
@@ -787,6 +788,9 @@ dependencies = [
 [[package]]
 name = "rhetsim-io-mailbox"
 version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+]
 
 [[package]]
 name = "rhetsim-io-rng"

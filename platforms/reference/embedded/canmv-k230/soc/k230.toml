@@ -22,6 +22,9 @@ kind = "rhetsim-intc-plic"
 num_sources  = 223
 num_contexts = 4
 base         = 0xf00000000
+# The K230 PLIC re-arms a claimed source without a completion write; the
+# vendor RT-Smart handler claims in a loop and never completes.
+auto_complete_claims = true
 
 [[units]]
 id   = "rv-core0"
@@ -72,3 +75,27 @@ from = "sdhci0"
 to = "plic0"
 port = "irq"
 irq = 142
+
+[[buses.connections]]
+from = "mb0"
+to = "plic0"
+port = "irq0"
+irq = 109
+
+[[buses.connections]]
+from = "mb0"
+to = "plic0"
+port = "irq1"
+irq = 110
+
+[[buses.connections]]
+from = "mb0"
+to = "plic0"
+port = "irq2"
+irq = 111
+
+[[buses.connections]]
+from = "mb0"
+to = "plic0"
+port = "irq3"
+irq = 112

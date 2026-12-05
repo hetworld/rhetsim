@@ -26,7 +26,7 @@ use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
 use rhetsim_manifest::{ComponentDesc, ComponentRegistry, FidelityRequest, Realizer, UnitBuildCtx};
-use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE};
+use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE};
 use rhetsim_runtime::scheduler::Scheduler;
 use rhetsim_virtio::{NullKicker, VirtioBackend, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
 use rhetsim_virtio_blk::VirtioBlk;
@@ -160,6 +160,18 @@ fn print_usage() {
     eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
     eprintln!("  --aux-uart-log <path>  Write a second UART's output to a file (batch mode)");
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
+    eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
+    eprintln!("  --aux-uart-input <path>  Bytes fed to the second UART as guest input");
+    eprintln!("  --uart-input-delay-ms <n>  Guest-time delay before the console input is injected");
+    eprintln!("  --aux-uart-input-delay-ms <n>  Guest-time delay before the second UART input is injected");
+    eprintln!("  --uart-input-at <ms>:<path>  Extra console input at a guest-time ms (repeatable)");
+    eprintln!(
+        "  --aux-uart-input-at <ms>:<path>  Extra second-UART input at a guest-time ms (repeatable)"
+    );
+    eprintln!("  --dump-mem <addr:len>  Hex-dump guest DRAM at exit (hex, repeatable)");
+    eprintln!(
+        "  --dump-mem-at-ms <n>  Dump --dump-mem ranges once at guest time n ms (sequential path)"
+    );
     eprintln!(
         "  --big-core-firmware <path>  Firmware run by hart 1 (e.g. big-core OpenSBI + RT-Smart)"
     );
@@ -1087,6 +1099,7 @@ pub(crate) fn boot_riscv_linux(
     timeline_output: Option<&timeline::TimelineOutput>,
 ) {
     let boot = &manifest.boot;
+    let mem_dumps = parse_mem_dumps(args);
     let mttcg = match mttcg::MttcgConfig::from_args(args) {
         Ok(config) => config,
         Err(err) => {
@@ -1103,6 +1116,18 @@ pub(crate) fn boot_riscv_linux(
     let fw_data = read_required(&fw_path, "firmware");
     let kernel_data = read_required(&kernel_path, "kernel");
     let mut dtb_data = read_required(&dtb_path, "DTB");
+    // Scripted console timing and timed memory dumps are specified in guest
+    // milliseconds; the guest converts mtime to time with the DTB timebase.
+    let timebase_hz = Fdt::parse(&dtb_data)
+        .ok()
+        .and_then(|fdt| {
+            fdt.find("/cpus")
+                .and_then(|cpus| cpus.cells("timebase-frequency"))
+                .and_then(|cells| cells.first().copied())
+        })
+        .filter(|hz| *hz != 0)
+        .map(u64::from)
+        .unwrap_or(TIMEBASE_HZ);
     let initrd_data = initrd_path.as_deref().map(|p| read_required(p, "initrd"));
     let memory_size = memory_override_size(args);
     // Quick mode materializes `--virtio-blk` into manifest units; prefer the
@@ -1259,6 +1284,9 @@ pub(crate) fn boot_riscv_linux(
     let plic_sources = cfg_usize(&plic_desc.config, "num_sources", 64);
     let plic_contexts =
         cfg_usize(&plic_desc.config, "num_contexts", num_harts * 2).max(num_harts * 2);
+    // The K230 PLIC auto-completes a claim read: the vendor RT-Smart handler
+    // claims in a loop and never writes the completion register.
+    let plic_auto_complete = cfg_bool(&plic_desc.config, "auto_complete_claims", false);
 
     // Optional big-core firmware: the extra harts boot their own image (K230:
     // big-core OpenSBI with an RT-Smart payload) instead of the little-core
@@ -1345,7 +1373,12 @@ pub(crate) fn boot_riscv_linux(
         Some(dtb_harts) => info!(target: "boot", "  HARTs   {} (DTB {})", num_harts, dtb_harts),
         None => info!(target: "boot", "  HARTs   {}", num_harts),
     }
-    info!(target: "boot", "  TEST    @ 0x{:08X}  (poweroff/reboot)", SIFIVE_TEST_BASE);
+    info!(target: "boot", "  TEST    @ 0x{:08X}  ({})", SIFIVE_TEST_BASE,
+    if manifest_targets_overlap(manifest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
+        "not mapped: a platform target owns this window"
+    } else {
+        "poweroff/reboot"
+    });
     if net_kind.is_some() {
         info!(target: "boot", "  NET     @ 0x{:08X}  (IRQ {})", net_base, net_irq);
     }
@@ -1367,13 +1400,17 @@ pub(crate) fn boot_riscv_linux(
     let mttcg_active = mttcg.enabled
         && num_harts > 1
         && parse_str_opt(args, "--aux-uart-log").is_none()
+        && parse_str_opt(args, "--uart-input").is_none()
+        && parse_str_opt(args, "--aux-uart-input").is_none()
+        && parse_str_all(args, "--uart-input-at").is_empty()
+        && parse_str_all(args, "--aux-uart-input-at").is_empty()
         && !diag.trace_enabled(TraceCategory::Exec)
         && !diag.trace_enabled(TraceCategory::Cpu);
     if mttcg.enabled && !mttcg_active {
         warn!(
             target: "boot",
-            "MTTCG requires at least two harts, no exec/cpu trace and no --aux-uart-log; \
-             using the sequential loop"
+            "MTTCG requires at least two harts, no exec/cpu trace, no --aux-uart-log \
+             and no scripted UART input; using the sequential loop"
         );
     }
 
@@ -1419,6 +1456,34 @@ pub(crate) fn boot_riscv_linux(
         },
         None => None,
     };
+
+    // Batch-mode scripted input: push the file bytes into a UART's receive
+    // FIFO once virtual time reaches the requested delay. Used to drive guest
+    // consoles without an interactive stdin.
+    let read_input = |path: &str| match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => {
+            error!(target: "console", "Failed to read UART input '{path}': {e}");
+            std::process::exit(1);
+        }
+    };
+    let uart_input = parse_str_opt(args, "--uart-input").map(|path| read_input(&path));
+    let aux_uart_input = parse_str_opt(args, "--aux-uart-input").map(|path| read_input(&path));
+    let uart_input_at =
+        parse_opt(args, "--uart-input-delay-ms", 0).saturating_mul(timebase_hz / 1000);
+    let aux_input_at =
+        parse_opt(args, "--aux-uart-input-delay-ms", 0).saturating_mul(timebase_hz / 1000);
+    // Extra timed chunks: a login prompt flushes pending console input when it
+    // hands the tty to the shell, so login and commands must arrive separately.
+    let timed_uart_inputs = parse_timed_uart_inputs(args, "--uart-input-at", timebase_hz);
+    let timed_aux_inputs = parse_timed_uart_inputs(args, "--aux-uart-input-at", timebase_hz);
+    let dump_at_ticks = parse_str_opt(args, "--dump-mem-at-ms").map(|value| {
+        let millis: u64 = value.trim().parse().unwrap_or_else(|_| {
+            error!(target: "boot", "invalid --dump-mem-at-ms '{value}'");
+            std::process::exit(2);
+        });
+        millis.saturating_mul(timebase_hz / 1000)
+    });
 
     let _raw_guard = if interactive {
         info!(target: "boot", "Booting interactive (Ctrl-A X to quit)...");
@@ -1502,6 +1567,12 @@ pub(crate) fn boot_riscv_linux(
     #[allow(unused_assignments)]
     let mut last_halted = false;
 
+    // Keep the last boot's DRAM for --dump-mem at exit.
+    #[allow(unused_assignments)]
+    let mut dump_dram: Option<Arc<rhetsim_mem_dram::Dram>> = None;
+    #[allow(unused_assignments)]
+    let mut dump_base = 0u64;
+
     loop {
         let boot_stop = Arc::new(AtomicBool::new(false));
         if interactive {
@@ -1516,6 +1587,8 @@ pub(crate) fn boot_riscv_linux(
             dram_size,
             dram_base,
         ));
+        dump_dram = Some(dram.clone());
+        dump_base = dram_base;
         let clint = Arc::new(rhetsim_intc_clint::Clint::new(
             &clint_desc.id,
             clint_harts,
@@ -1527,6 +1600,7 @@ pub(crate) fn boot_riscv_linux(
             plic_contexts,
             plic_base,
         ));
+        plic.set_auto_complete_claims(plic_auto_complete);
         let mut bus = MemBus::new("sys-bus");
         bus.map(
             dram.clone() as Arc<dyn MemTarget>,
@@ -1609,6 +1683,35 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "boot", "  SDHCI   @ 0x{:08X}  (IRQ {})", sd_base, sd_irq);
         }
 
+        // Optional K230 mailbox / IPCM doorbell. Four interrupt groups map to
+        // PLIC sources 109..112; both cores share each group's line.
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|u| u.kind == "rhetsim-io-mailbox")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9110_4000);
+            let mailbox = Arc::new(rhetsim_io_mailbox::Mailbox::new(&desc.id, base));
+            for group in 0..rhetsim_io_mailbox::MAILBOX_GROUPS {
+                let port = format!("irq{group}");
+                let irq = find_irq_number_for_port(manifest, &desc.id, &port)
+                    .unwrap_or(109 + group as u32);
+                mailbox.set_irq_line(group, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            bus.map(
+                mailbox.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(
+                target: "boot",
+                "  MAILBOX @ 0x{:08X}  (IRQ 109..112)",
+                base
+            );
+        }
+
         let mut npu_unit = None;
         if let Some(desc) = npu_desc {
             let npu_base = find_target_base(manifest, &desc.id)
@@ -1640,13 +1743,18 @@ pub(crate) fn boot_riscv_linux(
             npu_unit = Some(npu);
         }
 
-        bus.map(
-            finisher.clone() as Arc<dyn MemTarget>,
-            SIFIVE_TEST_BASE,
-            MemAttrs::rw(),
-            None,
-        )
-        .unwrap();
+        // The finisher inherits the QEMU virt address, which some boards use
+        // for real devices (the K230 vendor IPCM shared zone lives at
+        // 0x100000). Do not shadow a platform target that owns the window.
+        if !manifest_targets_overlap(manifest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
+            bus.map(
+                finisher.clone() as Arc<dyn MemTarget>,
+                SIFIVE_TEST_BASE,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+        }
 
         for device in &devices {
             let backend = match VirtioBlk::from_path(Path::new(&device.disk)) {
@@ -2016,11 +2124,58 @@ pub(crate) fn boot_riscv_linux(
             let mut idle_batches = 0u32;
             let output_base = all_output.len();
             let mut last_uart_len = all_output.len();
+            let mut uart_input_sent = false;
+            let mut aux_input_sent = false;
+            let mut timed_uart_sent = vec![false; timed_uart_inputs.len()];
+            let mut timed_aux_sent = vec![false; timed_aux_inputs.len()];
+            let mut dump_done = false;
 
             while cpus.iter().any(|c| !c.is_halted())
                 && boot_steps < max_steps
                 && !boot_stop.load(Ordering::Relaxed)
             {
+                // Scripted UART input becomes visible once virtual time passes
+                // the requested delay; the bytes stay queued in the UART RX FIFO
+                // until the guest reads them.
+                let now = clint.mtime();
+                if let Some(bytes) = uart_input.as_deref() {
+                    if !uart_input_sent && now >= uart_input_at {
+                        uart.push_input(bytes);
+                        uart_input_sent = true;
+                    }
+                }
+                if let Some(bytes) = aux_uart_input.as_deref() {
+                    if !aux_input_sent && now >= aux_input_at {
+                        if let Some(aux) = aux_uart.as_ref() {
+                            aux.push_input(bytes);
+                        }
+                        aux_input_sent = true;
+                    }
+                }
+                for (index, (at, bytes)) in timed_uart_inputs.iter().enumerate() {
+                    if !timed_uart_sent[index] && now >= *at {
+                        uart.push_input(bytes);
+                        timed_uart_sent[index] = true;
+                    }
+                }
+                if let Some(aux) = aux_uart.as_ref() {
+                    for (index, (at, bytes)) in timed_aux_inputs.iter().enumerate() {
+                        if !timed_aux_sent[index] && now >= *at {
+                            aux.push_input(bytes);
+                            timed_aux_sent[index] = true;
+                        }
+                    }
+                }
+                if !dump_done {
+                    if let Some(at) = dump_at_ticks {
+                        if now >= at {
+                            if let Some(dram) = dump_dram.as_ref() {
+                                dump_guest_memory(dram, dump_base, &mem_dumps);
+                            }
+                            dump_done = true;
+                        }
+                    }
+                }
                 // Parked harts must not execute the guest idle loop. When every
                 // non-halted hart is parked, advance virtual time to the next timer
                 // deadline (paced to real time interactively) or wait for input.
@@ -2256,6 +2411,12 @@ pub(crate) fn boot_riscv_linux(
         }
     }
 
+    if dump_at_ticks.is_none() {
+        if let Some(dram) = dump_dram.as_ref() {
+            dump_guest_memory(dram, dump_base, &mem_dumps);
+        }
+    }
+
     timeline::record(
         timeline_output,
         exit_time_ns,
@@ -2369,6 +2530,35 @@ fn find_irq_number(manifest: &Manifest, unit_id: &str) -> Option<u32> {
     None
 }
 
+/// Find the IRQ line connected to a named port of `unit_id` (the manifest
+/// `port` field), used by units with several interrupt outputs such as the
+/// K230 mailbox.
+fn find_irq_number_for_port(manifest: &Manifest, unit_id: &str, port: &str) -> Option<u32> {
+    for bus_desc in &manifest.buses {
+        if let BusDesc::Irq { connections, .. } = bus_desc {
+            for connection in connections {
+                if connection.from == unit_id && connection.port.as_deref() == Some(port) {
+                    return connection.irq;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Does any memory target declared by the manifest overlap `[base, base+size)`?
+/// Targets that omit a size are assumed to cover at least one page.
+fn manifest_targets_overlap(manifest: &Manifest, base: u64, size: u64) -> bool {
+    let end = base.saturating_add(size);
+    manifest.buses.iter().any(|bus_desc| match bus_desc {
+        BusDesc::Mem { targets, .. } => targets.iter().any(|target| {
+            let target_end = target.base.saturating_add(target.size.unwrap_or(0x1000));
+            target.base < end && base < target_end
+        }),
+        _ => false,
+    })
+}
+
 fn find_target_base(manifest: &Manifest, unit_id: &str) -> Option<u64> {
     for bus_desc in &manifest.buses {
         if let BusDesc::Mem { targets, .. } = bus_desc {
@@ -2424,6 +2614,93 @@ pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
         .find(|w| w[0] == flag)
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(default)
+}
+
+/// Parse repeatable `--dump-mem ADDR:LEN` options; values are hexadecimal and
+/// may carry a `0x` prefix.
+fn parse_mem_dumps(args: &[String]) -> Vec<(u64, usize)> {
+    parse_str_all(args, "--dump-mem")
+        .iter()
+        .map(|spec| parse_mem_dump_spec(spec))
+        .collect()
+}
+
+/// Parse repeatable `--uart-input-at MS:PATH` chunks; `MS` is guest time in
+/// milliseconds.
+fn parse_timed_uart_inputs(args: &[String], flag: &str, timebase_hz: u64) -> Vec<(u64, Vec<u8>)> {
+    parse_str_all(args, flag)
+        .into_iter()
+        .map(|spec| {
+            let Some((delay, path)) = spec.split_once(':') else {
+                error!(target: "console", "invalid {flag} '{spec}' (want MS:PATH)");
+                std::process::exit(2);
+            };
+            let millis: u64 = delay.trim().parse().unwrap_or_else(|_| {
+                error!(target: "console", "invalid delay '{delay}' in {flag}");
+                std::process::exit(2);
+            });
+            let data = match std::fs::read(path) {
+                Ok(data) => data,
+                Err(e) => {
+                    error!(target: "console", "Failed to read UART input '{path}': {e}");
+                    std::process::exit(1);
+                }
+            };
+            (millis.saturating_mul(timebase_hz / 1000), data)
+        })
+        .collect()
+}
+
+fn parse_mem_dump_spec(spec: &str) -> (u64, usize) {
+    let Some((addr, len)) = spec.split_once(':') else {
+        error!(target: "boot", "invalid --dump-mem '{spec}' (want ADDR:LEN)");
+        std::process::exit(2);
+    };
+    let parse = |value: &str| -> u64 {
+        let value = value.trim();
+        let digits = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .unwrap_or(value);
+        match u64::from_str_radix(digits, 16) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                error!(target: "boot", "invalid hex value '{value}' in --dump-mem");
+                std::process::exit(2);
+            }
+        }
+    };
+    (parse(addr), parse(len) as usize)
+}
+
+/// Hex-dump guest memory ranges through the DRAM unit at exit.
+fn dump_guest_memory(dram: &rhetsim_mem_dram::Dram, base: u64, ranges: &[(u64, usize)]) {
+    for &(addr, len) in ranges {
+        let Some(offset) = addr.checked_sub(base) else {
+            warn!(target: "boot", "dump range 0x{addr:X} is below DRAM base 0x{base:X}");
+            continue;
+        };
+        let mut buf = vec![0u8; len];
+        if let Err(err) = dram.read_bytes(offset, &mut buf) {
+            warn!(target: "boot", "dump of 0x{addr:X}+0x{len:X} failed: {err}");
+            continue;
+        }
+        info!(
+            target: "boot",
+            "memory dump 0x{:X}..0x{:X}:", addr, addr + len as u64
+        );
+        for (line, chunk) in buf.chunks(16).enumerate() {
+            let mut hex = String::with_capacity(chunk.len() * 3);
+            for byte in chunk {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x} ");
+            }
+            info!(
+                target: "boot",
+                "  {:08X}: {}", addr + (line * 16) as u64, hex.trim_end()
+            );
+        }
+    }
 }
 
 /// Parse an address option, accepting decimal or 0x-prefixed hexadecimal.
@@ -2696,6 +2973,10 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             let base = cfg_u64(&desc.config, "base", 0x9121_3000);
             Ok(Box::new(rhetsim_io_rng::Rng::new(&desc.id, base)))
         }
+        "rhetsim-io-mailbox" => {
+            let base = cfg_u64(&desc.config, "base", 0x9110_4000);
+            Ok(Box::new(rhetsim_io_mailbox::Mailbox::new(&desc.id, base)))
+        }
         "rhetsim-accel-npu" => {
             let base = cfg_u64(&desc.config, "base", 0x1000_1000);
             match npu_timing(ctx.fidelity, &desc.config) {
@@ -2716,12 +2997,9 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             let num_sources = cfg_usize(&desc.config, "num_sources", 64);
             let num_contexts = cfg_usize(&desc.config, "num_contexts", 2);
             let base = cfg_u64(&desc.config, "base", 0x0C00_0000);
-            Ok(Box::new(rhetsim_intc_plic::Plic::new(
-                &desc.id,
-                num_sources,
-                num_contexts,
-                base,
-            )))
+            let plic = rhetsim_intc_plic::Plic::new(&desc.id, num_sources, num_contexts, base);
+            plic.set_auto_complete_claims(cfg_bool(&desc.config, "auto_complete_claims", false));
+            Ok(Box::new(plic))
         }
         "rhetsim-intc-gicv3" => {
             let num_cpus = cfg_usize(&desc.config, "num_cpus", 1);
@@ -2799,6 +3077,10 @@ fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String
 
 fn cfg_u64(config: &serde_json::Value, key: &str, default: u64) -> u64 {
     config.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+fn cfg_bool(config: &serde_json::Value, key: &str, default: bool) -> bool {
+    config.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
 fn cfg_usize(config: &serde_json::Value, key: &str, default: usize) -> usize {
