@@ -1,7 +1,9 @@
 # K230 SoC layer: dual T-Head C908, PLIC/CLINT and the chip-side address map.
-# The K1 platform boots an rv64imac Linux on both harts; the real K230 runs
-# Linux on CPU0 and RT-Smart on CPU1 (K2). The CPU profile is the existing
-# C908-full profile; the DTB ISA is restricted to the kernel build (rv64imac).
+# The K1 platform boots an rv64imac Linux on CPU0; CPU1 stays in OpenSBI. The
+# real K230 runs Linux on CPU0 and RT-Smart on CPU1 (K2). The CPU profile is
+# the existing C908-full profile; the DTB ISA is restricted to the kernel
+# build (rv64imac). CLINT is at 0xF_0400_0000 (above 4 GiB), matching the
+# official K230 device tree.
 name = "k230"
 isa = "rv64imac"
 cpu_profile = "thead-c908-full"
@@ -11,7 +13,7 @@ id   = "clint0"
 kind = "rhetsim-intc-clint"
 [units.config]
 num_harts = 2
-base      = 0xf0400000
+base      = 0xf04000000
 
 [[units]]
 id   = "plic0"
@@ -42,7 +44,7 @@ initiators = ["rv-core0", "rv-core1"]
 
 [[buses.targets]]
 unit = "clint0"
-base = 0xf0400000
+base = 0xf04000000
 size = 0x4000000
 
 [[buses.targets]]
