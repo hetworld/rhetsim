@@ -2367,9 +2367,11 @@ impl RiscvCpu {
                 0x0B => funct3 == 0 && vm == 1 && nf == 0,
                 _ => false,
             },
-            // Strided segment forms are not modelled yet.
-            2 => nf == 0,
-            // Indexed forms are not modelled yet.
+            // Strided forms; nf > 0 is a strided segment.
+            2 => true,
+            // Indexed forms share the data/index EEW; segments are not
+            // modelled yet.
+            1 | 3 => nf == 0,
             _ => false,
         }
     }
@@ -2530,15 +2532,56 @@ impl RiscvCpu {
             }
             self.csr.vstart = 0;
         } else if mop == 2 {
-            // Strided: address = base + i * stride (stride is a GPR).
+            // Strided (optionally segmented): address = base + i * stride
+            // + f * EEW; field f lives in the register group vd + f * LMUL.
             let stride = self.regs[sumop as usize];
+            let fields = nf as u64 + 1;
+            let lmul_step = if lmul_num >= lmul_den {
+                lmul_num / lmul_den
+            } else {
+                0
+            };
             let vl = self.csr.vl;
             let start = self.csr.vstart.min(vl);
             for i in start..vl {
                 if vm == 0 && !self.vmask_bit(i) {
                     continue;
                 }
-                let va = base.wrapping_add(i.wrapping_mul(stride));
+                for f in 0..fields {
+                    let reg = (vd as u64 + f * lmul_step) as u8;
+                    let va = base
+                        .wrapping_add(i.wrapping_mul(stride))
+                        .wrapping_add(f * sew);
+                    let result = if store {
+                        let val = self.vreg_read_elem(reg, i, sew);
+                        self.translate(va, mmu::AccessType::Store, sew)
+                            .map(|pa| self.phys_write(pa, sew as usize, val))
+                    } else {
+                        self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
+                            let val = self.phys_read(pa, sew as usize);
+                            self.vreg_write_elem(reg, i, sew, val);
+                        })
+                    };
+                    if let Err(fault) = result {
+                        self.csr.vstart = i;
+                        self.take_trap(fault.cause, fault.tval);
+                        return false;
+                    }
+                }
+            }
+            self.csr.vstart = 0;
+        } else {
+            // Indexed (unordered or ordered): address = base + index; the
+            // index vector is `vs2` and uses the same EEW as the data.
+            let index_reg = sumop as u8;
+            let vl = self.csr.vl;
+            let start = self.csr.vstart.min(vl);
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let index = self.vreg_read_elem(index_reg, i, sew);
+                let va = base.wrapping_add(index);
                 let result = if store {
                     let val = self.vreg_read_elem(vd, i, sew);
                     self.translate(va, mmu::AccessType::Store, sew)
@@ -2556,10 +2599,6 @@ impl RiscvCpu {
                 }
             }
             self.csr.vstart = 0;
-        } else {
-            // Indexed forms are not modelled yet.
-            self.illegal_insn();
-            return false;
         }
         self.mark_vector_dirty();
         self.pc += self.insn_size;
@@ -5767,12 +5806,10 @@ mod tests {
 
     #[test]
     fn test_vector_rejects_unsupported_load_store_forms() {
-        // Strided segment (mop=2, nf=1).
-        expect_vector_trap(&[vector_mem_word(0x07, 6, 2, 0, 2, 1, 5)]);
         // Whole-register store with vm=0.
         expect_vector_trap(&[vector_mem_word(0x27, 6, 0, 0, 0x08, 0, 5)]);
-        // Indexed load.
-        expect_vector_trap(&[vector_mem_word(0x07, 6, 1, 0, 2, 0, 5)]);
+        // Indexed segment (nf != 0) is not modelled yet.
+        expect_vector_trap(&[vector_mem_word(0x07, 6, 1, 0, 2, 1, 5)]);
         // Fault-only-first store (sumop 0x10 on a store).
         expect_vector_trap(&[vector_mem_word(0x27, 6, 0, 0, 0x10, 0, 5)]);
     }
@@ -5946,6 +5983,79 @@ mod tests {
             run_vector_binary(0x23, [0x80, 7, 0xF9, 0xFB], [0xFF, 0, 2, 2]),
             [0, 7, 0xFF, 0xFF]
         );
+    }
+
+    #[test]
+    fn test_vector_strided_segments() {
+        let load = vector_mem_word(0x07, 0, 2, 1, 5, 1, 1); // vlsseg2e8.v v8, (x1), x5
+        let store = vector_mem_word(0x27, 0, 2, 1, 5, 1, 2); // vssseg2e8.v v8, (x2), x5
+        let mut cpu = vector_cpu(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            0x00000117, // auipc x2, 0
+            0x2f810113, // addi x2, x2, 0x2f8 -> base + 0x300
+            load, store, 0x00000073, // ecall
+        ]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 2;
+        cpu.regs[5] = 4;
+        for i in 0..8u64 {
+            cpu.phys_write(0x8000_0200 + i, 1, 10 + i);
+        }
+        cpu.exec(6).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 1), 10);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 1), 14);
+        assert_eq!(cpu.vreg_read_elem(9, 0, 1), 11);
+        assert_eq!(cpu.vreg_read_elem(9, 1, 1), 15);
+        assert_eq!(cpu.phys_read(0x8000_0300, 1), 10);
+        assert_eq!(cpu.phys_read(0x8000_0301, 1), 11);
+        assert_eq!(cpu.phys_read(0x8000_0304, 1), 14);
+        assert_eq!(cpu.phys_read(0x8000_0305, 1), 15);
+    }
+
+    #[test]
+    fn test_vector_indexed_load_store() {
+        // vluxei8.v v11, (x1), v3 with indices 0,2,4,6.
+        let mut cpu = vector_cpu(&[
+            0x00000097, // auipc x1, 0
+            0x20008093, // addi x1, x1, 0x200
+            vector_mem_word(0x07, 0, 1, 1, 3, 0, 1),
+        ]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 4;
+        for i in 0..64u64 {
+            cpu.phys_write(0x8000_0200 + i, 1, (i * 3 + 1) & 0xff);
+        }
+        for (i, index) in [0u64, 2, 4, 6].iter().enumerate() {
+            cpu.vreg_write_elem(3, i as u64, 1, *index);
+        }
+        cpu.exec(3).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(
+                cpu.vreg_read_elem(8, i, 1),
+                (i * 2 * 3 + 1) & 0xff,
+                "index {i}"
+            );
+        }
+
+        // vsuxei16.v v11, (x2), v3.
+        let mut cpu = vector_cpu(&[
+            0x00000117, // auipc x2, 0
+            0x30010113, // addi x2, x2, 0x300
+            vector_mem_word(0x27, 5, 1, 1, 3, 0, 2),
+        ]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x08; // e16, m1
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(8, 0, 2, 0x1111);
+        cpu.vreg_write_elem(8, 1, 2, 0x2222);
+        cpu.vreg_write_elem(3, 0, 2, 0);
+        cpu.vreg_write_elem(3, 1, 2, 4);
+        cpu.exec(3).unwrap();
+        assert_eq!(cpu.phys_read(0x8000_0300, 2), 0x1111);
+        assert_eq!(cpu.phys_read(0x8000_0304, 2), 0x2222);
     }
 
     #[test]
