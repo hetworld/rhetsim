@@ -504,15 +504,23 @@ impl<'a> Vm<'a> {
         arg: u32,
         cfg: MfuAct1Config,
     ) -> Result<(), Fault> {
-        if cfg.funct4 != 0
-            || cfg.deq_type != [0, 0]
-            || cfg.quant_type != 1
-            || !cfg.is_by_channel
-            || cfg.is_16_segments
-        {
+        let reason = if cfg.funct4 != 0 {
+            "MFU_ACT1_COMPUTE[mul]"
+        } else if cfg.deq_type != [0, 0] {
+            "MFU_ACT1_COMPUTE[deq]"
+        } else if cfg.quant_type != 1 {
+            "MFU_ACT1_COMPUTE[quant]"
+        } else if !cfg.is_by_channel {
+            "MFU_ACT1_COMPUTE[scalar]"
+        } else if cfg.is_16_segments {
+            "MFU_ACT1_COMPUTE[seg16]"
+        } else {
+            ""
+        };
+        if !reason.is_empty() {
             return Err(Fault::Unsupported {
                 pc: self.pc,
-                mnemonic: "MFU_ACT1_COMPUTE",
+                mnemonic: reason,
             });
         }
         let shape = unpack_shape(cfg.dest_shape);
@@ -571,10 +579,16 @@ impl<'a> Vm<'a> {
     /// the L2 input buffer, per-output-channel zero points and fp16 scales,
     /// followed by the ACT0 fixed-point requantization and the DM store.
     fn conv_compute(&mut self, cfg: ConvState) -> Result<(), Fault> {
-        if cfg.mode != 0 || cfg.dest_target != 1 {
+        if cfg.mode != 0 {
             return Err(Fault::Unsupported {
                 pc: self.pc,
-                mnemonic: "PU_COMPUTE",
+                mnemonic: "PU_COMPUTE[mode]",
+            });
+        }
+        if cfg.dest_target != 1 {
+            return Err(Fault::Unsupported {
+                pc: self.pc,
+                mnemonic: "PU_COMPUTE[target]",
             });
         }
         let fp16_out = match cfg.act0_datatype {
@@ -583,7 +597,7 @@ impl<'a> Vm<'a> {
             _ => {
                 return Err(Fault::Unsupported {
                     pc: self.pc,
-                    mnemonic: "PU_COMPUTE",
+                    mnemonic: "PU_COMPUTE[datatype]",
                 })
             }
         };
@@ -606,7 +620,7 @@ impl<'a> Vm<'a> {
         if c_in > group {
             return Err(Fault::Unsupported {
                 pc: self.pc,
-                mnemonic: "PU_COMPUTE",
+                mnemonic: "PU_COMPUTE[group]",
             });
         }
         // The fetch unit pads symmetrically; the configured padded shape
@@ -669,7 +683,7 @@ impl<'a> Vm<'a> {
             if fp16_out {
                 return Err(Fault::Unsupported {
                     pc: self.pc,
-                    mnemonic: "PU_COMPUTE",
+                    mnemonic: "PU_COMPUTE[psum-fp16]",
                 });
             }
             self.psum_shape = Shape {
@@ -1883,7 +1897,9 @@ mod tests {
         let mut program = Program::new();
         program.push("PU_COMPUTE", &[("tcu_id", 0)]);
         with_vm(&program, 100, |_, _, result| match result {
-            Err(Fault::Unsupported { mnemonic, .. }) => assert_eq!(mnemonic, "PU_COMPUTE"),
+            Err(Fault::Unsupported { mnemonic, .. }) => {
+                assert!(mnemonic.starts_with("PU_COMPUTE"), "{mnemonic}")
+            }
             other => panic!("expected Unsupported, got {other:?}"),
         });
     }

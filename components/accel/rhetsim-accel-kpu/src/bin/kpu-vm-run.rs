@@ -9,6 +9,7 @@
 //!                    [--l2-image ADDR:PATH] [--dump-l2 ADDR:LEN:PATH]
 //!                    [--dump-ddr ADDR:LEN:PATH]
 
+use rhetsim_accel_kpu::isa::{self, FieldKind};
 use rhetsim_accel_kpu::vm::Vm;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -102,9 +103,11 @@ fn main() -> ExitCode {
     let mut l2_dump = None;
     let mut ddr_dump = None;
     let mut l2_image = None;
+    let mut disasm = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--disasm" => disasm = true,
             "--start" => {
                 index += 1;
                 start = args.get(index).and_then(|v| parse_u32(v));
@@ -198,12 +201,48 @@ fn main() -> ExitCode {
         }
     };
     let end = end.unwrap_or_else(|| (bytes.len() as u32).saturating_sub(1));
-    let ram_size = 1 << 20;
+    let ram_size = 16 << 20;
     let mut bus = MemBus::new("kpu-vm");
     let ram = std::sync::Arc::new(ImageRam::new(ram_size));
     bus.map(ram, 0, MemAttrs::rw(), None)
         .expect("map image ram");
     bus.write_bytes(0, &bytes, 2).expect("image");
+    if disasm {
+        let mut offset = start as usize;
+        let limit = end as usize + 1;
+        while offset < limit && offset < bytes.len() {
+            match isa::decode(&bytes, offset) {
+                Some((insn, used)) => {
+                    let mut text = String::new();
+                    for (index, field) in insn.def.fields.iter().enumerate() {
+                        if index >= insn.count as usize {
+                            break;
+                        }
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        let value = insn.values[index];
+                        let shown = match field.kind {
+                            FieldKind::GpReg => format!("x{value}"),
+                            FieldKind::ShapeReg => format!("ss{value}"),
+                            _ => format!("{value}"),
+                        };
+                        text.push_str(&format!("{}={}", field.name, shown));
+                    }
+                    println!("{offset:08x}  {:<20} {text}", insn.mnemonic());
+                    offset += used;
+                    if insn.mnemonic() == "END" {
+                        break;
+                    }
+                }
+                None => {
+                    println!("{offset:08x}  UNKNOWN");
+                    break;
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     let mut vm = Vm::new(&bus, 2);
     if let Some((addr, path)) = l2_image {
         match fs::read(&path) {
