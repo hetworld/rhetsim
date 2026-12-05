@@ -1252,7 +1252,10 @@ impl RiscvCpu {
     /// `stval`/`mtval` (required by the RT-Smart lazy vector-enable handler).
     fn illegal_insn(&mut self) {
         let raw = self.cur_raw;
-        if matches!(raw & 0x7f, 0x07 | 0x27 | 0x57) {
+        // A vector trap while VS is Off is the kernel's lazy-enable signal,
+        // not a coverage gap; the retry (with VS on) is the one that counts.
+        if matches!(raw & 0x7f, 0x07 | 0x27 | 0x57) && self.csr.mstatus & csr::MSTATUS_VS_MASK != 0
+        {
             rvv_census::record_trap(raw, self.pc);
         }
         self.take_trap(2, raw as u64);
