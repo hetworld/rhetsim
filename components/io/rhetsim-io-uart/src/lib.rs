@@ -28,6 +28,20 @@ const LSR_RESET: u8 = LSR_THRE | LSR_TEMT;
 
 const LCR_DLAB: u8 = 0x80;
 
+// MCR output bits; in loopback mode the UART feeds these back as modem
+// status inputs (the 8250 autoconfig loopback test checks exactly this).
+const MCR_DTR: u8 = 1 << 0;
+const MCR_RTS: u8 = 1 << 1;
+const MCR_OUT1: u8 = 1 << 2;
+const MCR_OUT2: u8 = 1 << 3;
+const MCR_LOOP: u8 = 1 << 4;
+
+// MSR input-status bits reflected from MCR in loopback mode.
+const MSR_CTS: u8 = 1 << 4;
+const MSR_DSR: u8 = 1 << 5;
+const MSR_RI: u8 = 1 << 6;
+const MSR_DCD: u8 = 1 << 7;
+
 // IER interrupt-enable bits
 const IER_RDI: u8 = 1 << 0; // received data available
 const IER_THRI: u8 = 1 << 1; // transmitter holding register empty
@@ -292,7 +306,33 @@ impl MemTarget for Uart {
                 let dr = if self.has_input() { LSR_DR } else { 0 };
                 Ok((base | dr) as u64)
             }
-            MSR => Ok(0),
+            MSR => {
+                // In loopback mode (MCR_LOOP) the UART reflects its own
+                // output bits back as modem-status inputs: RTS->CTS,
+                // DTR->DSR, OUT1->RI, OUT2->DCD. The 8250 autoconfig
+                // loopback test writes MCR_LOOP|0x0A and expects
+                // MSR & 0xF0 == 0x90; without this every DW port is
+                // misdetected as PORT_UNKNOWN and never becomes a console.
+                let mcr = self.mcr.load(Ordering::Relaxed);
+                if mcr & MCR_LOOP == 0 {
+                    Ok(0)
+                } else {
+                    let mut msr = 0u8;
+                    if mcr & MCR_RTS != 0 {
+                        msr |= MSR_CTS;
+                    }
+                    if mcr & MCR_DTR != 0 {
+                        msr |= MSR_DSR;
+                    }
+                    if mcr & MCR_OUT1 != 0 {
+                        msr |= MSR_RI;
+                    }
+                    if mcr & MCR_OUT2 != 0 {
+                        msr |= MSR_DCD;
+                    }
+                    Ok(msr as u64)
+                }
+            }
             SCR => Ok(self.scr.load(Ordering::Relaxed) as u64),
             _ => Ok(0),
         }
@@ -370,6 +410,22 @@ mod tests {
 
         Unit::reset(&mut uart).unwrap();
         assert!(uart.take_output().is_empty());
+    }
+
+    #[test]
+    fn loopback_reflects_mcr_into_msr() {
+        let uart = Uart::new("uart0");
+        // The 8250 autoconfig loopback test: LOOP|OUT2|RTS -> 0x90.
+        uart.write(
+            MCR,
+            MemAccessSize::U8,
+            (MCR_LOOP | MCR_OUT2 | MCR_RTS) as u64,
+        )
+        .unwrap();
+        assert_eq!(uart.read(MSR, MemAccessSize::U8).unwrap() & 0xF0, 0x90);
+        // Leaving loopback restores a zero modem status.
+        uart.write(MCR, MemAccessSize::U8, 0).unwrap();
+        assert_eq!(uart.read(MSR, MemAccessSize::U8).unwrap(), 0);
     }
 
     struct MockSink {
