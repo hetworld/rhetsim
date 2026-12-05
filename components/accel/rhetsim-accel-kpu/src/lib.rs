@@ -2,8 +2,14 @@
 //!
 //! K3.0 models the runtime-visible register contract: the 64-bit control
 //! write-mask, the idle/reset status handshake, the timeout shadow and a
-//! level-sensitive completion IRQ. Jobs complete immediately; the 32-bit
-//! instruction-stream interpreter is the K3.1 milestone.
+//! level-sensitive completion IRQ. Jobs complete immediately.
+//!
+//! K3.1 adds the instruction layer: [`isa`] holds the full GNNE encoding
+//! table and decoder extracted from the nncase K230 compiler, and [`vm`]
+//! interprets the scalar/control/configuration subset (ALU, branches, loads
+//! and stores, CCR/MMU/shape registers, `END`/`INTR`/fences). Compute
+//! instructions still fault as unsupported and the MMIO path keeps the K3.0
+//! immediate-completion behavior until the compute model lands.
 //!
 //! The vendor kernel driver is only an IRQ/poll shim. The nncase K230 runtime
 //! maps the register file through `/dev/mem` and drives it directly, so the
@@ -11,6 +17,7 @@
 //! at `0xF0`.
 
 pub mod isa;
+pub mod vm;
 
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace;
