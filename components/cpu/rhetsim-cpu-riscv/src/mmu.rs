@@ -51,12 +51,19 @@ impl PageFault {
     }
 }
 
+/// Translate a virtual address with Sv39.
+///
+/// `pte_attr_mask` clears implementation-specific attribute bits before the
+/// architectural PTE fields are interpreted. T-Head C908 uses PTE bits 59-63
+/// for cache/security attributes (including bit 63, which is Svnapot's N bit
+/// on standard cores), so the T-Head profiles pass them in this mask.
 pub fn translate_sv39(
     va: u64,
     satp: u64,
     access: AccessType,
     priv_mode: u8,
     mstatus: u64,
+    pte_attr_mask: u64,
     phys_read_u64: &dyn Fn(u64) -> u64,
 ) -> Result<u64, PageFault> {
     let mode = (satp >> 60) & 0xF;
@@ -72,7 +79,7 @@ pub fn translate_sv39(
 
     for level in (0..LEVELS).rev() {
         let pte_addr = a + vpn[level] * PTESIZE;
-        let pte = phys_read_u64(pte_addr);
+        let pte = phys_read_u64(pte_addr) & !pte_attr_mask;
 
         if pte & PTE_V == 0 || (pte & PTE_R == 0 && pte & PTE_W != 0) {
             return Err(PageFault::new(access, va));
@@ -268,14 +275,14 @@ mod tests {
     #[test]
     fn bare_mode_passthrough() {
         let satp = 0; // mode=0 (Bare)
-        let result = translate_sv39(0x1234, satp, AccessType::Load, 1, 0, &|_| 0);
+        let result = translate_sv39(0x1234, satp, AccessType::Load, 1, 0, 0, &|_| 0);
         assert_eq!(result.unwrap(), 0x1234);
     }
 
     #[test]
     fn m_mode_passthrough() {
         let satp = 8u64 << 60; // Sv39 enabled but M-mode
-        let result = translate_sv39(0x1234, satp, AccessType::Load, 3, 0, &|_| 0);
+        let result = translate_sv39(0x1234, satp, AccessType::Load, 3, 0, 0, &|_| 0);
         assert_eq!(result.unwrap(), 0x1234);
     }
 
@@ -299,7 +306,7 @@ mod tests {
             }
         };
 
-        let pa = translate_sv39(0x8000_1234, satp, AccessType::Load, 1, 0, &phys_read).unwrap();
+        let pa = translate_sv39(0x8000_1234, satp, AccessType::Load, 1, 0, 0, &phys_read).unwrap();
         assert_eq!(pa, 0x8000_1234);
     }
 
@@ -337,7 +344,7 @@ mod tests {
         };
 
         let va = 0x0000_0000_0040_0ABC;
-        let pa = translate_sv39(va, satp, AccessType::Load, 1, 0, &phys_read).unwrap();
+        let pa = translate_sv39(va, satp, AccessType::Load, 1, 0, 0, &phys_read).unwrap();
         assert_eq!(pa, target_ppn * PAGESIZE + 0xABC);
     }
 
@@ -368,14 +375,14 @@ mod tests {
         };
 
         let va = 0x4ABC; // VPN[0]=4, within the 64 KiB NAPOT region
-        let pa = translate_sv39(va, satp, AccessType::Load, 1, 0, &phys_read).unwrap();
+        let pa = translate_sv39(va, satp, AccessType::Load, 1, 0, 0, &phys_read).unwrap();
         assert_eq!(pa, 0x504000 + 0xABC);
     }
 
     #[test]
     fn sv39_page_fault_invalid() {
         let satp = (8u64 << 60) | 0x100;
-        let result = translate_sv39(0x1000, satp, AccessType::Load, 1, 0, &|_| 0);
+        let result = translate_sv39(0x1000, satp, AccessType::Load, 1, 0, 0, &|_| 0);
         assert!(result.is_err());
         let fault = result.unwrap_err();
         assert_eq!(fault.cause, 13);
@@ -395,7 +402,7 @@ mod tests {
             }
         };
 
-        let result = translate_sv39(0x8000_0000, satp, AccessType::Store, 1, 0, &phys_read);
+        let result = translate_sv39(0x8000_0000, satp, AccessType::Store, 1, 0, 0, &phys_read);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().cause, 15);
     }
@@ -414,7 +421,7 @@ mod tests {
             }
         };
 
-        let result = translate_sv39(0x8000_0000, satp, AccessType::Load, 1, 0, &phys_read);
+        let result = translate_sv39(0x8000_0000, satp, AccessType::Load, 1, 0, 0, &phys_read);
         assert!(result.is_err());
     }
 }

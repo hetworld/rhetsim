@@ -1338,7 +1338,10 @@ pub(crate) fn boot_riscv_linux(
         );
     }
 
-    let uart = Arc::new(rhetsim_io_uart::Uart::new("uart0"));
+    // K230 UARTs use the DesignWare APB register layout (reg-shift=2,
+    // reg-io-width=4); plain 16550 units keep the byte-spaced default.
+    let uart_shift = find_unit_config_u64(manifest, "uart0", "reg_shift", 0) as u32;
+    let uart = Arc::new(rhetsim_io_uart::Uart::with_shift("uart0", uart_shift));
     let uart_base = find_target_base(manifest, "uart0").unwrap_or(0x1000_0000);
     // Manifest boots may place UART0 on a non-QEMU PLIC source (the K230 uses
     // source 16). Use the manifest's IRQ connection and fall back to the QEMU
@@ -2024,9 +2027,13 @@ pub(crate) fn boot_riscv_linux(
                         next_progress += 10_000_000;
                     }
 
+                    // Only treat an M-mode hart as idle when it is actually
+                    // parked in WFI. OpenSBI can spend a long time scanning a
+                    // large FDT in M-mode without producing console output.
                     if num_harts == 1
                         && all_output.len() > 1000
                         && cpus[0].priv_mode() == csr::PRV_M
+                        && cpus[0].is_waiting_for_interrupt()
                         && all_output.len() == last_uart_len
                     {
                         idle_batches += 1;
@@ -2236,6 +2243,15 @@ fn find_target_base(manifest: &Manifest, unit_id: &str) -> Option<u64> {
         }
     }
     None
+}
+
+fn find_unit_config_u64(manifest: &Manifest, unit_id: &str, key: &str, default: u64) -> u64 {
+    manifest
+        .units
+        .iter()
+        .find(|u| u.id == unit_id)
+        .map(|u| cfg_u64(&u.config, key, default))
+        .unwrap_or(default)
 }
 
 fn parse_str_opt(args: &[String], flag: &str) -> Option<String> {
@@ -2514,7 +2530,12 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
                 )))
             }
         }
-        "rhetsim-io-uart" => Ok(Box::new(rhetsim_io_uart::Uart::new(&desc.id))),
+        "rhetsim-io-uart" => {
+            let shift = cfg_u64(&desc.config, "reg_shift", 0) as u32;
+            Ok(Box::new(rhetsim_io_uart::Uart::with_shift(
+                &desc.id, shift,
+            )))
+        }
         "rhetsim-accel-npu" => {
             let base = cfg_u64(&desc.config, "base", 0x1000_1000);
             match npu_timing(ctx.fidelity, &desc.config) {

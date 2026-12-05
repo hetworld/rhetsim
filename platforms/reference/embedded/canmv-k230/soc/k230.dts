@@ -12,7 +12,7 @@
 	};
 
 	chosen {
-		bootargs = "earlycon=uart8250,mmio,0x91400000 console=ttyS0 maxcpus=1 rodata=off printk.time=1";
+		bootargs = "earlycon=uart8250,mmio32,0x91400000 console=ttyS0 maxcpus=1 rodata=off printk.time=1";
 		stdout-path = "/soc/serial@91400000";
 		linux,initrd-start = <0x0 0x0>;
 		linux,initrd-end = <0x0 0x0>;
@@ -105,8 +105,8 @@
 			clock-frequency = <3686400>;
 			interrupt-parent = <&plic>;
 			interrupts = <16>;
-			reg-shift = <0>;
-			reg-io-width = <1>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
 			status = "okay";
 		};
 
@@ -116,8 +116,8 @@
 			clock-frequency = <3686400>;
 			interrupt-parent = <&plic>;
 			interrupts = <19>;
-			reg-shift = <0>;
-			reg-io-width = <1>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
 			status = "okay";
 		};
 	};

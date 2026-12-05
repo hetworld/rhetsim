@@ -61,10 +61,18 @@ pub struct Uart {
     scr: AtomicU8,
     dll: AtomicU8,
     dlm: AtomicU8,
+    /// Register stride shift: 0 for byte-spaced 16550, 2 for the
+    /// DesignWare APB UART's 32-bit-spaced register file (reg-shift=2).
+    shift: u32,
 }
 
 impl Uart {
     pub fn new(id: &str) -> Self {
+        Self::with_shift(id, 0)
+    }
+
+    /// Create a UART whose registers are spaced `1 << shift` bytes apart.
+    pub fn with_shift(id: &str, shift: u32) -> Self {
         Self {
             id: UnitId::new(id),
             output: Mutex::new(Vec::new()),
@@ -81,7 +89,18 @@ impl Uart {
             scr: AtomicU8::new(0),
             dll: AtomicU8::new(0),
             dlm: AtomicU8::new(0),
+            shift,
         }
+    }
+
+    /// Map a byte offset to a register index, or `None` when the access is
+    /// not aligned to the register stride.
+    fn reg_index(&self, offset: u64) -> Option<u64> {
+        if self.shift >= 8 {
+            return None;
+        }
+        let stride = 1u64 << self.shift;
+        (offset % stride == 0).then(|| offset / stride)
     }
 
     /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
@@ -243,8 +262,11 @@ impl MemTarget for Uart {
     }
 
     fn read(&self, offset: u64, _size: MemAccessSize) -> OmniResult<u64> {
+        let Some(reg) = self.reg_index(offset) else {
+            return Ok(0);
+        };
         let dlab = self.lcr.load(Ordering::Relaxed) & LCR_DLAB != 0;
-        match offset {
+        match reg {
             RBR if dlab => Ok(self.dll.load(Ordering::Relaxed) as u64),
             RBR => {
                 let (byte, had_input) = {
@@ -277,9 +299,12 @@ impl MemTarget for Uart {
     }
 
     fn write(&self, offset: u64, _size: MemAccessSize, val: u64) -> OmniResult<()> {
+        let Some(reg) = self.reg_index(offset) else {
+            return Ok(());
+        };
         let v = val as u8;
         let dlab = self.lcr.load(Ordering::Relaxed) & LCR_DLAB != 0;
-        match offset {
+        match reg {
             THR if dlab => {
                 self.dll.store(v, Ordering::Relaxed);
             }

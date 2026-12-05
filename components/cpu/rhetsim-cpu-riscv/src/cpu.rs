@@ -635,6 +635,14 @@ impl RiscvCpu {
         }
     }
 
+    /// Implementation-specific PTE attribute bits (T-Head C908 uses 59-63).
+    fn pte_attr_mask(&self) -> u64 {
+        match self.cpu_type {
+            RiscvCpuType::THeadC908 | RiscvCpuType::THeadC908Full => 0x1F << 59,
+            _ => 0,
+        }
+    }
+
     fn translate_walk(
         &self,
         va: u64,
@@ -647,6 +655,7 @@ impl RiscvCpu {
             access,
             priv_mode,
             self.csr.mstatus,
+            self.pte_attr_mask(),
             &|addr| self.phys_read(addr, 8),
         )
     }
