@@ -102,6 +102,7 @@ fn main() -> ExitCode {
     let mut steps = 2_000_000u64;
     let mut l2_dump = None;
     let mut ddr_dump = None;
+    let mut psum_dump = None;
     let mut l2_image = None;
     let mut disasm = false;
     let mut index = 0;
@@ -167,6 +168,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            "--dump-psum" => {
+                index += 1;
+                psum_dump = args.get(index).map(|v| v.to_string());
+                if psum_dump.is_none() {
+                    eprintln!("kpu-vm-run: --dump-psum needs PATH");
+                    return ExitCode::FAILURE;
+                }
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("kpu-vm-run: unknown option {arg}");
                 return ExitCode::FAILURE;
@@ -185,7 +194,7 @@ fn main() -> ExitCode {
         eprintln!(
             "usage: kpu-vm-run IMAGE --start ADDR [--end ADDR] [--steps N] \
              [--l2-image ADDR:PATH] [--dump-l2 ADDR:LEN:PATH] \
-             [--dump-ddr ADDR:LEN:PATH]"
+             [--dump-ddr ADDR:LEN:PATH] [--dump-psum PATH]"
         );
         return ExitCode::FAILURE;
     };
@@ -285,6 +294,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    if let Some(path) = psum_dump {
+        let mut data = Vec::with_capacity(vm.psum().len() * 4);
+        for value in vm.psum() {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        fs::write(&path, data).expect("write psum dump");
+        println!("psum {} values -> {path}", vm.psum().len());
     }
     if result.is_ok() {
         ExitCode::SUCCESS

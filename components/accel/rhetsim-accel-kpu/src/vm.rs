@@ -175,6 +175,13 @@ pub struct PdpState {
 pub struct ConvState {
     pub if_addr: u32,
     pub if_shape: u64,
+    /// `DM_LOAD_L1_CONF.datatype`: 0 = u8, 2 = i16 (split low/high planes).
+    pub if_datatype: u8,
+    /// `PU_FETCHIF_CONF3.raddr_s`: byte offset of the fetched plane inside a
+    /// channel (0 = low byte plane, 0x200 = high byte plane for i16 input).
+    pub if_offset: u32,
+    /// `PU_FETCHIF_CONF_DEQ.quant_type`: 1 = unsigned bytes, 2 = signed bytes.
+    pub if_quant: u8,
     pub weights_addr: u32,
     pub bias_addr: u32,
     pub kernel_h: u32,
@@ -231,7 +238,9 @@ pub struct Vm<'a> {
     mfu_act1: MfuAct1Config,
     conv: ConvState,
     pdp: PdpState,
-    psum: Vec<u8>,
+    /// Raw per-element accumulators of the split-conv psum path (i32, as in
+    /// the C-model) or quantized u8 values when ACT0 targets the psum.
+    psum: Vec<i32>,
     psum_shape: Shape,
 }
 
@@ -319,6 +328,11 @@ impl<'a> Vm<'a> {
     }
 
     /// Read `len` bytes from the KPU's internal L2 at a banked address.
+    /// Current raw psum buffer (i32 per element, row-major per channel).
+    pub fn psum(&self) -> &[i32] {
+        &self.psum
+    }
+
     pub fn l2_read(&self, addr: u32, len: usize) -> Result<&[u8], Fault> {
         let bank = (addr >> 28) as usize;
         let offset = (addr & 0x0fff_ffff) as usize;
@@ -578,27 +592,32 @@ impl<'a> Vm<'a> {
     /// Execute the deferred conv pipeline: 3x3/1x1 quantized convolution from
     /// the L2 input buffer, per-output-channel zero points and fp16 scales,
     /// followed by the ACT0 fixed-point requantization and the DM store.
-    fn conv_compute(&mut self, cfg: ConvState) -> Result<(), Fault> {
+    fn conv_compute(&mut self, cfg: ConvState, of_shift_mode: u32) -> Result<(), Fault> {
         if cfg.mode != 0 {
             return Err(Fault::Unsupported {
                 pc: self.pc,
                 mnemonic: "PU_COMPUTE[mode]",
             });
         }
-        if cfg.dest_target != 1 {
+        if cfg.dest_target > 1 {
             return Err(Fault::Unsupported {
                 pc: self.pc,
                 mnemonic: "PU_COMPUTE[target]",
             });
         }
-        let fp16_out = match cfg.act0_datatype {
-            0 => false,
-            2 => true,
-            _ => {
-                return Err(Fault::Unsupported {
-                    pc: self.pc,
-                    mnemonic: "PU_COMPUTE[datatype]",
-                })
+        let to_psum = cfg.dest_target == 0 || cfg.act0_target == 0;
+        let fp16_out = if cfg.dest_target == 0 {
+            false
+        } else {
+            match cfg.act0_datatype {
+                0 => false,
+                2 => true,
+                _ => {
+                    return Err(Fault::Unsupported {
+                        pc: self.pc,
+                        mnemonic: "PU_COMPUTE[datatype]",
+                    })
+                }
             }
         };
         let input = unpack_shape(cfg.if_shape);
@@ -628,71 +647,122 @@ impl<'a> Vm<'a> {
         let pad_h = cfg.padded_h.saturating_sub(h_in).div_ceil(2);
         let pad_w = cfg.padded_w.saturating_sub(w_in).div_ceil(2);
         let kernel = cfg.kernel_h * cfg.kernel_w;
-        let element = if fp16_out { 2 } else { 1 };
-        let mut out = vec![0u8; (c_out * h_out * w_out) as usize * element];
-        let scale_denominator = 2f64.powi(cfg.act0_shift as i32);
+        let len = (c_out * h_out * w_out) as usize;
+        let mut psum_out = vec![0i32; len];
+        let mut out = vec![0u8; len * if fp16_out && !to_psum { 2 } else { 1 }];
+        let zero_points = self.l2_read(cfg.bias_addr, c_out as usize)?.to_vec();
+        let act0_params = if cfg.dest_target == 1 {
+            self.l2_read(cfg.act0_addr, (c_out * 14) as usize)?.to_vec()
+        } else {
+            Vec::new()
+        };
+        // Weight layout in L2: 24-byte row per (output channel, kernel
+        // position), with one byte per input channel in the row.
+        let weights = self
+            .l2_read(cfg.weights_addr, (c_out * kernel * 24) as usize)?
+            .to_vec();
+        let input_len = (c_in * h_in * w_in) as usize * if cfg.if_datatype == 2 { 2 } else { 1 };
+        let plane = self.l2_read(cfg.if_addr, input_len)?.to_vec();
+        if cfg.clr_psum {
+            self.psum.clear();
+        }
         for oc in 0..c_out {
-            let zp_bytes = self.l2_read(cfg.bias_addr.wrapping_add(oc), 1)?;
-            let zp = i64::from(zp_bytes[0]);
-            let block = self.l2_read(cfg.act0_addr.wrapping_add(oc * 14), 14)?;
-            let scale = f64::from(f16_to_f32(u16::from_le_bytes([block[0], block[1]])));
+            let zero_point = i64::from(zero_points[oc as usize]);
+            let mut block = [0f32; 7];
+            if cfg.dest_target == 1 {
+                for (k, slot) in block.iter_mut().enumerate() {
+                    let at = (oc * 14 + k as u32 * 2) as usize;
+                    *slot = f16_to_f32(u16::from_le_bytes([act0_params[at], act0_params[at + 1]]));
+                }
+            }
             for oh in 0..h_out {
                 for ow in 0..w_out {
-                    let mut acc = 0i64;
-                    for ic in 0..c_in {
-                        for kh in 0..cfg.kernel_h {
+                    let mut total = 0i64;
+                    // The C-model accumulates one partial sum per kernel row
+                    // and applies the output shift to each row separately.
+                    for kh in 0..cfg.kernel_h {
+                        let mut row = 0i64;
+                        for kw in 0..cfg.kernel_w {
                             let ih = oh * cfg.stride_h + kh;
-                            if ih < pad_h || ih >= h_in + pad_h {
+                            let iw = ow * cfg.stride_w + kw;
+                            if ih < pad_h || ih >= h_in + pad_h || iw < pad_w || iw >= w_in + pad_w
+                            {
                                 continue;
                             }
                             let ih = ih - pad_h;
-                            for kw in 0..cfg.kernel_w {
-                                let iw = ow * cfg.stride_w + kw;
-                                if iw < pad_w || iw >= w_in + pad_w {
-                                    continue;
-                                }
-                                let iw = iw - pad_w;
-                                let g = oc * kernel + kh * cfg.kernel_w + kw;
-                                let wbytes =
-                                    self.l2_read(cfg.weights_addr.wrapping_add(g * 24 + ic), 1)?;
-                                let weight = i64::from(wbytes[0]) - zp;
-                                let at =
-                                    cfg.if_addr.wrapping_add(ic * h_in * w_in + ih * w_in + iw);
-                                let abytes = self.l2_read(at, 1)?;
-                                acc += i64::from(abytes[0]) * weight;
+                            let iw = iw - pad_w;
+                            let g = oc * kernel + kh * cfg.kernel_w + kw;
+                            for ic in 0..c_in {
+                                let weight =
+                                    i64::from(weights[(g * 24 + ic) as usize]) - zero_point;
+                                let act = if cfg.if_datatype == 2 {
+                                    // i16 input split into low/high byte planes;
+                                    // the fetch selects the plane by RADDR_S.
+                                    let at = ((ic * h_in * w_in + ih * w_in + iw) as usize) * 2;
+                                    let value = u16::from_le_bytes([plane[at], plane[at + 1]]);
+                                    let byte = if cfg.if_offset != 0 {
+                                        (value >> 8) as u8
+                                    } else {
+                                        value as u8
+                                    };
+                                    if cfg.if_quant == 2 {
+                                        i64::from(byte as i8)
+                                    } else {
+                                        i64::from(byte)
+                                    }
+                                } else {
+                                    let at = (ic * h_in * w_in + ih * w_in + iw) as usize;
+                                    let byte = plane[at];
+                                    if cfg.if_quant == 2 {
+                                        i64::from(byte as i8)
+                                    } else {
+                                        i64::from(byte)
+                                    }
+                                };
+                                row += act * weight;
                             }
                         }
+                        total += match of_shift_mode {
+                            1 => row << 4,
+                            2 => row >> 4,
+                            _ => row,
+                        };
                     }
                     let index = (oc * h_out * w_out + oh * w_out + ow) as usize;
-                    if fp16_out {
-                        // fp16 results clamp negatives to zero and keep the
-                        // value otherwise (the vendored pipeline applies the
-                        // same clamp in its activation unit).
-                        let value = acc as f64 * scale / scale_denominator;
-                        let value = value.max(0.0) as f32;
-                        let half = f32_to_f16(value);
-                        out[index * 2..index * 2 + 2].copy_from_slice(&half.to_le_bytes());
+                    let mut value = total;
+                    if cfg.load_psum {
+                        value += i64::from(self.psum.get(index).copied().unwrap_or(0));
+                    }
+                    let value = value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                    psum_out[index] = value;
+                    if cfg.dest_target == 0 {
+                        continue;
+                    }
+                    let bits = act0_quantize(i64::from(value), cfg.act0_shift, &block);
+                    if cfg.act0_target == 0 {
+                        psum_out[index] =
+                            i32::from(f16_to_f32(bits).round_ties_even().clamp(0.0, 255.0) as u8);
+                    } else if fp16_out {
+                        out[index * 2..index * 2 + 2].copy_from_slice(&bits.to_le_bytes());
                     } else {
-                        let value = (acc as f64 * scale / scale_denominator).round_ties_even();
-                        out[index] = value.clamp(0.0, 255.0) as u8;
+                        out[index] = f16_to_f32(bits).round_ties_even().clamp(0.0, 255.0) as u8;
                     }
                 }
             }
         }
-        if cfg.act0_target == 0 {
-            if fp16_out {
-                return Err(Fault::Unsupported {
-                    pc: self.pc,
-                    mnemonic: "PU_COMPUTE[psum-fp16]",
-                });
-            }
+        // The psum buffer is updated when the PU targets it directly, when
+        // ACT0 writes its quantized result there, and when a second pass
+        // accumulates on top of the existing psum (load_psum).
+        if to_psum || (cfg.dest_target == 1 && cfg.load_psum) {
+            self.psum = psum_out;
             self.psum_shape = Shape {
                 n: output.n.max(1),
                 c: c_out,
                 h: h_out,
                 w: w_out,
             };
-            self.psum = out;
+        }
+        if to_psum {
             Ok(())
         } else {
             self.l2_write(cfg.store_addr, &out)
@@ -727,10 +797,12 @@ impl<'a> Vm<'a> {
         let pad_h = cfg.pad_h;
         let pad_w = cfg.pad_w;
         let mut out = vec![0u8; (c * h_out * w_out) as usize];
-        let scale_denominator = 2f64.powi(cfg.shift as i32);
         for oc in 0..c {
             let block = self.l2_read(cfg.params_addr.wrapping_add(oc * 14), 14)?;
-            let scale = f64::from(f16_to_f32(u16::from_le_bytes([block[0], block[1]])));
+            let mut params = [0f32; 7];
+            for (k, slot) in params.iter_mut().enumerate() {
+                *slot = f16_to_f32(u16::from_le_bytes([block[k * 2], block[k * 2 + 1]]));
+            }
             let plane = (oc * h_in * w_in) as usize;
             for oh in 0..h_out {
                 for ow in 0..w_out {
@@ -747,13 +819,14 @@ impl<'a> Vm<'a> {
                                 continue;
                             }
                             let iw = iw - pad_w;
-                            let value = u64::from(self.psum[plane + (ih * w_in + iw) as usize]);
+                            let value =
+                                self.psum[plane + (ih * w_in + iw) as usize].clamp(0, 255) as u64;
                             max_value = max_value.max(value);
                         }
                     }
-                    let value = (max_value as f64 * scale / scale_denominator).round_ties_even();
+                    let bits = act0_quantize(max_value as i64, cfg.shift, &params);
                     out[(oc * h_out * w_out + oh * w_out + ow) as usize] =
-                        value.clamp(0.0, 255.0) as u8;
+                        f16_to_f32(bits).round_ties_even().clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -1093,7 +1166,9 @@ impl<'a> Vm<'a> {
                 let cfg = self.mfu_act1;
                 self.mfu_act1_compute(dst, src, src2, arg, cfg)?;
             }
-            "DM_LOAD_L1_CONF" => {}
+            "DM_LOAD_L1_CONF" => {
+                self.conv.if_datatype = self.value(insn, "datatype") as u8;
+            }
             "DM_LOAD_L1" => {
                 self.conv.if_addr = self.gpr(self.value(insn, "raddr_s") as usize);
                 self.conv.if_shape = self.shape(self.value(insn, "rshape") as usize);
@@ -1162,11 +1237,15 @@ impl<'a> Vm<'a> {
                 self.conv.stride_w = self.value(insn, "stride_w");
                 self.conv.stride_h = self.value(insn, "stride_h");
             }
-            "PU_FETCHIF_CONF2" | "PU_FETCHIF_CONF_DEQ" => {}
+            "PU_FETCHIF_CONF2" => {}
+            "PU_FETCHIF_CONF_DEQ" => {
+                self.conv.if_quant = self.value(insn, "quant_type") as u8;
+            }
             "PU_FETCHIF_CONF3" => {
                 let padded = unpack_shape(self.shape(self.value(insn, "rshape") as usize));
                 self.conv.padded_h = padded.h;
                 self.conv.padded_w = padded.w;
+                self.conv.if_offset = self.gpr(self.value(insn, "raddr_s") as usize);
             }
             "PU_FETCHIF_CONF4" => {}
             "PU_OF_CONF1" => {
@@ -1183,7 +1262,8 @@ impl<'a> Vm<'a> {
             }
             "PU_COMPUTE" => {
                 let cfg = self.conv;
-                self.conv_compute(cfg)?;
+                let of_shift_mode = self.value(insn, "of_shift_mode");
+                self.conv_compute(cfg, of_shift_mode)?;
             }
             "PU_PDP0_W_CONF" => {
                 self.pdp.kernel_h = self.value(insn, "kernel_h");
@@ -1341,6 +1421,56 @@ pub fn f16_to_f32(value: u16) -> f32 {
         sign | ((exp + 127 - 15) << 23) | (mant << 13)
     };
     f32::from_bits(bits)
+}
+
+/// Convert f32 to f16 truncating toward zero (the ACT0 accumulator path in
+/// the vendor C-model truncates the mantissa instead of rounding).
+fn f32_to_f16_trunc(value: f32) -> u16 {
+    let half = f32_to_f16(value);
+    let back = f16_to_f32(half);
+    let rounded_away = if value >= 0.0 {
+        back > value
+    } else {
+        back < value
+    };
+    if rounded_away {
+        let magnitude = half & 0x7fff;
+        let stepped = if magnitude == 0x7c00 {
+            0x7bff
+        } else {
+            magnitude.saturating_sub(1)
+        };
+        (half & 0x8000) | stepped
+    } else {
+        half
+    }
+}
+
+/// ACT0 requantization used by the PU/DM store path and PDP0.
+///
+/// The integer accumulator is converted to fp16 with the configured right
+/// shift folded into the exponent (truncating toward zero). The piecewise
+/// linear segment is selected by the threshold (segment 0 below it), the
+/// slope multiply and intercept add are fp16 round-to-nearest-even
+/// operations, and the result is clamped to `[params[4], params[5]]`.
+fn act0_quantize(acc: i64, shift: u32, params: &[f32; 7]) -> u16 {
+    let scaled = (acc as f32) * 2f32.powi(-(shift as i32));
+    let x = f16_to_f32(f32_to_f16_trunc(scaled));
+    let (slope, intercept) = if x < params[6] {
+        (params[0], params[2])
+    } else {
+        (params[1], params[3])
+    };
+    let product = f32_to_f16(x * slope);
+    let sum = f32_to_f16(f16_to_f32(product) + intercept);
+    let mut value = f16_to_f32(sum);
+    if value < params[4] {
+        value = params[4];
+    }
+    if value > params[5] {
+        value = params[5];
+    }
+    f32_to_f16(value)
 }
 
 /// Sign-extend the low `bits` of `value`.
@@ -1834,14 +1964,88 @@ mod tests {
     }
 
     #[test]
+    fn split_conv_uses_per_row_shifts_and_psum() {
+        let bus = MemBus::new("vm-test");
+        let mut vm = Vm::new(&bus, 2);
+        // One input channel with a 3x3 i16 tile (low byte 5, high byte 2).
+        let value: i16 = 5 | (2 << 8);
+        let mut input = Vec::new();
+        for _ in 0..9 {
+            input.extend_from_slice(&value.to_le_bytes());
+        }
+        vm.l2_write(0x2000_0000, &input).expect("input");
+        // Nine 24-byte weight rows with a single unit weight per row.
+        let mut weights = vec![0u8; 9 * 24];
+        for row in 0..9 {
+            weights[row * 24] = 1;
+        }
+        vm.l2_write(0x3000_0000, &weights).expect("weights");
+        vm.l2_write(0x5000_0000, &[0]).expect("zero point");
+        let act0: Vec<u8> = [1.0f32, 1.0, 0.0, 0.0, 0.0, 255.0, 0.0]
+            .iter()
+            .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+            .collect();
+        vm.l2_write(0x4000_0000, &act0).expect("act0 params");
+        let cfg = ConvState {
+            if_addr: 0x2000_0000,
+            if_shape: pack_shape(1, 1, 3, 3),
+            if_datatype: 2,
+            if_offset: 0,
+            if_quant: 1,
+            weights_addr: 0x3000_0000,
+            bias_addr: 0x5000_0000,
+            kernel_h: 3,
+            kernel_w: 3,
+            stride_w: 1,
+            stride_h: 1,
+            padded_h: 3,
+            padded_w: 3,
+            out_channels: 1,
+            out_shape: pack_shape(1, 1, 1, 1),
+            act0_addr: 0x4000_0000,
+            act0_shift: 4,
+            act0_datatype: 2,
+            act0_target: 1,
+            store_addr: 0x1000_1000,
+            store_datatype: 1,
+            dest_target: 0,
+            weight_group: 1,
+            ..Default::default()
+        };
+        // Each kernel row sums 3 * 5 = 15 and is shifted right by four
+        // separately, so the psum is 0 (a total shift would give 2).
+        vm.conv_compute(cfg, 2).expect("first pass");
+        assert_eq!(vm.psum(), &[0]);
+        // The second pass accumulates the high byte plane (3 * 2 * 16 per
+        // row) and applies ACT0 with a shift of four: 288 / 16 = 18.
+        let cfg = ConvState {
+            dest_target: 1,
+            load_psum: true,
+            if_offset: 0x200,
+            if_quant: 2,
+            ..cfg
+        };
+        vm.conv_compute(cfg, 1).expect("second pass");
+        let out = vm.l2_read(0x1000_1000, 2).expect("output");
+        assert_eq!(
+            u16::from_le_bytes([out[0], out[1]]),
+            f32_to_f16(18.0),
+            "ACT0 output"
+        );
+    }
+
+    #[test]
     fn conv_and_pdp_pipeline_math() {
         let bus = MemBus::new("vm-test");
         let mut vm = Vm::new(&bus, 2);
         vm.l2_write(0x1000_0000, &[1, 2, 3, 4]).expect("input");
         vm.l2_write(0x2000_0000, &[2]).expect("weight");
         vm.l2_write(0x5000_0000, &[0]).expect("zero point");
-        vm.l2_write(0x3000_0000, &f32_to_f16(1.0).to_le_bytes())
-            .expect("scale");
+        let act0: Vec<u8> = [1.0f32, 1.0, 0.0, 0.0, 0.0, 255.0, 0.0]
+            .iter()
+            .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+            .collect();
+        vm.l2_write(0x3000_0000, &act0).expect("act0 params");
         let cfg = ConvState {
             if_addr: 0x1000_0000,
             if_shape: pack_shape(1, 1, 2, 2),
@@ -1865,12 +2069,16 @@ mod tests {
             weight_group: 1,
             ..Default::default()
         };
-        vm.conv_compute(cfg).expect("conv");
+        vm.conv_compute(cfg, 0).expect("conv");
         assert_eq!(vm.l2_read(0x1000_1000, 4).expect("conv out"), [2, 4, 6, 8]);
 
-        vm.psum = (1..=16u8).collect();
-        vm.l2_write(0x4000_0000, &f32_to_f16(1.0).to_le_bytes())
-            .expect("pool scale");
+        vm.psum = (1..=16i32).collect();
+        let pdp_act0: Vec<u8> = [1.0f32, 1.0, 0.0, 0.0, 0.0, 255.0, 0.0]
+            .iter()
+            .flat_map(|v| f32_to_f16(*v).to_le_bytes())
+            .collect();
+        vm.l2_write(0x4000_0000, &pdp_act0)
+            .expect("pool act0 params");
         let pdp = PdpState {
             kernel_h: 2,
             kernel_w: 2,
@@ -1895,6 +2103,8 @@ mod tests {
     #[test]
     fn compute_instructions_fault_as_unsupported() {
         let mut program = Program::new();
+        // Mode 1 (a non-conv PU mode) is not modeled.
+        program.push("PU_COMPUTE_CONF", &[("mode", 1)]);
         program.push("PU_COMPUTE", &[("tcu_id", 0)]);
         with_vm(&program, 100, |_, _, result| match result {
             Err(Fault::Unsupported { mnemonic, .. }) => {
