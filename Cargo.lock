@@ -843,6 +843,7 @@ dependencies = [
  "rhetsim-intc-plic",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
+ "rhetsim-riscv-isa",
  "serde",
  "serde_json",
  "thiserror",

@@ -1,5 +1,6 @@
 //! Layered SoC / Board / Machine composition tests.
 
+use rhetsim_manifest::dtb::{Fdt, Node, Property};
 use rhetsim_manifest::manifest::{BusDesc, Manifest};
 use rhetsim_manifest::{load_from_file, load_from_file_with_report};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,7 @@ fn machine(name: &str) -> PathBuf {
         "visionfive2" => "embedded/visionfive2/machine.toml",
         "riscv-virt-advanced" => "server/riscv-virt-advanced/machine.toml",
         "arm-riscv-gpgpu" => "hetero/arm-riscv-gpgpu/machine.toml",
+        "canmv-k230" => "embedded/canmv-k230/machine.toml",
         other => panic!("unknown reference machine: {other}"),
     };
     reference(path)
@@ -233,15 +235,88 @@ fn layered_manifest_rejects_isa_mismatch() {
 }
 
 #[test]
-fn layered_manifest_rejects_cpu_profile_mismatch() {
-    let dir = temp_dir("profile-mismatch");
-    let dtb = reference("embedded/riscv-virt/soc/riscv-virt.dtb");
-    write_layer_fixture(&dir, "rv64imac", "sifive-u74", "rhetsim-rv64imac", &dtb);
+fn layered_manifest_accepts_per_cpu_profiles() {
+    let dir = temp_dir("hetero-profiles");
+    let dtb = write_mixed_dtb(&dir, "hetero.dtb", &["rv64imac", "rv64imafdcv"]);
+    write_hetero_layer_fixture(
+        &dir,
+        "rv64imac",
+        "thead-c908-full",
+        &["thead-c908-full", "thead-c908-v"],
+        &dtb,
+    );
 
-    let error = load_from_file(&dir.join("machine.toml")).expect_err("profile mismatch");
+    let (manifest, report) = load_from_file_with_report(&dir.join("machine.toml"))
+        .unwrap_or_else(|error| panic!("heterogeneous profiles: {error}"));
+    assert!(report.is_ok(), "{:?}", report.errors);
+    let cpu_types: Vec<&str> = manifest
+        .units
+        .iter()
+        .filter(|unit| unit.kind == "rhetsim-cpu-riscv")
+        .filter_map(|unit| unit.config.get("cpu_type").and_then(|value| value.as_str()))
+        .collect();
+    assert_eq!(cpu_types, vec!["thead-c908-full", "thead-c908-v"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn layered_manifest_rejects_dtb_over_claim() {
+    let dir = temp_dir("profile-over-claim");
+    let dtb = write_mixed_dtb(&dir, "over-claim.dtb", &["rv64imac", "rv64imafdcv"]);
+    write_hetero_layer_fixture(
+        &dir,
+        "rv64imac",
+        "thead-c908-full",
+        &["thead-c908-full", "thead-c908-full"],
+        &dtb,
+    );
+
+    let error = load_from_file(&dir.join("machine.toml")).expect_err("over-claim");
+    let text = format!("{error}");
     assert!(
-        format!("{error}").contains("cpu_type 'rhetsim-rv64imac'"),
+        text.contains("advertises extensions the profile does not declare"),
+        "{text}"
+    );
+    assert!(text.contains("v"), "{text}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn layered_manifest_rejects_unknown_cpu_profile() {
+    let dir = temp_dir("unknown-profile");
+    let dtb = write_mixed_dtb(&dir, "unknown.dtb", &["rv64imac"]);
+    write_hetero_layer_fixture(&dir, "rv64imac", "rhetsim-rv64imac", &["not-a-cpu"], &dtb);
+
+    let error = load_from_file(&dir.join("machine.toml")).expect_err("unknown profile");
+    assert!(
+        format!("{error}").contains("unknown RISC-V CPU type"),
         "{error}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn layered_manifest_warns_when_dtb_has_fewer_harts() {
+    let dir = temp_dir("fewer-harts");
+    let dtb = write_mixed_dtb(&dir, "one-hart.dtb", &["rv64imac"]);
+    write_hetero_layer_fixture(
+        &dir,
+        "rv64imac",
+        "thead-c908-full",
+        &["thead-c908-full", "thead-c908-v"],
+        &dtb,
+    );
+
+    let (_, report) = load_from_file_with_report(&dir.join("machine.toml"))
+        .unwrap_or_else(|error| panic!("fewer harts: {error}"));
+    assert!(report.is_ok(), "{:?}", report.errors);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("has no board DTB node")),
+        "{:?}",
+        report.warnings
     );
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -334,4 +409,69 @@ dtb = "{}"
         ),
     )
     .expect("machine");
+}
+
+fn write_hetero_layer_fixture(
+    dir: &Path,
+    isa: &str,
+    cpu_profile: &str,
+    cpu_types: &[&str],
+    dtb: &Path,
+) {
+    let mut units = String::new();
+    for (index, cpu_type) in cpu_types.iter().enumerate() {
+        units.push_str(&format!(
+            r#"
+[[units]]
+id = "cpu{index}"
+kind = "rhetsim-cpu-riscv"
+[units.config]
+cpu_type = "{cpu_type}"
+"#
+        ));
+    }
+    std::fs::write(
+        dir.join("soc.toml"),
+        format!(
+            r#"
+name = "test-soc"
+isa = "{isa}"
+cpu_profile = "{cpu_profile}"
+{units}"#
+        ),
+    )
+    .expect("soc");
+    std::fs::write(dir.join("board.toml"), "name = \"test-board\"\n").expect("board");
+    std::fs::write(
+        dir.join("machine.toml"),
+        format!(
+            r#"
+name = "test-machine"
+soc = "soc.toml"
+board = "board.toml"
+
+[boot]
+dtb = "{}"
+"#,
+            dtb.display()
+        ),
+    )
+    .expect("machine");
+}
+
+fn write_mixed_dtb(dir: &Path, name: &str, isas: &[&str]) -> PathBuf {
+    let mut root = Node::new("");
+    let mut cpus = Node::new("cpus");
+    for (index, isa) in isas.iter().enumerate() {
+        let mut cpu = Node::new(format!("cpu@{index}"));
+        cpu.set_property(Property::string("device_type", "cpu"));
+        cpu.set_property(Property::cells("reg", &[index as u32]));
+        cpu.set_property(Property::string("riscv,isa", isa));
+        cpus.add_child(cpu);
+    }
+    root.add_child(cpus);
+    let bytes = Fdt { root }.to_bytes().expect("serialize dtb");
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).expect("write dtb");
+    path
 }

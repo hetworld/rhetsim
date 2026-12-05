@@ -1,15 +1,18 @@
 //! Validator — static manifest validation.
 //!
 //! Flat manifests are checked for duplicate ids, dangling bus/IRQ references
-//! and overlapping memory maps. Layered manifests additionally check that the
-//! CPU profile declared by the SoC matches every CPU unit, and that the ISA it
-//! declares matches the `riscv,isa` property of the board DTB (or DTS).
+//! and overlapping memory maps. Layered manifests additionally check that
+//! every CPU unit resolves to an implemented CPU profile and that the board
+//! DTB (or DTS) describes each hart consistently: the SoC `isa` is a common
+//! baseline and every hart's `riscv,isa` must be a subset of its profile's
+//! `dts_isa`.
 
 use crate::dtb;
 use crate::expander::Expander;
 use crate::layers::ResolvedLayers;
 use crate::manifest::{BusDesc, Manifest, UnitDesc};
 use rhetsim_core::error::OmniResult;
+use rhetsim_riscv_isa::RiscvCpuType;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -287,21 +290,34 @@ impl Validator {
     }
 
     fn check_layer_consistency(&self, resolved: &ResolvedLayers, report: &mut ValidationReport) {
-        if let Some(profile) = &resolved.cpu_profile {
-            for unit in &resolved.manifest.units {
-                if unit.kind != "rhetsim-cpu-riscv" {
-                    continue;
-                }
-                match unit.config.get("cpu_type").and_then(|value| value.as_str()) {
-                    Some(cpu_type) if cpu_type != profile => report.errors.push(format!(
-                        "unit '{}' uses cpu_type '{cpu_type}' but the SoC declares '{profile}'",
+        let cpu_units: Vec<&UnitDesc> = resolved
+            .manifest
+            .units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-cpu-riscv")
+            .collect();
+        let mut profiles: Vec<Option<RiscvCpuType>> = Vec::with_capacity(cpu_units.len());
+        for unit in &cpu_units {
+            match effective_profile(unit, resolved.cpu_profile.as_deref()) {
+                Some(name) => match RiscvCpuType::parse(name) {
+                    Ok(cpu_type) => match cpu_type.ensure_implemented() {
+                        Ok(()) => profiles.push(Some(cpu_type)),
+                        Err(error) => {
+                            report.errors.push(format!("unit '{}': {error}", unit.id));
+                            profiles.push(None);
+                        }
+                    },
+                    Err(error) => {
+                        report.errors.push(format!("unit '{}': {error}", unit.id));
+                        profiles.push(None);
+                    }
+                },
+                None => {
+                    report.warnings.push(format!(
+                        "unit '{}' does not declare cpu_type; cannot verify a CPU profile",
                         unit.id
-                    )),
-                    None => report.warnings.push(format!(
-                        "unit '{}' does not declare cpu_type; cannot verify profile '{profile}'",
-                        unit.id
-                    )),
-                    _ => {}
+                    ));
+                    profiles.push(None);
                 }
             }
         }
@@ -312,8 +328,8 @@ impl Validator {
             );
             return;
         };
-        let actual = match board_isa(resolved) {
-            Ok(Some(values)) => values,
+        let entries = match board_cpu_entries(resolved) {
+            Ok(Some(entries)) => entries,
             Ok(None) => {
                 report
                     .warnings
@@ -325,24 +341,50 @@ impl Validator {
                 return;
             }
         };
-        let actual = match normalize_isa_list(&actual) {
-            Ok(set) => set,
-            Err(error) => {
-                report.errors.push(error);
-                return;
-            }
-        };
+        if entries.is_empty() {
+            report.warnings.push(
+                "board DTB advertises no CPU riscv,isa properties; ISA consistency not checked"
+                    .into(),
+            );
+            return;
+        }
         let declared = normalize_isa(declared);
-        let missing: BTreeSet<_> = declared.difference(&actual).cloned().collect();
-        let extra: BTreeSet<_> = actual.difference(&declared).cloned().collect();
-        if !missing.is_empty() || !extra.is_empty() {
-            report.errors.push(format!(
-                "SoC ISA does not match the board DTB: declared [{}], DTB [{}] (missing: [{}], extra: [{}])",
-                join(&declared),
-                join(&actual),
-                join(&missing),
-                join(&extra)
-            ));
+        let mapped = map_cpu_entries(&entries, cpu_units.len(), report);
+        for (index, slot) in mapped.iter().enumerate() {
+            let Some(entry) = slot else {
+                continue;
+            };
+            let Some(isa) = entry.isa.as_deref() else {
+                report.warnings.push(format!(
+                    "board DTB node for unit '{}' has no riscv,isa; ISA not checked",
+                    cpu_units[index].id
+                ));
+                continue;
+            };
+            let actual = normalize_isa(isa);
+            let missing: BTreeSet<_> = declared.difference(&actual).cloned().collect();
+            if !missing.is_empty() {
+                report.errors.push(format!(
+                    "SoC ISA does not match the board DTB: declared [{}], hart {} DTB [{}] (missing: [{}])",
+                    join(&declared),
+                    hart_label(entry, index),
+                    join(&actual),
+                    join(&missing)
+                ));
+            }
+            if let Some(Some(profile)) = profiles.get(index) {
+                let profile_isa = normalize_isa(profile.profile().dts_isa);
+                let extra: BTreeSet<_> = actual.difference(&profile_isa).cloned().collect();
+                if !extra.is_empty() {
+                    report.errors.push(format!(
+                        "unit '{}' uses '{}', but hart {} advertises extensions the profile does not declare: [{}]",
+                        cpu_units[index].id,
+                        profile.name(),
+                        hart_label(entry, index),
+                        join(&extra)
+                    ));
+                }
+            }
         }
     }
 }
@@ -474,16 +516,101 @@ fn unit_size(unit: &UnitDesc) -> Option<u64> {
     }
 }
 
-fn board_isa(resolved: &ResolvedLayers) -> Result<Option<Vec<String>>, String> {
+/// The profile a CPU unit resolves to: explicit `cpu_type`, the legacy
+/// per-unit `isa`, then the layer default.
+fn effective_profile<'a>(unit: &'a UnitDesc, layer_default: Option<&'a str>) -> Option<&'a str> {
+    unit.config
+        .get("cpu_type")
+        .and_then(|value| value.as_str())
+        .or_else(|| unit.config.get("isa").and_then(|value| value.as_str()))
+        .or(layer_default)
+}
+
+/// Read the board CPU nodes with their hart ids, from the DTB or the DTS.
+fn board_cpu_entries(resolved: &ResolvedLayers) -> Result<Option<Vec<dtb::CpuIsaEntry>>, String> {
     if let Some(dtb) = &resolved.machine.boot.dtb {
         let path = resolved.base_dir.join(dtb);
-        return dtb::read_cpu_isa_file(&path).map(Some);
+        let data =
+            std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        return dtb::read_cpu_isa_entries(&data)
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display()));
     }
     if let Some(dts) = &resolved.board.dts {
         let path = resolved.board_dir.join(dts);
-        return read_dts_isa(&path).map(Some);
+        let values = read_dts_isa(&path)?;
+        return Ok(Some(
+            values
+                .into_iter()
+                .map(|isa| dtb::CpuIsaEntry {
+                    reg: None,
+                    isa: Some(isa),
+                })
+                .collect(),
+        ));
     }
     Ok(None)
+}
+
+/// Map DTB CPU nodes to manifest CPU units. Hart ids (`reg`) are preferred;
+/// trees without them fall back to positional matching with a warning.
+fn map_cpu_entries<'a>(
+    entries: &'a [dtb::CpuIsaEntry],
+    unit_count: usize,
+    report: &mut ValidationReport,
+) -> Vec<Option<&'a dtb::CpuIsaEntry>> {
+    let mut mapped: Vec<Option<&dtb::CpuIsaEntry>> = vec![None; unit_count];
+    if entries.iter().all(|entry| entry.reg.is_some()) {
+        let mut seen = HashSet::new();
+        for entry in entries {
+            let reg = entry.reg.expect("all entries carry a reg");
+            if !seen.insert(reg) {
+                report
+                    .errors
+                    .push(format!("board DTB lists hart {reg} more than once"));
+                continue;
+            }
+            match usize::try_from(reg) {
+                Ok(index) if index < unit_count => mapped[index] = Some(entry),
+                _ => report.warnings.push(format!(
+                    "board DTB hart {reg} has no manifest CPU unit; ISA not checked"
+                )),
+            }
+        }
+        for (index, slot) in mapped.iter().enumerate() {
+            if slot.is_none() {
+                report.warnings.push(format!(
+                    "manifest CPU unit {index} has no board DTB node; ISA not checked"
+                ));
+            }
+        }
+    } else {
+        report
+            .warnings
+            .push("board DTB CPU nodes lack reg cells; matching them to units by position".into());
+        for (index, entry) in entries.iter().enumerate() {
+            if index < unit_count {
+                mapped[index] = Some(entry);
+            } else {
+                report.warnings.push(format!(
+                    "board DTB CPU node {index} has no manifest CPU unit; ISA not checked"
+                ));
+            }
+        }
+        for index in entries.len()..unit_count {
+            report.warnings.push(format!(
+                "manifest CPU unit {index} has no board DTB node; ISA not checked"
+            ));
+        }
+    }
+    mapped
+}
+
+fn hart_label(entry: &dtb::CpuIsaEntry, index: usize) -> String {
+    entry
+        .reg
+        .map(|reg| reg.to_string())
+        .unwrap_or_else(|| index.to_string())
 }
 
 fn read_dts_isa(path: &Path) -> Result<Vec<String>, String> {
@@ -513,35 +640,21 @@ fn read_dts_isa(path: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-fn normalize_isa_list(values: &[String]) -> Result<BTreeSet<String>, String> {
-    let mut distinct = BTreeSet::new();
-    for value in values {
-        distinct.insert(normalize_isa(value));
-    }
-    if distinct.len() > 1 {
-        return Err(format!(
-            "board DTB advertises different ISA strings across CPUs: [{}]",
-            distinct.iter().map(join).collect::<Vec<_>>().join(" | ")
-        ));
-    }
-    Ok(distinct.into_iter().next().unwrap_or_default())
-}
-
 fn normalize_isa(isa: &str) -> BTreeSet<String> {
     let mut extensions = BTreeSet::new();
-    for (index, raw) in isa
+    for (index, token) in isa
         .trim()
         .to_ascii_lowercase()
         .split('_')
         .filter(|token| !token.is_empty())
         .enumerate()
     {
-        let token = raw
-            .strip_prefix("rv32")
-            .or_else(|| raw.strip_prefix("rv64"))
-            .unwrap_or(raw);
         if index == 0 {
-            for letter in token.chars() {
+            let token = token
+                .strip_prefix("rv32")
+                .or_else(|| token.strip_prefix("rv64"))
+                .unwrap_or(token);
+            for (position, letter) in token.char_indices() {
                 match letter {
                     'g' => {
                         for extension in ["i", "m", "a", "f", "d", "zicsr", "zifencei"] {
@@ -553,16 +666,30 @@ fn normalize_isa(isa: &str) -> BTreeSet<String> {
                             extensions.insert(extension.to_string());
                         }
                     }
+                    'x' | 'z' => {
+                        // Multi-letter extensions may follow the single-letter
+                        // tail without an underscore (`rv64imafdcvxthead`).
+                        extensions.insert(strip_version(&token[position..]).to_string());
+                        break;
+                    }
                     other => {
                         extensions.insert(other.to_string());
                     }
                 }
             }
         } else {
-            extensions.insert(token.to_string());
+            extensions.insert(strip_version(token).to_string());
         }
     }
     extensions
+}
+
+/// Drop a trailing `NpM` version suffix (`zicsr2p0` -> `zicsr`).
+fn strip_version(token: &str) -> &str {
+    match token.find(|c: char| c.is_ascii_digit()) {
+        Some(position) if token[position..].contains('p') => &token[..position],
+        _ => token,
+    }
 }
 
 fn join(values: &BTreeSet<String>) -> String {
@@ -769,6 +896,24 @@ mod tests {
         for extension in ["zba", "zbb", "zbs"] {
             assert!(b.contains(extension), "{extension}");
         }
+    }
+
+    #[test]
+    fn normalizes_vector_and_versioned_tokens() {
+        let v = normalize_isa("rv64gcv");
+        assert!(v.contains("v"), "{v:?}");
+        assert!(v.contains("i"), "{v:?}");
+
+        // A multi-letter tail without an underscore stays one token.
+        let vendor = normalize_isa("rv64imafdcvxthead");
+        assert!(vendor.contains("v"), "{vendor:?}");
+        assert!(vendor.contains("xthead"), "{vendor:?}");
+
+        // Trailing NpM version suffixes are stripped.
+        let versioned = normalize_isa("RV64IMAFDC_ZICSR2P0_ZIFENCEI");
+        assert!(versioned.contains("zicsr"), "{versioned:?}");
+        assert!(!versioned.contains("zicsr2p0"), "{versioned:?}");
+        assert!(versioned.contains("zifencei"), "{versioned:?}");
     }
 
     #[test]

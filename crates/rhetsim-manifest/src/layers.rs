@@ -44,7 +44,8 @@ pub struct LayerDef {
     /// ISA string the layer expects the board DTB to advertise.
     #[serde(default)]
     pub isa: Option<String>,
-    /// CPU profile every `cpu_type` in this layer must use.
+    /// Default CPU profile for units that do not declare their own
+    /// `cpu_type`. Individual CPUs may override it.
     #[serde(default)]
     pub cpu_profile: Option<String>,
     /// Board device-tree source (relative to the layer file). Optional.
@@ -66,7 +67,8 @@ pub struct ResolvedLayers {
     pub machine: MachineDef,
     /// Merged ISA declaration from the SoC and board layers.
     pub isa: Option<String>,
-    /// Merged CPU-profile declaration from the SoC and board layers.
+    /// Default CPU profile for units without an explicit `cpu_type`; the
+    /// merged value is materialized into each CPU unit during `merge`.
     pub cpu_profile: Option<String>,
     /// Directory of the machine file; `boot.dtb` is resolved against it.
     pub base_dir: PathBuf,
@@ -109,7 +111,7 @@ pub fn load_layered(path: &Path) -> OmniResult<ResolvedLayers> {
 
     let isa = merged_declaration("isa", &soc.isa, &board.isa)?;
     let cpu_profile = merged_declaration("cpu_profile", &soc.cpu_profile, &board.cpu_profile)?;
-    let manifest = merge(&machine, &soc, &board)?;
+    let manifest = merge(&machine, &soc, &board, cpu_profile.as_deref())?;
 
     Ok(ResolvedLayers {
         manifest,
@@ -155,29 +157,77 @@ fn merged_declaration(
     }
 }
 
-fn merge(machine: &MachineDef, soc: &LayerDef, board: &LayerDef) -> OmniResult<Manifest> {
+fn merge(
+    machine: &MachineDef,
+    soc: &LayerDef,
+    board: &LayerDef,
+    cpu_profile: Option<&str>,
+) -> OmniResult<Manifest> {
     let mut buses = soc.buses.clone();
     for bus in &board.buses {
         merge_bus(&mut buses, bus)?;
     }
 
+    let mut templates: Vec<UnitDesc> = soc
+        .templates
+        .iter()
+        .chain(board.templates.iter())
+        .cloned()
+        .collect();
+    let mut units: Vec<UnitDesc> = soc
+        .units
+        .iter()
+        .chain(board.units.iter())
+        .cloned()
+        .collect();
+    if let Some(profile) = cpu_profile {
+        materialize_cpu_profile(&mut templates, profile);
+        materialize_cpu_profile(&mut units, profile);
+    }
+
     Ok(Manifest {
         name: machine.name.clone(),
-        templates: soc
-            .templates
-            .iter()
-            .chain(board.templates.iter())
-            .cloned()
-            .collect(),
-        units: soc
-            .units
-            .iter()
-            .chain(board.units.iter())
-            .cloned()
-            .collect(),
+        templates,
+        units,
         buses,
         boot: machine.boot.clone(),
     })
+}
+
+/// Give every CPU unit without an explicit profile the layer default.
+///
+/// The flat manifest cannot carry `cpu_profile`, and the boot path reads
+/// `cpu_type` from each unit's config, so the default must be materialized
+/// here or a CPU relying on it would silently fall back to `rv64imac`.
+fn materialize_cpu_profile(units: &mut [UnitDesc], profile: &str) {
+    for unit in units {
+        if unit.kind != "rhetsim-cpu-riscv" {
+            continue;
+        }
+        if unit
+            .config
+            .get("cpu_type")
+            .and_then(|value| value.as_str())
+            .is_some()
+            || unit
+                .config
+                .get("isa")
+                .and_then(|value| value.as_str())
+                .is_some()
+        {
+            continue;
+        }
+        if unit.config.is_null() {
+            unit.config = serde_json::json!({ "cpu_type": profile });
+            continue;
+        }
+        if let Some(config) = unit.config.as_object_mut() {
+            config.insert(
+                "cpu_type".to_string(),
+                serde_json::Value::String(profile.to_string()),
+            );
+        }
+    }
 }
 
 fn merge_bus(buses: &mut Vec<BusDesc>, incoming: &BusDesc) -> OmniResult<()> {
