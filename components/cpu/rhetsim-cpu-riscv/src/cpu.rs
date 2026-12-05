@@ -2397,6 +2397,8 @@ impl RiscvCpu {
             },
             // vid.v only; viota.m is still unsupported.
             0x14 => funct3 == 2 && vm == 1 && rs1 == 17,
+            // Widening zero/sign extension; vs1 selects factor and sign.
+            0x12 => funct3 == 2 && vm == 1 && matches!(rs1, 2..=7),
             // vmerge.vv/vx/vi (vm=0) and vmv.v.v/vx/vi (vm=1).
             0x17 => matches!(funct3, 0 | 3 | 4),
             // Mask logic (vm=1) and integer comparisons.
@@ -2711,6 +2713,41 @@ impl RiscvCpu {
                 if vm != 0 || self.vmask_bit(i) {
                     let wide = self.vreg_read_elem(vs2, i, sew * 2);
                     self.vreg_write_elem(vd, i, sew, wide & mask);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // Widening zero/sign extension (vf2/vf4/vf8): the source EEW is
+        // SEW/factor and the destination keeps SEW.
+        if funct6 == 0x12 && funct3 == 2 {
+            let (factor, signed) = match rs1 {
+                2 => (8u64, false),
+                3 => (8, true),
+                4 => (4, false),
+                5 => (4, true),
+                6 => (2, false),
+                _ => (2, true),
+            };
+            let src_bits = bits / factor;
+            if src_bits < 8 {
+                self.illegal_insn();
+                return false;
+            }
+            let src_mask = (1u64 << src_bits) - 1;
+            let src_sign = 1u64 << (src_bits - 1);
+            for i in start..vl {
+                if vm != 0 || self.vmask_bit(i) {
+                    let raw = self.vreg_read_elem(vs2, i, sew / factor) & src_mask;
+                    let value = if signed && raw & src_sign != 0 {
+                        raw | !src_mask
+                    } else {
+                        raw
+                    };
+                    self.vreg_write_elem(vd, i, sew, value & mask);
                 }
             }
             self.csr.vstart = 0;
@@ -5660,6 +5697,49 @@ mod tests {
         }
         assert_eq!(cpu.vreg_read_byte(8, 0), 0xA0);
         assert_eq!(cpu.vreg_read_byte(8, 15), 0xAF);
+    }
+
+    #[test]
+    fn test_vector_zext_and_sext() {
+        // e16 destination, e8 source: vzext.vf2 v1, v2.
+        let mut cpu = vector_cpu(&[0x4a2320d7]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x08; // e16, m1
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [0x7Fu64, 0x80, 0xFF, 0x01].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 1, *value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(1, 0, 2), 0x007F);
+        assert_eq!(cpu.vreg_read_elem(1, 1, 2), 0x0080);
+        assert_eq!(cpu.vreg_read_elem(1, 2, 2), 0x00FF);
+
+        // vsext.vf2 v3, v4.
+        let mut cpu = vector_cpu(&[0x4a43a1d7]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x08;
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [0x7Fu64, 0x80, 0xFF, 0x01].iter().enumerate() {
+            cpu.vreg_write_elem(4, i as u64, 1, *value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(3, 0, 2), 0x007F);
+        assert_eq!(cpu.vreg_read_elem(3, 1, 2), 0xFF80);
+        assert_eq!(cpu.vreg_read_elem(3, 2, 2), 0xFFFF);
+    }
+
+    #[test]
+    fn test_vector_rejects_invalid_vzext_forms() {
+        // Reserved selector (vs1=1).
+        expect_vector_trap(&[vector_alu_word(0x12, 2, 1, 2, 1)]);
+        // vzext.vf2 with e8 has a 4-bit source element; reserved.
+        let mut cpu = vector_cpu(&[0x4a2320d7]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 4;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, 0x4a2320d7);
     }
 
     #[test]
