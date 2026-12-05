@@ -227,6 +227,12 @@ pub struct ConvState {
     pub stride_h: u32,
     pub pad_w: u32,
     pub pad_h: u32,
+    /// `PU_FETCHIF_CONF4.sspad`: the packed shape fields carry
+    /// (top, bottom, left, right) padding.
+    pub pad_top: u32,
+    pub pad_bottom: u32,
+    pub pad_left: u32,
+    pub pad_right: u32,
     pub out_channels: u32,
     pub out_shape: u64,
     pub padded_h: u32,
@@ -845,10 +851,11 @@ impl<'a> Vm<'a> {
                 mnemonic: "PU_COMPUTE[group]",
             });
         }
-        // The fetch unit pads symmetrically; the configured padded shape
-        // gives the total padding.
-        let pad_h = cfg.padded_h.saturating_sub(h_in).div_ceil(2);
-        let pad_w = cfg.padded_w.saturating_sub(w_in).div_ceil(2);
+        // `sspad` carries the per-side padding as (top, bottom, left,
+        // right); the fetch shape includes it.  The window starts at
+        // `oh*stride - top` / `ow*stride - left`; the bottom/right padding
+        // falls out of the bounds check.
+        let (pad_top, pad_left) = (cfg.pad_top, cfg.pad_left);
         let kernel = cfg.kernel_h * cfg.kernel_w;
         // Source strides are in elements; fall back to NCHW when the
         // DM_LOAD_L1 stride was not captured.
@@ -928,12 +935,15 @@ impl<'a> Vm<'a> {
                         for kw in 0..cfg.kernel_w {
                             let ih = oh * cfg.stride_h + kh;
                             let iw = ow * cfg.stride_w + kw;
-                            if ih < pad_h || ih >= h_in + pad_h || iw < pad_w || iw >= w_in + pad_w
+                            if ih < pad_top
+                                || ih >= h_in + pad_top
+                                || iw < pad_left
+                                || iw >= w_in + pad_left
                             {
                                 continue;
                             }
-                            let ih = ih - pad_h;
-                            let iw = iw - pad_w;
+                            let ih = ih - pad_top;
+                            let iw = iw - pad_left;
                             let g = oc * kernel + kh * cfg.kernel_w + kw;
                             for v30 in 0..group_size {
                                 let ic = ic_base + v30;
@@ -1667,7 +1677,13 @@ impl<'a> Vm<'a> {
                 self.conv.padded_w = padded.w;
                 self.conv.if_offset = self.gpr(self.value(insn, "raddr_s") as usize);
             }
-            "PU_FETCHIF_CONF4" => {}
+            "PU_FETCHIF_CONF4" => {
+                let sspad = unpack_shape(self.shape(self.value(insn, "sspad") as usize));
+                self.conv.pad_top = sspad.n;
+                self.conv.pad_bottom = sspad.c;
+                self.conv.pad_left = sspad.h;
+                self.conv.pad_right = sspad.w;
+            }
             "PU_OF_CONF1" => {
                 self.conv.out_channels = self.gpr(self.value(insn, "rgoc") as usize);
             }
