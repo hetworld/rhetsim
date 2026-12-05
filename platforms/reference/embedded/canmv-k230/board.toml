@@ -24,6 +24,14 @@ kind = "rhetsim-io-uart"
 [units.config]
 reg_shift = 2
 
+[[units]]
+id   = "sdhci0"
+kind = "rhetsim-io-sdhci"
+
+[[units]]
+id   = "trng0"
+kind = "rhetsim-io-rng"
+
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
@@ -42,4 +50,16 @@ size = 0x1000
 [[buses.targets]]
 unit = "uart3"
 base = 0x91403000
+size = 0x1000
+
+[[buses.targets]]
+unit = "sdhci0"
+# SDHCI registers plus the DesignWare high-system-config window at 0x91585000.
+base = 0x91580000
+size = 0x5400
+
+[[buses.targets]]
+unit = "trng0"
+# TRNG/PUF window; the driver reads the data register at 0x912132a0.
+base = 0x91213000
 size = 0x1000

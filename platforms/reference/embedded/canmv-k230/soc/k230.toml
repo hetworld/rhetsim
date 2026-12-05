@@ -66,3 +66,9 @@ from = "uart3"
 to = "plic0"
 port = "irq"
 irq = 19
+
+[[buses.connections]]
+from = "sdhci0"
+to = "plic0"
+port = "irq"
+irq = 142

@@ -629,11 +629,14 @@ dependencies = [
  "rhetsim-cpu-mock",
  "rhetsim-cpu-riscv",
  "rhetsim-cpu-x86",
+ "rhetsim-disk-image",
  "rhetsim-dtb",
  "rhetsim-fdt",
  "rhetsim-intc-clint",
  "rhetsim-intc-gicv3",
  "rhetsim-intc-plic",
+ "rhetsim-io-rng",
+ "rhetsim-io-sdhci",
  "rhetsim-io-uart",
  "rhetsim-manifest",
  "rhetsim-mem-dram",
@@ -784,6 +787,21 @@ dependencies = [
 [[package]]
 name = "rhetsim-io-mailbox"
 version = "0.1.0"
+
+[[package]]
+name = "rhetsim-io-rng"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+]
+
+[[package]]
+name = "rhetsim-io-sdhci"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-core",
+ "rhetsim-disk-image",
+]
 
 [[package]]
 name = "rhetsim-io-uart"

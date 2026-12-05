@@ -1503,6 +1503,35 @@ pub(crate) fn boot_riscv_linux(
         )
         .unwrap();
 
+        // Optional SDHCI host. The SD card is backed by an in-memory copy of
+        // the image passed with --sd-image (guest writes do not reach the
+        // file); without the flag the slot is empty.
+        if let Some(desc) = manifest.units.iter().find(|u| u.kind == "rhetsim-io-sdhci") {
+            let sd_base = find_target_base(manifest, &desc.id).unwrap_or(0x9158_0000);
+            let sd_irq = find_irq_number(manifest, &desc.id).unwrap_or(142);
+            let disk: Option<Box<dyn rhetsim_disk_image::BlockDevice>> =
+                match parse_str_opt(args, "--sd-image") {
+                    Some(path) => match std::fs::read(&path) {
+                        Ok(data) => Some(Box::new(rhetsim_disk_image::MemoryDisk::new(data))),
+                        Err(error) => {
+                            error!(target: "loader", "Failed to read SD image '{path}': {error}");
+                            std::process::exit(1);
+                        }
+                    },
+                    None => None,
+                };
+            let sdhci = Arc::new(rhetsim_io_sdhci::Sdhci::new(&desc.id, sd_base, disk));
+            sdhci.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, sd_irq));
+            bus.map(
+                sdhci.clone() as Arc<dyn MemTarget>,
+                sd_base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  SDHCI   @ 0x{:08X}  (IRQ {})", sd_base, sd_irq);
+        }
+
         let mut npu_unit = None;
         if let Some(desc) = npu_desc {
             let npu_base = find_target_base(manifest, &desc.id)
@@ -1710,10 +1739,7 @@ pub(crate) fn boot_riscv_linux(
         // The UART IRQ comes from the manifest (QEMU virt uses source 10; the
         // K230 uses source 16). Per hart, PLIC context 2*hart is the M-mode
         // output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
-        uart.set_irq_line(IrqLine::new(
-            plic.clone() as Arc<dyn IrqSink>,
-            uart_irq,
-        ));
+        uart.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, uart_irq));
 
         let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);
         for (hart, desc) in cpu_descs.iter().enumerate() {
@@ -2532,9 +2558,15 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         }
         "rhetsim-io-uart" => {
             let shift = cfg_u64(&desc.config, "reg_shift", 0) as u32;
-            Ok(Box::new(rhetsim_io_uart::Uart::with_shift(
-                &desc.id, shift,
-            )))
+            Ok(Box::new(rhetsim_io_uart::Uart::with_shift(&desc.id, shift)))
+        }
+        "rhetsim-io-sdhci" => {
+            let base = cfg_u64(&desc.config, "base", 0x9158_0000);
+            Ok(Box::new(rhetsim_io_sdhci::Sdhci::new(&desc.id, base, None)))
+        }
+        "rhetsim-io-rng" => {
+            let base = cfg_u64(&desc.config, "base", 0x9121_3000);
+            Ok(Box::new(rhetsim_io_rng::Rng::new(&desc.id, base)))
         }
         "rhetsim-accel-npu" => {
             let base = cfg_u64(&desc.config, "base", 0x1000_1000);
