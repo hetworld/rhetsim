@@ -23,6 +23,18 @@ pub const MAILBOX_CHANNELS: usize = 16;
 
 /// Register stride between groups (10 registers).
 const GROUP_STRIDE: u64 = 0x28;
+/// Hardware semaphores follow the mailbox groups (`0xA0 + num * 4`).
+const HARDLOCK_OFFSET: u64 = 0xA0;
+const HARDLOCK_COUNT: usize = 128;
+
+fn hardlock_index(offset: u64) -> Option<usize> {
+    let rel = offset.checked_sub(HARDLOCK_OFFSET)? & !0x3;
+    if rel < HARDLOCK_COUNT as u64 * 4 {
+        Some((rel / 4) as usize)
+    } else {
+        None
+    }
+}
 
 /// Direction indices.
 const CPU2DSP: usize = 0;
@@ -98,6 +110,12 @@ pub struct Mailbox {
     state: Mutex<[Group; MAILBOX_GROUPS]>,
     irq_lines: Mutex<[Option<IrqLine>; MAILBOX_GROUPS]>,
     irq_asserted: Mutex<[bool; MAILBOX_GROUPS]>,
+    /// Hardware semaphores at `0xA0 + num * 4`.  A read of a free lock
+    /// acquires it and returns 0; a further read returns nonzero; a write of
+    /// 0 releases it.  Both the RT-Smart and Linux hardlock drivers use this
+    /// protocol (`readl` to lock, `writel(0)` to unlock); the Linux driver
+    /// lacks the `+0xA0` base and therefore reads the mailbox registers.
+    hardlocks: Mutex<[bool; HARDLOCK_COUNT]>,
 }
 
 impl Mailbox {
@@ -108,6 +126,7 @@ impl Mailbox {
             state: Mutex::new(std::array::from_fn(|_| Group::default())),
             irq_lines: Mutex::new(std::array::from_fn(|_| None)),
             irq_asserted: Mutex::new([false; MAILBOX_GROUPS]),
+            hardlocks: Mutex::new([false; HARDLOCK_COUNT]),
         }
     }
 
@@ -185,6 +204,7 @@ impl Unit for Mailbox {
                 group.soft_reset();
             }
         }
+        *self.hardlocks.lock().expect("mailbox hardlock lock") = [false; HARDLOCK_COUNT];
         for group in 0..MAILBOX_GROUPS {
             self.update_irq(group);
         }
@@ -206,6 +226,18 @@ impl MemTarget for Mailbox {
     }
 
     fn read(&self, offset: u64, _size: MemAccessSize) -> OmniResult<u64> {
+        // Read-to-acquire hardware semaphores.  The RT-Smart hardlock driver
+        // maps this array at `MAILBOX_BASE + 0xA0`.
+        if let Some(num) = hardlock_index(offset) {
+            let mut locks = self.hardlocks.lock().expect("mailbox hardlock lock");
+            let value = if locks[num] {
+                1
+            } else {
+                locks[num] = true;
+                0
+            };
+            return Ok(value);
+        }
         let state = self.state.lock().expect("mailbox state lock");
         let (group, reg) = (offset / GROUP_STRIDE, offset % GROUP_STRIDE);
         let group = group as usize;
@@ -227,6 +259,11 @@ impl MemTarget for Mailbox {
     }
 
     fn write(&self, offset: u64, _size: MemAccessSize, value: u64) -> OmniResult<()> {
+        if let Some(num) = hardlock_index(offset) {
+            let mut locks = self.hardlocks.lock().expect("mailbox hardlock lock");
+            locks[num] = value != 0;
+            return Ok(());
+        }
         let group = (offset / GROUP_STRIDE) as usize;
         let reg = offset % GROUP_STRIDE;
         if group >= MAILBOX_GROUPS {
@@ -287,6 +324,28 @@ mod tests {
 
     fn read(dev: &Mailbox, offset: u64) -> u32 {
         dev.read(offset, MemAccessSize::U32).unwrap() as u32
+    }
+
+    #[test]
+    fn hardlock_is_read_to_acquire() {
+        let dev = device();
+        // A read of a free semaphore acquires it and returns 0; the next read
+        // sees it held.  Unlock writes 0 after reading the nonzero value.
+        assert_eq!(read(&dev, HARDLOCK_OFFSET + 3 * 4), 0);
+        assert_eq!(read(&dev, HARDLOCK_OFFSET + 3 * 4), 1);
+        write(&dev, HARDLOCK_OFFSET + 3 * 4, 0);
+        assert_eq!(read(&dev, HARDLOCK_OFFSET + 3 * 4), 0);
+    }
+
+    #[test]
+    fn hardlock_does_not_disturb_mailbox_status() {
+        let dev = device();
+        write(&dev, REG_EN, EN_INTR);
+        write(&dev, REG_SET, 0);
+        assert_eq!(read(&dev, REG_STATUS) & 0x3, 1);
+        // The Linux hardlock driver's missing +0xA0 base reads REG_STATUS;
+        // that must stay the mailbox status, not become a semaphore.
+        assert_eq!(read(&dev, REG_STATUS) & 0x3, 1);
     }
 
     #[test]
