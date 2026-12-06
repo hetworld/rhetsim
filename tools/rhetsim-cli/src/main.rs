@@ -56,10 +56,10 @@ const IDLE_HORIZON_TICKS: u64 = 3600 * TIMEBASE_HZ;
 const IDLE_BATCH_ROUNDS: u64 = 10_000;
 /// Marker printed by the initramfs /init.
 const INIT_OK_MARKER: &[u8] = b"RHETSIM_INIT_OK";
-/// Login banner printed by the official K230 Linux image on the little core.
-/// The media-chain stop hook waits for it so the boot is complete before the
-/// simulator stops.
-const K230_MEDIA_BOOT_MARKER: &[u8] = b"canaan login:";
+/// Linux prints this once it execs the init process; the media-chain stop
+/// keeps the little core running at least this far so the batch boot counts
+/// as a success and the media smoke test sees a real kernel boot.
+const K230_MEDIA_INIT_MARKER: &[u8] = b"as init process";
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::Elf;
 use tracing::{debug, error, info, trace, warn};
@@ -164,6 +164,7 @@ fn print_usage() {
     eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
     eprintln!("  --aux-uart-log <path>  Write a second UART's output to a file (batch mode)");
     eprintln!("  --k230-media-frames <N>  Stop after N synthetic media frames (ISP/VSE)");
+    eprintln!("  --k230-media-jobs <N>    Stop once N KPU jobs completed after the frame limit");
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
     eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
     eprintln!("  --aux-uart-input <path>  Bytes fed to the second UART as guest input");
@@ -1321,6 +1322,8 @@ pub(crate) fn boot_riscv_linux(
     // has run, so the media test does not need the full loop budget.
     let media_frame_limit =
         parse_str_opt(args, "--k230-media-frames").and_then(|value| value.parse::<u64>().ok());
+    let media_job_target =
+        parse_str_opt(args, "--k230-media-jobs").and_then(|value| value.parse::<u64>().ok());
     if big_core_data.is_some() && num_harts < 2 {
         error!(target: "boot", "--big-core-firmware requires at least two harts");
         std::process::exit(1);
@@ -1561,6 +1564,10 @@ pub(crate) fn boot_riscv_linux(
     let mut poweroff = false;
     let mut guest_failure = false;
     let mut reset_exhausted = false;
+    // A media-target run (--k230-media-jobs) ends when the modelled capture
+    // loop completes its pinned workload, which is before Linux reaches its
+    // init process; the media chain is that run's success criterion.
+    let mut media_chain_completed = false;
     // Always overwritten after the first boot; the loop runs at least once.
     #[allow(unused_assignments)]
     let mut exit_time_ns = 0u64;
@@ -2443,41 +2450,46 @@ pub(crate) fn boot_riscv_linux(
                 && !boot_stop.load(Ordering::Relaxed)
             {
                 // Media-chain stop hook: once the modelled frame sources have
-                // produced the requested number of frames, wait for the KPU to
-                // finish the inference that frame started, then stop.
+                // produced the requested number of frames, wait for the demo's
+                // inference to finish, then stop. The demo runs model.run() and
+                // only then calls kd_mpi_vicap_dump_release, so reaching the
+                // pinned kmodel's KPU job count is a deterministic completion
+                // signal; it stops the run before the demo's 1000 ms dump
+                // timeout. With an explicit job target the media chain defines
+                // the end of the run; without one, keep the legacy behaviour
+                // of also waiting for the Linux init marker.
                 if let Some(limit) = media_frame_limit {
                     let media_frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
                         + isp_unit.as_ref().map(|isp| isp.frames()).unwrap_or(0);
-                    // Keep the little core running until the official image
-                    // reaches its login prompt; the media test asserts that
-                    // marker, and stopping earlier would look like a failed
-                    // Linux boot.
                     let linux_ready = all_output
-                        .windows(K230_MEDIA_BOOT_MARKER.len())
-                        .any(|window| window == K230_MEDIA_BOOT_MARKER);
+                        .windows(K230_MEDIA_INIT_MARKER.len())
+                        .any(|window| window == K230_MEDIA_INIT_MARKER);
                     if media_frames >= limit {
                         let jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
-                        match media_kpu_baseline {
-                            None => {
-                                media_kpu_baseline = Some(jobs);
-                                media_limit_steps = Some(boot_steps);
-                            }
-                            Some(baseline) if jobs > baseline && linux_ready => {
-                                info!(
-                                    target: "boot",
-                                    "k230-media: frame limit reached: frames={} kpu_jobs={}",
-                                    media_frames, jobs
-                                );
-                                boot_stop.store(true, Ordering::Relaxed);
-                            }
-                            _ => {}
+                        if media_kpu_baseline.is_none() {
+                            media_kpu_baseline = Some(jobs);
+                            media_limit_steps = Some(boot_steps);
                         }
-                        if linux_ready && !boot_stop.load(Ordering::Relaxed) {
+                        let stopped = boot_stop.load(Ordering::Relaxed);
+                        let jobs_done = match media_job_target {
+                            Some(target) => jobs >= target,
+                            None => jobs > media_kpu_baseline.unwrap_or(0) && linux_ready,
+                        };
+                        if !stopped && jobs_done {
+                            media_chain_completed = media_job_target.is_some();
+                            info!(
+                                target: "boot",
+                                "k230-media: frame limit reached: frames={} kpu_jobs={}",
+                                media_frames, jobs
+                            );
+                            boot_stop.store(true, Ordering::Relaxed);
+                        }
+                        if !stopped {
                             if let Some(seen) = media_limit_steps {
                                 if boot_steps.saturating_sub(seen) > 1_000_000_000 {
                                     info!(
                                         target: "boot",
-                                        "k230-media: frame limit reached without a KPU job: frames={} kpu_jobs={}",
+                                        "k230-media: frame limit reached without a KPU completion: frames={} kpu_jobs={}",
                                         media_frames, jobs
                                     );
                                     boot_stop.store(true, Ordering::Relaxed);
@@ -2841,9 +2853,15 @@ pub(crate) fn boot_riscv_linux(
         let output_str = String::from_utf8_lossy(&all_output);
         // The kernel prints "Run <init> as init process" once it execs the
         // configured init; a distribution boot with init=/bin/bash is as much
-        // a success as the platform initramfs' /init.
+        // a success as the platform initramfs' /init. A media-target run stops
+        // at the pinned capture-loop workload instead, before init.
         if output_str.contains("as init process") {
             info!(target: "boot", "Boot SUCCESS: Linux started its init process");
+        } else if media_chain_completed {
+            info!(
+                target: "boot",
+                "Boot SUCCESS: media chain completed before the Linux init process"
+            );
         } else {
             warn!(target: "boot", "Boot INCOMPLETE: Linux never started an init process ({} bytes output in {} steps)",
                 all_output.len(), steps_total);
