@@ -3043,6 +3043,13 @@ impl RiscvCpu {
                 return false;
             }
         };
+        // Vector ALU instructions cannot be restarted: only loads and stores
+        // support a non-zero vstart. This matches Spike's
+        // require_vector(true) for ALU, including the FP forms.
+        if self.csr.vstart != 0 {
+            self.illegal_insn();
+            return false;
+        }
         let funct6 = (raw >> 26) & 0x3F;
         let vm = (raw >> 25) & 1;
         // OPFVV/OPFVF have their own decoder, encoding gate and SEW rules.
@@ -3569,12 +3576,7 @@ impl RiscvCpu {
 
         // OPMVV/OPMVX integer reductions (vredsum/vredand/.../vredmax):
         // vd[0] = vs1[0] op vs2[0..vl]; only element 0 of vd is written.
-        // Reductions cannot be restarted, so a non-zero vstart is reserved.
         if funct3 == 2 && funct6 <= 0x07 {
-            if self.csr.vstart != 0 {
-                self.illegal_insn();
-                return false;
-            }
             let mut acc = self.vreg_read_elem(rs1, 0, sew);
             for i in start..vl {
                 if vm == 0 && !self.vmask_bit(i) {
@@ -4401,15 +4403,10 @@ impl RiscvCpu {
             return true;
         }
 
-        // vfredusum/vfredosum/vfredmin/vfredmax. Reductions cannot be
-        // restarted, so a non-zero vstart is reserved. vd[0] is written
-        // only when vl > 0; with no active lane a sum canonicalizes a NaN
-        // accumulator, while min/max copy it through unchanged.
+        // vfredusum/vfredosum/vfredmin/vfredmax. vd[0] is written only when
+        // vl > 0; with no active lane a sum canonicalizes a NaN accumulator,
+        // while min/max copy it through unchanged.
         if matches!(funct6, 0x01 | 0x03 | 0x05 | 0x07) {
-            if self.csr.vstart != 0 {
-                self.illegal_insn();
-                return false;
-            }
             if vl > 0 {
                 let acc_bits = self.vreg_read_elem(rs1, 0, sew);
                 let mut active = false;
@@ -4624,12 +4621,8 @@ impl RiscvCpu {
         let scalar = self.fregs[rs1 as usize];
 
         // vfwredusum.vs / vfwredosum.vs: acc is vs1[0] at 2*SEW, lanes are
-        // f32 widened to f64. Reductions cannot be restarted.
+        // f32 widened to f64.
         if funct6 == 0x31 || funct6 == 0x33 {
-            if self.csr.vstart != 0 {
-                self.illegal_insn();
-                return false;
-            }
             if vl > 0 {
                 let acc_bits = self.vreg_read_elem(rs1, 0, wide);
                 let mut acc = f64::from_bits(acc_bits);
@@ -9705,6 +9698,33 @@ mod tests {
         let mut cpu = fp32_cpu(raw);
         cpu.csr_mut().vtype = 0x11; // e32, m2
         cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_alu_traps_on_nonzero_vstart() {
+        for raw in [
+            vector_alu_word(0x00, 0, 1, 2, 3), // vadd.vv
+            vector_alu_word(0x0C, 0, 1, 2, 3), // vrgather.vv
+            vector_alu_word(0x0E, 0, 1, 2, 4), // vrgatherei16.vv
+            vector_alu_word(0x0E, 3, 1, 2, 1), // vslideup.vi
+        ] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0;
+            cpu.csr_mut().vl = 4;
+            cpu.csr_mut().vstart = 1;
+            cpu.exec(1).unwrap();
+            assert_eq!(cpu.csr().mcause, 2, "{raw:08x}");
+            assert_eq!(cpu.csr().mtval, u64::from(raw));
+        }
+
+        // The check also covers the FP ALU path.
+        let raw = vector_alu_word(0x0E, 5, 1, 2, 1); // vfslide1up.vf
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vstart = 1;
         cpu.exec(1).unwrap();
         assert_eq!(cpu.csr().mcause, 2);
         assert_eq!(cpu.csr().mtval, u64::from(raw));
