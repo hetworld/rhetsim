@@ -5,6 +5,7 @@
 //! preset, and the DTB is generated from the resulting manifest unless the
 //! user supplies one with `-dtb`.
 
+use crate::args::ParsedArgs;
 use rhetsim_cpu_riscv::RiscvCpuType;
 use rhetsim_dtb::{DtbBuilder, DtbOptions, RiscvProfileSource};
 use rhetsim_fdt::{ChosenPatch, Fdt};
@@ -139,122 +140,68 @@ pub fn is_quick_flag(arg: &str) -> bool {
     crate::options_generated::is_quick_flag(arg)
 }
 
+#[cfg(test)]
 pub fn parse(args: &[String]) -> Result<QuickConfig, String> {
-    let mut config = QuickConfig::default();
-    let mut index = 1;
-    while index < args.len() {
-        let (flag, inline) = match args[index].split_once('=') {
-            Some((flag, value)) => (flag, Some(value.to_string())),
-            None => (args[index].as_str(), None),
-        };
-
-        match flag {
-            "-machine" | "--machine" => {
-                config.machine = take_value(args, &mut index, inline, flag)?;
-            }
-            "-cpu" | "--cpu" => {
-                config.cpu = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "-m" | "--memory" => {
-                let value = take_value(args, &mut index, inline, flag)?;
-                config.memory = parse_size(&value)?;
-            }
-            "-smp" | "--smp" => {
-                let value = take_value(args, &mut index, inline, flag)?;
-                let (smp, sockets) = parse_smp(&value)?;
-                config.smp = smp;
-                config.sockets = sockets;
-            }
-            "-bios" | "--bios" | "-firmware" | "--firmware" => {
-                config.firmware = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "-kernel" | "--kernel" => {
-                config.kernel = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "-initrd" | "--initrd" => {
-                config.initrd = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "-dtb" | "--dtb" => {
-                config.dtb = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "-append" | "--append" => {
-                config.append = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "--virtio-blk" => {
-                config
-                    .virtio_blk
-                    .push(take_value(args, &mut index, inline, flag)?);
-            }
-            "-nographic" | "--nographic" => {
-                config.nographic = true;
-            }
-            "--dtb-out" => {
-                config.dtb_out = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "--print-manifest" => {
-                config.print_manifest = true;
-            }
-            "--print-dtb" => {
-                config.print_dtb = true;
-            }
-            "--inner-os" => {
-                config.inner_os = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "--inner-uart-log" => {
-                config.inner_uart_log = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "--inner-uart-input" => {
-                config.inner_uart_input = Some(take_value(args, &mut index, inline, flag)?);
-            }
-            "--riscv-soc-virtio-blk" => {
-                config.riscv_soc_virtio_blk = true;
-            }
-            "--riscv-soc-virtio-inner" => {
-                config.riscv_soc_virtio_inner = true;
-            }
-            "--riscv-soc-iommu" => {
-                config.riscv_soc_iommu = true;
-            }
-            "--riscv-soc-vdpa" => {
-                config.riscv_soc_vdpa = true;
-            }
-            "--batch" | "--no-jit" | "--mttcg" | "--virtio-net" | "--pci-virtio-net"
-            | "--virtio-console" | "--virtio-rng" | "--riscv-soc" => {}
-            "--steps" | "--initrd-addr" | "--kernel-addr" | "--dtb-addr" | "--uart-log"
-            | "--log-level" | "--log-file" | "--trace" | "--trace-file" | "--time"
-            | "--quantum" | "--mttcg-mode" | "--mttcg-clock" | "--mttcg-slice" | "--load-addr"
-            | "--entry" | "--stack" | "--max-exits" | "--mode" | "--boot-timeout"
-            | "--net-backend" | "--pci-net-backend" | "--pci-virtio-blk" | "--max-reboots"
-            | "--timeline" | "--seed" => {
-                if inline.is_none() {
-                    index += 1;
-                }
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown quick-mode option '{other}'"));
-            }
-            other => {
-                return Err(format!("unexpected argument '{other}' in quick mode"));
-            }
-        }
-        index += 1;
-    }
-    Ok(config)
+    parse_parsed(&ParsedArgs::parse(args)?)
 }
 
-fn take_value(
-    args: &[String],
-    index: &mut usize,
-    inline: Option<String>,
-    flag: &str,
-) -> Result<String, String> {
-    if let Some(value) = inline {
-        return Ok(value);
+/// Build the quick-mode configuration from an already parsed command line.
+/// Scalars keep the last occurrence, matching the historical quick parser.
+fn parse_parsed(parsed: &ParsedArgs) -> Result<QuickConfig, String> {
+    if let Some(other) = parsed.positionals().first() {
+        return Err(format!("unexpected argument '{other}' in quick mode"));
     }
-    *index += 1;
-    args.get(*index)
-        .cloned()
-        .ok_or_else(|| format!("{flag} requires a value"))
+    let mut config = QuickConfig::default();
+    if let Some(value) = parsed.str_last("-machine") {
+        config.machine = value;
+    }
+    if let Some(value) = parsed.str_last("-cpu") {
+        config.cpu = Some(value);
+    }
+    if let Some(value) = parsed.str_last("-m") {
+        config.memory = parse_size(&value)?;
+    }
+    if let Some(value) = parsed.str_last("-smp") {
+        let (smp, sockets) = parse_smp(&value)?;
+        config.smp = smp;
+        config.sockets = sockets;
+    }
+    if let Some(value) = parsed.str_last("--firmware") {
+        config.firmware = Some(value);
+    }
+    if let Some(value) = parsed.str_last("--kernel") {
+        config.kernel = Some(value);
+    }
+    if let Some(value) = parsed.str_last("--initrd") {
+        config.initrd = Some(value);
+    }
+    if let Some(value) = parsed.str_last("--dtb") {
+        config.dtb = Some(value);
+    }
+    if let Some(value) = parsed.str_last("-append") {
+        config.append = Some(value);
+    }
+    config.virtio_blk = parsed.str_all("--virtio-blk");
+    config.nographic = parsed.flag("-nographic");
+    if let Some(value) = parsed.str_last("--dtb-out") {
+        config.dtb_out = Some(value);
+    }
+    config.print_manifest = parsed.flag("--print-manifest");
+    config.print_dtb = parsed.flag("--print-dtb");
+    if let Some(value) = parsed.str_last("--inner-os") {
+        config.inner_os = Some(value);
+    }
+    if let Some(value) = parsed.str_last("--inner-uart-log") {
+        config.inner_uart_log = Some(value);
+    }
+    if let Some(value) = parsed.str_last("--inner-uart-input") {
+        config.inner_uart_input = Some(value);
+    }
+    config.riscv_soc_virtio_blk = parsed.flag("--riscv-soc-virtio-blk");
+    config.riscv_soc_virtio_inner = parsed.flag("--riscv-soc-virtio-inner");
+    config.riscv_soc_iommu = parsed.flag("--riscv-soc-iommu");
+    config.riscv_soc_vdpa = parsed.flag("--riscv-soc-vdpa");
+    Ok(config)
 }
 
 fn parse_smp(value: &str) -> Result<(usize, Option<usize>), String> {
@@ -577,19 +524,19 @@ fn cells_to_u64(cells: &[u32]) -> Result<u64, String> {
     }
 }
 
-pub fn run(args: &[String], diag: &crate::logging::Options) {
-    if let Err(error) = try_run(args, diag) {
+pub fn run(parsed: &ParsedArgs, diag: &crate::logging::Options) {
+    if let Err(error) = try_run(parsed, diag) {
         eprintln!("rhetsim-cli: {error}");
         std::process::exit(2);
     }
 }
 
-fn try_run(args: &[String], diag: &crate::logging::Options) -> Result<(), String> {
-    let config = parse(args)?;
+fn try_run(parsed: &ParsedArgs, diag: &crate::logging::Options) -> Result<(), String> {
+    let config = parse_parsed(parsed)?;
     #[cfg(target_arch = "x86_64")]
     {
         if config.machine == "x86-kvm" {
-            return crate::x86::run(&config, args);
+            return crate::x86::run(&config, parsed);
         }
     }
     let model = config.machine_name()?;
@@ -689,17 +636,17 @@ fn try_run(args: &[String], diag: &crate::logging::Options) -> Result<(), String
         return Err("quick mode requires -kernel".to_string());
     }
 
-    let interactive = !config.nographic && !args.iter().any(|arg| arg == "--batch");
+    let interactive = !config.nographic && !parsed.flag("--batch");
     let max_steps = if interactive {
         u64::MAX
     } else {
-        crate::parse_opt(args, "--steps", 100_000_000)
+        parsed.num("--steps", 100_000_000)
     };
-    let timeline_output = crate::timeline::from_args(args);
+    let timeline_output = crate::timeline::from_args(parsed);
     crate::boot_riscv_linux(
         &manifest,
         Path::new("."),
-        args,
+        parsed,
         max_steps,
         interactive,
         diag,
@@ -777,6 +724,25 @@ mod tests {
         assert!(config.nographic);
         assert_eq!(config.dtb_out.as_deref(), Some("out.dtb"));
         assert_eq!(config.cpu_profile().unwrap(), "rhetsim-rv64-advanced");
+    }
+
+    #[test]
+    fn scalar_options_take_the_last_occurrence() {
+        let args = vec![
+            "rhetsim-cli".to_string(),
+            "-machine".to_string(),
+            "virt".to_string(),
+            "-m".to_string(),
+            "64M".to_string(),
+            "--memory=128M".to_string(),
+            "--firmware".to_string(),
+            "first.bin".to_string(),
+            "-bios".to_string(),
+            "second.bin".to_string(),
+        ];
+        let config = parse(&args).expect("parse");
+        assert_eq!(config.memory, 128 * 1024 * 1024);
+        assert_eq!(config.firmware.as_deref(), Some("second.bin"));
     }
 
     #[test]

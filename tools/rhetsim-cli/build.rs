@@ -1,9 +1,9 @@
 //! Generate the rhetsim-cli option table and help text from options.toml.
 //!
 //! options.toml is the single source of truth for option names, aliases,
-//! argument kinds, mode selection and help sections. The runtime keeps its
-//! typed parse calls in phase 1; this build script generates the OPTIONS
-//! table, the --help text, quick-mode detection and unknown-option checks.
+//! argument kinds, mode selection and help sections. This build script
+//! generates the OPTIONS table, the --help text, quick-mode detection,
+//! unknown-option checks and the alias map used by ParsedArgs.
 
 use std::collections::HashSet;
 use std::env;

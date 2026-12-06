@@ -1,9 +1,9 @@
 # rhetsim-cli option metadata (single source of truth).
 #
 # build.rs generates the OPTIONS table, the --help text, quick-mode flag
-# detection and unknown-option validation from this file. Options parsed by
-# the runtime keep their typed parse calls for now; only the metadata, help
-# and validation are generated in phase 1.
+# detection and unknown-option validation from this file. args::ParsedArgs
+# parses argv against the same table and canonicalizes aliases for the
+# runtime's typed accessors.
 
 [usage]
 lines = [
@@ -42,7 +42,7 @@ selects_quick = true
 
 [[option]]
 name = "--firmware"
-aliases = ["-firmware"]
+aliases = ["-firmware", "-bios", "--bios"]
 arg = "<path>"
 help = "Override firmware binary path"
 help_section = "Manifest options"
@@ -407,12 +407,6 @@ selects_quick = true
 name = "-smp"
 aliases = ["--smp"]
 arg = "<n>"
-selects_quick = true
-
-[[option]]
-name = "-bios"
-aliases = ["--bios"]
-arg = "<path>"
 selects_quick = true
 
 [[option]]

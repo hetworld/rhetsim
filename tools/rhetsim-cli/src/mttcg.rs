@@ -72,13 +72,14 @@ pub struct MttcgConfig {
 }
 
 impl MttcgConfig {
-    pub fn from_args(args: &[String]) -> Result<Self, String> {
-        let enabled = args.iter().any(|arg| arg == "--mttcg")
+    pub fn from_args(parsed: &crate::args::ParsedArgs) -> Result<Self, String> {
+        let enabled = parsed.flag("--mttcg")
             || env::var("RHETSIM_MTTCG")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
-        let mode_text = crate::parse_str_opt(args, "--mttcg-mode")
+        let mode_text = parsed
+            .str("--mttcg-mode")
             .or_else(|| env::var("RHETSIM_MTTCG_MODE").ok());
         let mode = match mode_text.as_deref() {
             None => None,
@@ -91,8 +92,10 @@ impl MttcgConfig {
             }
         };
 
-        let slice = match parse_slice(args)? {
-            Some(slice) => slice,
+        let slice = match parsed.str("--mttcg-slice") {
+            Some(value) => value
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --mttcg-slice '{value}'"))?,
             None => env::var("RHETSIM_MTTCG_SLICE")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -100,7 +103,8 @@ impl MttcgConfig {
         }
         .max(1);
 
-        let clock_text = crate::parse_str_opt(args, "--mttcg-clock")
+        let clock_text = parsed
+            .str("--mttcg-clock")
             .or_else(|| env::var("RHETSIM_MTTCG_CLOCK").ok());
         let clock = match clock_text.as_deref() {
             None | Some("div") => MttcgClock::Div,
@@ -128,16 +132,6 @@ impl MttcgConfig {
             None if cfg!(target_arch = "x86_64") && jit_enabled => MttcgMode::Fast,
             None => MttcgMode::Safe,
         }
-    }
-}
-
-fn parse_slice(args: &[String]) -> Result<Option<u64>, String> {
-    match args.windows(2).find(|w| w[0] == "--mttcg-slice") {
-        None => Ok(None),
-        Some(w) => w[1]
-            .parse::<u64>()
-            .map(Some)
-            .map_err(|_| format!("invalid --mttcg-slice '{}'", w[1])),
     }
 }
 

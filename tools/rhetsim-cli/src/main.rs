@@ -1,5 +1,6 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
+mod args;
 mod logging;
 mod mttcg;
 mod options_generated {
@@ -13,6 +14,7 @@ mod x86;
 #[cfg(target_arch = "x86_64")]
 mod x86_manifest;
 
+use args::ParsedArgs;
 use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::timing::FidelityLevel;
@@ -160,12 +162,15 @@ fn main() {
         std::process::exit(1);
     }
 
-    if let Err(error) = options_generated::validate_args(&args) {
-        eprintln!("rhetsim-cli: {error}");
-        std::process::exit(2);
-    }
+    let parsed = match ParsedArgs::parse(&args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("rhetsim-cli: {error}");
+            std::process::exit(2);
+        }
+    };
 
-    if args.iter().any(|a| a == "--list-units") {
+    if parsed.flag("--list-units") {
         let registry = component_registry();
         println!("Available unit kinds:");
         for kind in registry.known_kinds() {
@@ -190,13 +195,18 @@ fn main() {
             return;
         }
         flag if quick::is_quick_flag(flag) => {
-            quick::run(&args, &diag);
+            quick::run(&parsed, &diag);
             return;
         }
         _ => {}
     }
 
-    let manifest_path = Path::new(&args[1]);
+    let Some(manifest_path) = parsed.positionals().first() else {
+        eprintln!("rhetsim-cli: missing manifest path");
+        print_usage();
+        std::process::exit(1);
+    };
+    let manifest_path = Path::new(manifest_path);
     let manifest_dir = manifest_path.parent().unwrap_or(Path::new("."));
 
     let manifest = match rhetsim_manifest::loader::load_from_file(manifest_path) {
@@ -206,7 +216,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let checker_mode = match parse_str_opt(&args, "--checker") {
+    let checker_mode = match parsed.str("--checker") {
         Some(raw) => match parse_checker(&raw) {
             Some(mode) => mode,
             None => {
@@ -221,7 +231,7 @@ fn main() {
     };
 
     let mut manifest = manifest;
-    if let Some(raw) = parse_str_opt(&args, "--fidelity") {
+    if let Some(raw) = parsed.str("--fidelity") {
         let Some(request) = parse_fidelity(&raw) else {
             error!(
                 target: "cli",
@@ -240,7 +250,7 @@ fn main() {
     // The KPU has two implementations behind the same MMIO contract. A build
     // or instance can pin one in the manifest; the flag is the test/experiment
     // override and has the same rewrite semantics as --fidelity.
-    if let Some(model) = parse_str_opt(&args, "--k230-kpu-model") {
+    if let Some(model) = parsed.str("--k230-kpu-model") {
         if model != "functional" && model != "performance" {
             error!(
                 target: "cli",
@@ -260,7 +270,7 @@ fn main() {
 
     // The AI2D has the same two-implementation contract as the KPU; the flag
     // rewrites the unit config before the flat manifest is built.
-    if let Some(model) = parse_str_opt(&args, "--k230-ai2d-model") {
+    if let Some(model) = parsed.str("--k230-ai2d-model") {
         if model != "functional" && model != "performance" {
             error!(
                 target: "cli",
@@ -281,9 +291,7 @@ fn main() {
     // A layered machine resolves to the flat manifest the rest of the
     // simulator consumes. `--flatten` exposes that result for tooling and
     // for instances that stage a single flat file.
-    if args.iter().any(|arg| arg == "--flatten")
-        || args.iter().any(|arg| arg.starts_with("--manifest-out"))
-    {
+    if parsed.flag("--flatten") || parsed.flag("--manifest-out") {
         let text = match rhetsim_manifest::loader::to_toml(&manifest) {
             Ok(text) => text,
             Err(e) => {
@@ -291,7 +299,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        match parse_str_all(&args, "--manifest-out").into_iter().next() {
+        match parsed.str_all("--manifest-out").into_iter().next() {
             Some(path) => {
                 if let Err(e) = std::fs::write(&path, text) {
                     error!(target: "cli", "Error writing {path}: {e}");
@@ -307,20 +315,20 @@ fn main() {
     info!(target: "platform", "Units:    {}", manifest.units.len());
     info!(target: "platform", "Buses:    {}", manifest.buses.len());
 
-    let timeline_output = timeline::from_args(&args);
+    let timeline_output = timeline::from_args(&parsed);
 
-    let has_boot = manifest.boot.firmware.is_some() || parse_str_opt(&args, "--firmware").is_some();
+    let has_boot = manifest.boot.firmware.is_some() || parsed.str("--firmware").is_some();
     if has_boot {
-        let interactive = !args.iter().any(|a| a == "--batch");
+        let interactive = !parsed.flag("--batch");
         let max_steps = if interactive {
             u64::MAX
         } else {
-            parse_opt(&args, "--steps", 100_000_000u64)
+            parsed.num("--steps", 100_000_000u64)
         };
         boot_riscv_linux(
             &manifest,
             manifest_dir,
-            &args,
+            &parsed,
             max_steps,
             interactive,
             &diag,
@@ -334,8 +342,7 @@ fn main() {
     let bzimage_manifest = crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir);
     #[cfg(not(target_arch = "x86_64"))]
     let bzimage_manifest = false;
-    let run_time = parse_opt(
-        &args,
+    let run_time = parsed.num(
         "--time",
         if bzimage_manifest {
             10_000_000_000
@@ -343,8 +350,7 @@ fn main() {
             10_000
         },
     );
-    let quantum = parse_opt(
-        &args,
+    let quantum = parsed.num(
         "--quantum",
         if bzimage_manifest {
             100_000_000
@@ -353,7 +359,7 @@ fn main() {
         },
     );
 
-    let max_reboots = parse_opt(&args, "--max-reboots", 0);
+    let max_reboots = parsed.num("--max-reboots", 0);
     let mut reboots = 0u64;
     let mut sim_now = 0u64;
     loop {
@@ -780,8 +786,9 @@ fn manifest_virtio_blk_specs(manifest: &Manifest, manifest_dir: &Path) -> Vec<Vi
 }
 
 /// Collect virtio-mmio block devices from `--virtio-blk` flags.
-fn cli_virtio_blk_specs(args: &[String], manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
-    parse_str_all(args, "--virtio-blk")
+fn cli_virtio_blk_specs(parsed: &ParsedArgs, manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
+    parsed
+        .str_all("--virtio-blk")
         .iter()
         .enumerate()
         .map(|(index, disk)| VirtioBlkSpec {
@@ -802,28 +809,9 @@ fn resolve_disk(path: &str, manifest_dir: &Path) -> String {
     }
 }
 
-/// Parse a decimal or `0x`-prefixed address argument.
-fn parse_addr(args: &[String], flag: &str, default: u64) -> u64 {
-    let Some(value) = parse_str_opt(args, flag) else {
-        return default;
-    };
-    let parsed = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .or_else(|| value.parse().ok());
-    match parsed {
-        Some(addr) => addr,
-        None => {
-            error!(target: "boot", "invalid address '{value}' for {flag}");
-            std::process::exit(2);
-        }
-    }
-}
-
 /// Parse a `--memory` override for manifest-mode boots.
-fn memory_override_size(args: &[String]) -> Option<u64> {
-    let value = parse_str_opt(args, "--memory").or_else(|| parse_str_opt(args, "-m"))?;
+fn memory_override_size(parsed: &ParsedArgs) -> Option<u64> {
+    let value = parsed.str("-m")?;
     match quick::parse_size(&value) {
         Ok(size) if size > 0 => Some(size),
         _ => {
@@ -1196,16 +1184,16 @@ fn next_device_deadline(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>) -> Optio
 pub(crate) fn boot_riscv_linux(
     manifest: &Manifest,
     manifest_dir: &Path,
-    args: &[String],
+    parsed: &ParsedArgs,
     max_steps: u64,
     interactive: bool,
     diag: &logging::Options,
     timeline_output: Option<&timeline::TimelineOutput>,
 ) {
     let boot = &manifest.boot;
-    let mem_dumps = parse_mem_dumps(args);
-    let mem_bin_dumps = parse_mem_bin_dumps(args);
-    let mttcg = match mttcg::MttcgConfig::from_args(args) {
+    let mem_dumps = parse_mem_dumps(parsed);
+    let mem_bin_dumps = parse_mem_bin_dumps(parsed);
+    let mttcg = match mttcg::MttcgConfig::from_args(parsed) {
         Ok(config) => config,
         Err(err) => {
             error!(target: "boot", "{err}");
@@ -1213,10 +1201,10 @@ pub(crate) fn boot_riscv_linux(
         }
     };
 
-    let fw_path = resolve_path(args, "--firmware", boot.firmware.as_deref(), manifest_dir);
-    let kernel_path = resolve_path(args, "--kernel", boot.kernel.as_deref(), manifest_dir);
-    let initrd_path = resolve_opt_path(args, "--initrd", boot.initrd.as_deref(), manifest_dir);
-    let dtb_path = resolve_path(args, "--dtb", boot.dtb.as_deref(), manifest_dir);
+    let fw_path = resolve_path(parsed, "--firmware", boot.firmware.as_deref(), manifest_dir);
+    let kernel_path = resolve_path(parsed, "--kernel", boot.kernel.as_deref(), manifest_dir);
+    let initrd_path = resolve_opt_path(parsed, "--initrd", boot.initrd.as_deref(), manifest_dir);
+    let dtb_path = resolve_path(parsed, "--dtb", boot.dtb.as_deref(), manifest_dir);
 
     let fw_data = read_required(&fw_path, "firmware");
     let kernel_data = read_required(&kernel_path, "kernel");
@@ -1234,15 +1222,15 @@ pub(crate) fn boot_riscv_linux(
         .map(u64::from)
         .unwrap_or(TIMEBASE_HZ);
     let initrd_data = initrd_path.as_deref().map(|p| read_required(p, "initrd"));
-    let memory_size = memory_override_size(args);
+    let memory_size = memory_override_size(parsed);
     // Quick mode materializes `--virtio-blk` into manifest units; prefer the
     // manifest so a quick-mode boot does not attach every disk twice.
     let mut devices = manifest_virtio_blk_specs(manifest, manifest_dir);
     if devices.is_empty() {
-        devices = cli_virtio_blk_specs(args, manifest_dir);
+        devices = cli_virtio_blk_specs(parsed, manifest_dir);
     }
-    let net_backend = parse_str_opt(args, "--net-backend");
-    let net_kind = if args.iter().any(|a| a == "--virtio-net") {
+    let net_backend = parsed.str("--net-backend");
+    let net_kind = if parsed.flag("--virtio-net") {
         let spec = net_backend.as_deref().unwrap_or("user");
         match NetBackendKind::parse(spec) {
             Some(kind) => Some(kind),
@@ -1262,8 +1250,9 @@ pub(crate) fn boot_riscv_linux(
         }
         None
     };
-    let pci_net_kind = if args.iter().any(|a| a == "--pci-virtio-net") {
-        let spec = parse_str_opt(args, "--pci-net-backend")
+    let pci_net_kind = if parsed.flag("--pci-virtio-net") {
+        let spec = parsed
+            .str("--pci-net-backend")
             .or_else(|| net_backend.clone())
             .unwrap_or_else(|| "user".to_string());
         match NetBackendKind::parse(&spec) {
@@ -1278,7 +1267,7 @@ pub(crate) fn boot_riscv_linux(
             }
         }
     } else {
-        if parse_str_opt(args, "--pci-net-backend").is_some() {
+        if parsed.str("--pci-net-backend").is_some() {
             error!(target: "boot", "--pci-net-backend requires --pci-virtio-net");
             std::process::exit(2);
         }
@@ -1286,7 +1275,7 @@ pub(crate) fn boot_riscv_linux(
     };
     // Block disks first, then the NIC; each function gets its own root port.
     let mut pci_devices: Vec<PciDeviceSpec> = Vec::new();
-    for disk in parse_str_all(args, "--pci-virtio-blk") {
+    for disk in parsed.str_all("--pci-virtio-blk") {
         pci_devices.push(PciDeviceSpec::Blk {
             disk: resolve_disk(&disk, manifest_dir),
         });
@@ -1306,8 +1295,9 @@ pub(crate) fn boot_riscv_linux(
         net_base = net_base.max(device.base + device.size);
         net_irq = net_irq.max(device.irq + 1);
     }
-    let bootargs = parse_str_opt(args, "--append")
-        .or_else(|| parse_str_opt(args, "-append"))
+    let bootargs = parsed
+        .str("--append")
+        .or_else(|| parsed.str("-append"))
         .or_else(|| boot.append.clone());
 
     let dram_desc = manifest
@@ -1350,7 +1340,7 @@ pub(crate) fn boot_riscv_linux(
         if dtb_harts < num_harts {
             // A big-core firmware boots its own hart(s) with an embedded FDT;
             // the little-core DTB then describes only the Linux CPUs.
-            if parse_str_opt(args, "--big-core-firmware").is_some() {
+            if parsed.str("--big-core-firmware").is_some() {
                 info!(
                     target: "boot",
                     "DTB describes {dtb_harts} CPUs; the other {} hart(s) run --big-core-firmware",
@@ -1395,7 +1385,7 @@ pub(crate) fn boot_riscv_linux(
     // Optional big-core firmware: the extra harts boot their own image (K230:
     // big-core OpenSBI with an RT-Smart payload) instead of the little-core
     // OpenSBI payload. The big-core image uses its embedded FW_FDT.
-    let big_core_fw_path = parse_str_opt(args, "--big-core-firmware");
+    let big_core_fw_path = parsed.str("--big-core-firmware");
     // The K230's two core subsystems have separate hart-id namespaces: each
     // sees local hart 0 and its own M/S CLINT/PLIC view. That arrangement only
     // holds when the extra hart runs its own firmware; a standard multi-hart
@@ -1403,7 +1393,7 @@ pub(crate) fn boot_riscv_linux(
     let local_core_view = big_core_fw_path.is_some()
         && (cfg_bool(&clint_desc.config, "local_core_view", false)
             || cfg_bool(&plic_desc.config, "local_core_view", false));
-    let big_core_addr = parse_addr_opt(args, "--big-core-addr", 0x0020_0000u64);
+    let big_core_addr = parsed.addr("--big-core-addr", 0x0020_0000u64);
     let big_core_data = big_core_fw_path
         .as_deref()
         .map(|path| match std::fs::read(path) {
@@ -1415,20 +1405,26 @@ pub(crate) fn boot_riscv_linux(
         });
     // Optional media-chain stop hook: stop after N VSE frames once the model
     // has run, so the media test does not need the full loop budget.
-    let media_frame_limit =
-        parse_str_opt(args, "--k230-media-frames").and_then(|value| value.parse::<u64>().ok());
-    let media_job_target =
-        parse_str_opt(args, "--k230-media-jobs").and_then(|value| value.parse::<u64>().ok());
-    let k230_perf_report = parse_str_opt(args, "--k230-perf-report");
-    let k230_perf_label =
-        parse_str_opt(args, "--k230-perf-label").unwrap_or_else(|| "k230".to_string());
-    let k230_ai2d_perf_report = parse_str_opt(args, "--k230-ai2d-perf-report");
-    let k230_ai2d_perf_label =
-        parse_str_opt(args, "--k230-ai2d-perf-label").unwrap_or_else(|| "k230-ai2d".to_string());
-    let k230_pipeline_perf_report = parse_str_opt(args, "--k230-pipeline-perf-report");
-    let k230_pipeline_perf_label = parse_str_opt(args, "--k230-pipeline-perf-label")
+    let media_frame_limit = parsed
+        .str("--k230-media-frames")
+        .and_then(|value| value.parse::<u64>().ok());
+    let media_job_target = parsed
+        .str("--k230-media-jobs")
+        .and_then(|value| value.parse::<u64>().ok());
+    let k230_perf_report = parsed.str("--k230-perf-report");
+    let k230_perf_label = parsed
+        .str("--k230-perf-label")
+        .unwrap_or_else(|| "k230".to_string());
+    let k230_ai2d_perf_report = parsed.str("--k230-ai2d-perf-report");
+    let k230_ai2d_perf_label = parsed
+        .str("--k230-ai2d-perf-label")
+        .unwrap_or_else(|| "k230-ai2d".to_string());
+    let k230_pipeline_perf_report = parsed.str("--k230-pipeline-perf-report");
+    let k230_pipeline_perf_label = parsed
+        .str("--k230-pipeline-perf-label")
         .unwrap_or_else(|| "k230-pipeline".to_string());
-    let k230_pipeline_frames = parse_str_opt(args, "--k230-pipeline-frames")
+    let k230_pipeline_frames = parsed
+        .str("--k230-pipeline-frames")
         .map(|value| {
             value.parse::<u64>().unwrap_or_else(|_| {
                 error!(
@@ -1443,8 +1439,8 @@ pub(crate) fn boot_riscv_linux(
         error!(target: "boot", "--k230-pipeline-frames must be positive");
         std::process::exit(1);
     }
-    let k230_ai_stop_at_done = args.iter().any(|arg| arg == "--k230-ai-stop-at-done");
-    if k230_ai_stop_at_done && parse_str_opt(args, "--aux-uart-log").is_none() {
+    let k230_ai_stop_at_done = parsed.flag("--k230-ai-stop-at-done");
+    if k230_ai_stop_at_done && parsed.str("--aux-uart-log").is_none() {
         error!(target: "boot", "--k230-ai-stop-at-done requires --aux-uart-log");
         std::process::exit(1);
     }
@@ -1454,18 +1450,15 @@ pub(crate) fn boot_riscv_linux(
     }
 
     let fw_addr = boot.firmware_addr.unwrap_or(dram_base);
-    let kernel_addr = parse_addr(
-        args,
+    let kernel_addr = parsed.addr_checked(
         "--kernel-addr",
         boot.kernel_addr.unwrap_or(dram_base + 0x0020_0000),
     );
-    let dtb_addr = parse_addr(
-        args,
+    let dtb_addr = parsed.addr_checked(
         "--dtb-addr",
         boot.dtb_addr.unwrap_or(dram_base + 0x0200_0000),
     );
-    let initrd_addr = parse_addr(
-        args,
+    let initrd_addr = parsed.addr_checked(
         "--initrd-addr",
         boot.initrd_addr.unwrap_or(dram_base + 0x0300_0000),
     );
@@ -1549,20 +1542,20 @@ pub(crate) fn boot_riscv_linux(
         );
     }
 
-    let max_reboots = parse_opt(args, "--max-reboots", 0);
+    let max_reboots = parsed.num("--max-reboots", 0);
 
     // MTTCG policy is static across reboots; the per-boot mode is recomputed
     // once the DRAM buffer exists.
     let jit_disabled = diag.trace_enabled(TraceCategory::Exec)
         || diag.trace_enabled(TraceCategory::Cpu)
-        || args.iter().any(|a| a == "--no-jit");
+        || parsed.flag("--no-jit");
     let mttcg_active = mttcg.enabled
         && num_harts > 1
-        && parse_str_opt(args, "--aux-uart-log").is_none()
-        && parse_str_opt(args, "--uart-input").is_none()
-        && parse_str_opt(args, "--aux-uart-input").is_none()
-        && parse_str_all(args, "--uart-input-at").is_empty()
-        && parse_str_all(args, "--aux-uart-input-at").is_empty()
+        && parsed.str("--aux-uart-log").is_none()
+        && parsed.str("--uart-input").is_none()
+        && parsed.str("--aux-uart-input").is_none()
+        && parsed.str_all("--uart-input-at").is_empty()
+        && parsed.str_all("--aux-uart-input-at").is_empty()
         && !diag.trace_enabled(TraceCategory::Exec)
         && !diag.trace_enabled(TraceCategory::Cpu);
     if mttcg.enabled && !mttcg_active {
@@ -1586,7 +1579,7 @@ pub(crate) fn boot_riscv_linux(
     // Guest console: a data path, separate from simulator logs. In batch mode
     // stream UART bytes as they are produced (stdout or --uart-log file);
     // interactive mode writes them straight to the terminal from the device.
-    let uart_log_path = parse_str_opt(args, "--uart-log");
+    let uart_log_path = parsed.str("--uart-log");
     let mut console_out: Option<Box<dyn IoWrite>> = if interactive {
         None
     } else if let Some(path) = uart_log_path.as_deref() {
@@ -1603,8 +1596,10 @@ pub(crate) fn boot_riscv_linux(
 
     // Optional second UART (the K230 big-core console lives on uart3). Its
     // output is drained to a separate file; the console path owns uart0.
-    let aux_uart_id = parse_str_opt(args, "--aux-uart").unwrap_or_else(|| "uart3".to_string());
-    let aux_uart_log_path = parse_str_opt(args, "--aux-uart-log");
+    let aux_uart_id = parsed
+        .str("--aux-uart")
+        .unwrap_or_else(|| "uart3".to_string());
+    let aux_uart_log_path = parsed.str("--aux-uart-log");
     let mut aux_console_out: Option<Box<dyn IoWrite>> = match aux_uart_log_path.as_deref() {
         Some(path) => match std::fs::File::create(path) {
             Ok(file) => Some(Box::new(file)),
@@ -1626,17 +1621,19 @@ pub(crate) fn boot_riscv_linux(
             std::process::exit(1);
         }
     };
-    let uart_input = parse_str_opt(args, "--uart-input").map(|path| read_input(&path));
-    let aux_uart_input = parse_str_opt(args, "--aux-uart-input").map(|path| read_input(&path));
-    let uart_input_at =
-        parse_opt(args, "--uart-input-delay-ms", 0).saturating_mul(timebase_hz / 1000);
-    let aux_input_at =
-        parse_opt(args, "--aux-uart-input-delay-ms", 0).saturating_mul(timebase_hz / 1000);
+    let uart_input = parsed.str("--uart-input").map(|path| read_input(&path));
+    let aux_uart_input = parsed.str("--aux-uart-input").map(|path| read_input(&path));
+    let uart_input_at = parsed
+        .num("--uart-input-delay-ms", 0)
+        .saturating_mul(timebase_hz / 1000);
+    let aux_input_at = parsed
+        .num("--aux-uart-input-delay-ms", 0)
+        .saturating_mul(timebase_hz / 1000);
     // Extra timed chunks: a login prompt flushes pending console input when it
     // hands the tty to the shell, so login and commands must arrive separately.
-    let timed_uart_inputs = parse_timed_uart_inputs(args, "--uart-input-at", timebase_hz);
-    let timed_aux_inputs = parse_timed_uart_inputs(args, "--aux-uart-input-at", timebase_hz);
-    let dump_at_ticks = parse_str_opt(args, "--dump-mem-at-ms").map(|value| {
+    let timed_uart_inputs = parse_timed_uart_inputs(parsed, "--uart-input-at", timebase_hz);
+    let timed_aux_inputs = parse_timed_uart_inputs(parsed, "--aux-uart-input-at", timebase_hz);
+    let dump_at_ticks = parsed.str("--dump-mem-at-ms").map(|value| {
         let millis: u64 = value.trim().parse().unwrap_or_else(|_| {
             error!(target: "boot", "invalid --dump-mem-at-ms '{value}'");
             std::process::exit(2);
@@ -1826,7 +1823,7 @@ pub(crate) fn boot_riscv_linux(
             let sd_base = find_target_base(manifest, &desc.id).unwrap_or(0x9158_0000);
             let sd_irq = find_irq_number(manifest, &desc.id).unwrap_or(142);
             let disk: Option<Box<dyn rhetsim_disk_image::BlockDevice>> =
-                match parse_str_opt(args, "--sd-image") {
+                match parsed.str("--sd-image") {
                     Some(path) => match std::fs::read(&path) {
                         Ok(data) => Some(Box::new(rhetsim_disk_image::MemoryDisk::new(data))),
                         Err(error) => {
@@ -2551,7 +2548,7 @@ pub(crate) fn boot_riscv_linux(
                 cpu.set_jit_enabled(false);
             }
         }
-        if args.iter().any(|a| a == "--no-jit") {
+        if parsed.flag("--no-jit") {
             info!(target: "boot", "JIT disabled by --no-jit");
             for cpu in &mut cpus {
                 cpu.set_jit_enabled(false);
@@ -3344,24 +3341,24 @@ pub(crate) fn boot_riscv_linux(
 }
 
 fn resolve_opt_path(
-    args: &[String],
+    parsed: &ParsedArgs,
     flag: &str,
     manifest_val: Option<&str>,
     manifest_dir: &Path,
 ) -> Option<String> {
-    if let Some(cli_val) = parse_str_opt(args, flag) {
+    if let Some(cli_val) = parsed.str(flag) {
         return Some(cli_val);
     }
     manifest_val.map(|name| manifest_dir.join(name).to_string_lossy().into_owned())
 }
 
 fn resolve_path(
-    args: &[String],
+    parsed: &ParsedArgs,
     flag: &str,
     manifest_val: Option<&str>,
     manifest_dir: &Path,
 ) -> String {
-    if let Some(cli_val) = parse_str_opt(args, flag) {
+    if let Some(cli_val) = parsed.str(flag) {
         return cli_val;
     }
     let name = manifest_val.unwrap_or_else(|| {
@@ -3446,45 +3443,13 @@ fn find_unit_config_u64(manifest: &Manifest, unit_id: &str, key: &str, default: 
         .unwrap_or(default)
 }
 
-fn parse_str_opt(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
-}
-
-/// Collect every occurrence of `flag`, accepting both `--flag value` and
-/// `--flag=value` forms.
-pub(crate) fn parse_str_all(args: &[String], flag: &str) -> Vec<String> {
-    let prefix = format!("{flag}=");
-    let mut values = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == flag {
-            if let Some(value) = args.get(index + 1) {
-                values.push(value.clone());
-                index += 2;
-                continue;
-            }
-        } else if let Some(value) = arg.strip_prefix(&prefix) {
-            values.push(value.to_string());
-        }
-        index += 1;
-    }
-    values
-}
-
 // ── Generic scheduler path ────────────────────────────────────
-
-pub(crate) fn parse_opt(args: &[String], flag: &str, default: u64) -> u64 {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .and_then(|w| w[1].parse().ok())
-        .unwrap_or(default)
-}
 
 /// Parse repeatable `--dump-mem ADDR:LEN` options; values are hexadecimal and
 /// may carry a `0x` prefix.
-fn parse_mem_dumps(args: &[String]) -> Vec<(u64, usize)> {
-    parse_str_all(args, "--dump-mem")
+fn parse_mem_dumps(parsed: &ParsedArgs) -> Vec<(u64, usize)> {
+    parsed
+        .str_all("--dump-mem")
         .iter()
         .map(|spec| parse_mem_dump_spec(spec))
         .collect()
@@ -3492,8 +3457,9 @@ fn parse_mem_dumps(args: &[String]) -> Vec<(u64, usize)> {
 
 /// Parse repeatable `--dump-mem-bin ADDR:LEN:PATH` options; the path names a
 /// file that receives the raw guest DRAM bytes at exit.
-fn parse_mem_bin_dumps(args: &[String]) -> Vec<(u64, usize, String)> {
-    parse_str_all(args, "--dump-mem-bin")
+fn parse_mem_bin_dumps(parsed: &ParsedArgs) -> Vec<(u64, usize, String)> {
+    parsed
+        .str_all("--dump-mem-bin")
         .into_iter()
         .map(|spec| {
             let mut parts = spec.splitn(3, ':');
@@ -3510,8 +3476,13 @@ fn parse_mem_bin_dumps(args: &[String]) -> Vec<(u64, usize, String)> {
 
 /// Parse repeatable `--uart-input-at MS:PATH` chunks; `MS` is guest time in
 /// milliseconds.
-fn parse_timed_uart_inputs(args: &[String], flag: &str, timebase_hz: u64) -> Vec<(u64, Vec<u8>)> {
-    parse_str_all(args, flag)
+fn parse_timed_uart_inputs(
+    parsed: &ParsedArgs,
+    flag: &str,
+    timebase_hz: u64,
+) -> Vec<(u64, Vec<u8>)> {
+    parsed
+        .str_all(flag)
         .into_iter()
         .map(|spec| {
             let Some((delay, path)) = spec.split_once(':') else {
@@ -3610,23 +3581,6 @@ fn dump_guest_memory_bin(
             Err(err) => warn!(target: "boot", "writing binary dump '{path}' failed: {err}"),
         }
     }
-}
-
-/// Parse an address option, accepting decimal or 0x-prefixed hexadecimal.
-fn parse_addr_opt(args: &[String], flag: &str, default: u64) -> u64 {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .and_then(|w| {
-            let value = w[1].trim();
-            match value
-                .strip_prefix("0x")
-                .or_else(|| value.strip_prefix("0X"))
-            {
-                Some(hex) => u64::from_str_radix(hex, 16).ok(),
-                None => value.parse().ok(),
-            }
-        })
-        .unwrap_or(default)
 }
 
 /// 组件注册表：CLI 是组合根，把具体组件接入通用 Realizer。
@@ -4325,5 +4279,73 @@ mod options_tests {
                 "{flag} should not select quick mode"
             );
         }
+    }
+
+    #[test]
+    fn parsed_args_use_first_occurrence_and_aliases() {
+        let parsed = super::args::ParsedArgs::parse(&args(&[
+            "rhetsim-cli",
+            "manifest.toml",
+            "--kernel",
+            "first",
+            "-kernel",
+            "second",
+            "--no-jit",
+        ]))
+        .expect("parse");
+        assert_eq!(parsed.str("--kernel").as_deref(), Some("first"));
+        assert!(parsed.flag("--no-jit"));
+        assert_eq!(
+            parsed.positionals().first().map(String::as_str),
+            Some("manifest.toml")
+        );
+    }
+
+    #[test]
+    fn parsed_args_support_inline_and_repeatable_values() {
+        let parsed = super::args::ParsedArgs::parse(&args(&[
+            "rhetsim-cli",
+            "--manifest-out=a.toml",
+            "--manifest-out",
+            "b.toml",
+            "--virtio-blk",
+            "disk.raw",
+        ]))
+        .expect("parse");
+        assert_eq!(parsed.str_all("--manifest-out"), vec!["a.toml", "b.toml"]);
+        assert_eq!(parsed.str("--manifest-out").as_deref(), Some("a.toml"));
+        assert_eq!(parsed.str_last("--manifest-out").as_deref(), Some("b.toml"));
+        assert_eq!(parsed.str_all("--virtio-blk"), vec!["disk.raw"]);
+    }
+
+    #[test]
+    fn parsed_args_parse_numbers_and_addresses() {
+        let parsed = super::args::ParsedArgs::parse(&args(&[
+            "rhetsim-cli",
+            "--steps=5",
+            "--big-core-addr",
+            "0x200000",
+            "--kernel-addr",
+            "4096",
+        ]))
+        .expect("parse");
+        assert_eq!(parsed.num("--steps", 1), 5);
+        assert_eq!(parsed.num("--time", 10), 10);
+        assert_eq!(parsed.addr("--big-core-addr", 0), 0x20_0000);
+        assert_eq!(parsed.addr_checked("--kernel-addr", 0), 4096);
+        assert_eq!(parsed.addr_checked("--dtb-addr", 7), 7);
+    }
+
+    #[test]
+    fn parsed_args_reject_unknown_missing_and_flag_values() {
+        let error = super::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--bogus"]))
+            .expect_err("unknown option accepted");
+        assert!(error.contains("--bogus"), "{error}");
+        let error = super::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--kernel"]))
+            .expect_err("missing value accepted");
+        assert!(error.contains("--kernel"), "{error}");
+        let error = super::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--no-jit=true"]))
+            .expect_err("flag value accepted");
+        assert!(error.contains("--no-jit"), "{error}");
     }
 }

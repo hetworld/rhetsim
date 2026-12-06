@@ -26,9 +26,9 @@ pub(crate) fn active() -> Option<TimelineHandle> {
 }
 
 /// Build a timeline when `--timeline <path>` is given.
-pub(crate) fn from_args(args: &[String]) -> Option<TimelineOutput> {
-    let path = crate::parse_str_opt(args, "--timeline")?;
-    let seed = crate::parse_opt(args, "--seed", 0);
+pub(crate) fn from_args(parsed: &crate::args::ParsedArgs) -> Option<TimelineOutput> {
+    let path = parsed.str("--timeline")?;
+    let seed = parsed.num("--seed", 0);
     let handle = Timeline::handle(seed);
     let _ = ACTIVE.set(Arc::clone(&handle));
     Some(TimelineOutput {

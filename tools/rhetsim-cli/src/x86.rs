@@ -6,6 +6,7 @@
 //! starts them in 32-bit protected mode with flat segments. bzImages use the
 //! Linux 32-bit boot protocol and get an in-kernel irqchip + PIT.
 
+use crate::args::ParsedArgs;
 use crate::quick::QuickConfig;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
 use rhetsim_cpu_x86::{ConsoleFilter, CpuMode, InnerOsBundle, KvmCpu, NetBackendKind, COM1_PORT};
@@ -21,8 +22,8 @@ pub(crate) const DEFAULT_BZIMAGE_CMDLINE: &str =
 pub(crate) const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
 pub(crate) const DEBUG_EXIT_PORT: u16 = 0xf4;
 
-pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
-    let timeline_output = crate::timeline::from_args(args);
+pub(crate) fn run(config: &QuickConfig, parsed: &ParsedArgs) -> Result<(), String> {
+    let timeline_output = crate::timeline::from_args(parsed);
     if let Some(output) = &timeline_output {
         crate::timeline::record(
             Some(output),
@@ -36,7 +37,7 @@ pub(crate) fn run(config: &QuickConfig, args: &[String]) -> Result<(), String> {
         );
     }
     let bridge = rhetsim_core::time::HostTimeBridge::new(0);
-    let result = run_inner(config, args);
+    let result = run_inner(config, parsed);
     if let Some(output) = &timeline_output {
         let (host_ns, sim_ns) = bridge.observe();
         if let Ok(mut timeline) = output.handle.lock() {
@@ -63,7 +64,7 @@ pub(crate) fn attach_timeline(cpu: &mut KvmCpu) {
     }
 }
 
-fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
+fn run_inner(config: &QuickConfig, parsed: &ParsedArgs) -> Result<(), String> {
     if config.print_manifest || config.print_dtb || config.dtb_out.is_some() {
         return Err("x86-kvm mode does not generate manifests or DTBs".to_string());
     }
@@ -80,9 +81,7 @@ fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
         info!(target: "x86-kvm", "ignoring -cpu {cpu}; KVM exposes the host CPU");
     }
 
-    let smp_given = args.iter().any(|arg| {
-        arg == "-smp" || arg == "--smp" || arg.starts_with("-smp=") || arg.starts_with("--smp=")
-    });
+    let smp_given = parsed.flag("-smp");
     let harts = if smp_given { config.smp } else { 1 };
 
     let kernel = config
@@ -96,9 +95,7 @@ fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
         return Err("/dev/kvm is not available".to_string());
     }
 
-    let memory_given = args.iter().any(|arg| {
-        arg == "-m" || arg == "--memory" || arg.starts_with("-m=") || arg.starts_with("--memory=")
-    });
+    let memory_given = parsed.flag("-m");
     let memory_u64 = if BzImage::is_bzimage(&payload) && !memory_given {
         DEFAULT_BZIMAGE_MEMORY
     } else {
@@ -108,7 +105,7 @@ fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
         .map_err(|_| format!("guest memory size {memory_u64} does not fit host usize"))?;
 
     if BzImage::is_bzimage(&payload) {
-        return run_bzimage(config, args, &payload, memory, harts);
+        return run_bzimage(config, parsed, &payload, memory, harts);
     }
 
     if config.initrd.is_some() {
@@ -146,11 +143,11 @@ fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
         info!(target: "x86-kvm", "ignoring -append for a flat payload: {append}");
     }
 
-    let mode = parse_mode(args)?;
-    let load_addr = parse_addr(args, "--load-addr", 0x1000)?;
-    let entry = parse_addr(args, "--entry", load_addr)?;
-    let stack = parse_addr(args, "--stack", 0x8000)?;
-    let max_exits = crate::parse_opt(args, "--max-exits", 1_000_000);
+    let mode = parse_mode(parsed)?;
+    let load_addr = parse_addr(parsed, "--load-addr", 0x1000)?;
+    let entry = parse_addr(parsed, "--entry", load_addr)?;
+    let stack = parse_addr(parsed, "--stack", 0x8000)?;
+    let max_exits = parsed.num("--max-exits", 1_000_000);
 
     let load_end = load_addr
         .checked_add(payload.len() as u64)
@@ -235,7 +232,7 @@ fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
     );
     let exits = cpu.run().map_err(|error| error.to_string())?;
     let output = cpu.output();
-    write_output(args, &output)?;
+    write_output(parsed, &output)?;
 
     info!(
         target: "x86-kvm",
@@ -248,16 +245,13 @@ fn run_inner(config: &QuickConfig, args: &[String]) -> Result<(), String> {
 
 fn run_bzimage(
     config: &QuickConfig,
-    args: &[String],
+    parsed: &ParsedArgs,
     payload: &[u8],
     memory: usize,
     cpu_count: usize,
 ) -> Result<(), String> {
     for flag in ["--mode", "--load-addr", "--entry", "--stack"] {
-        if args
-            .iter()
-            .any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
-        {
+        if parsed.flag(flag) {
             return Err(format!("{flag} is not applicable to bzImage boot"));
         }
     }
@@ -272,9 +266,9 @@ fn run_bzimage(
         .append
         .clone()
         .unwrap_or_else(|| DEFAULT_BZIMAGE_CMDLINE.to_string());
-    let max_reboots = crate::parse_opt(args, "--max-reboots", 0);
+    let max_reboots = parsed.num("--max-reboots", 0);
     let virtio_vdpa = config.riscv_soc_vdpa;
-    if virtio_vdpa && !args.iter().any(|arg| arg == "--riscv-soc") {
+    if virtio_vdpa && !parsed.flag("--riscv-soc") {
         return Err("--riscv-soc-vdpa requires --riscv-soc".to_string());
     }
     if virtio_vdpa && config.inner_os.is_none() {
@@ -283,7 +277,7 @@ fn run_bzimage(
     let virtio_inner = config.riscv_soc_virtio_inner || virtio_vdpa;
     let virtio_blk = config.riscv_soc_virtio_blk || virtio_inner;
     let virtio_iommu = config.riscv_soc_iommu || virtio_vdpa;
-    if virtio_blk && !args.iter().any(|arg| arg == "--riscv-soc") {
+    if virtio_blk && !parsed.flag("--riscv-soc") {
         return Err("--riscv-soc-virtio-blk requires --riscv-soc".to_string());
     }
     if virtio_inner && config.inner_os.is_none() {
@@ -297,7 +291,7 @@ fn run_bzimage(
     }
     let inner_os = match config.inner_os.as_deref() {
         Some(dir) => {
-            if !args.iter().any(|arg| arg == "--riscv-soc") {
+            if !parsed.flag("--riscv-soc") {
                 return Err("--inner-os requires --riscv-soc".to_string());
             }
             Some(Arc::new(
@@ -318,7 +312,7 @@ fn run_bzimage(
     }
 
     // Keep one stdin reader across guest reboots; only the vCPU kicker changes.
-    let (console_input, _stdin_thread) = if args.iter().any(|arg| arg == "--virtio-console") {
+    let (console_input, _stdin_thread) = if parsed.flag("--virtio-console") {
         let input = Arc::new(ConsoleInput::new());
         let thread = spawn_stdin(Arc::clone(&input));
         (Some(input), Some(thread))
@@ -326,7 +320,7 @@ fn run_bzimage(
         (None, None)
     };
 
-    let mut sink: Box<dyn IoWrite> = match crate::parse_str_opt(args, "--uart-log") {
+    let mut sink: Box<dyn IoWrite> = match parsed.str("--uart-log") {
         Some(path) => Box::new(
             std::fs::File::create(&path)
                 .map_err(|error| format!("create UART log '{path}': {error}"))?,
@@ -342,7 +336,7 @@ fn run_bzimage(
             cpu_count,
             initrd.as_deref(),
             &cmdline,
-            args,
+            parsed,
             console_input.as_ref(),
             inner_os.as_ref(),
             inner_uart_log.as_deref(),
@@ -350,8 +344,8 @@ fn run_bzimage(
             virtio_inner,
             virtio_iommu,
         )?;
-        let reset = if cpu_count > 1 || crate::parse_str_opt(args, "--boot-timeout").is_some() {
-            stream_output_smp(&mut cpu, args, sink.as_mut())?
+        let reset = if cpu_count > 1 || parsed.str("--boot-timeout").is_some() {
+            stream_output_smp(&mut cpu, parsed, sink.as_mut())?
         } else {
             stream_output(&mut cpu, sink.as_mut())?
         };
@@ -379,7 +373,7 @@ fn build_bzimage_cpu(
     cpu_count: usize,
     initrd: Option<&[u8]>,
     cmdline: &str,
-    args: &[String],
+    parsed: &ParsedArgs,
     console_input: Option<&Arc<ConsoleInput>>,
     inner_os: Option<&Arc<InnerOsBundle>>,
     inner_uart_log: Option<&std::path::Path>,
@@ -395,7 +389,7 @@ fn build_bzimage_cpu(
     }
     .map_err(|error| error.to_string())?;
     attach_timeline(&mut cpu);
-    cpu.set_max_exits(crate::parse_opt(args, "--max-exits", 0));
+    cpu.set_max_exits(parsed.num("--max-exits", 0));
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
     let viot_iommu_bdf = if virtio_iommu {
         Some(
@@ -418,11 +412,11 @@ fn build_bzimage_cpu(
         )
         .map_err(|error| error.to_string())?;
 
-    for path in crate::parse_str_all(args, "--virtio-blk") {
+    for path in parsed.str_all("--virtio-blk") {
         cpu.add_virtio_blk_file(std::path::Path::new(&path))
             .map_err(|error| format!("virtio-blk image '{path}': {error}"))?;
     }
-    if args.iter().any(|arg| arg == "--virtio-console") {
+    if parsed.flag("--virtio-console") {
         match console_input {
             Some(input) => cpu
                 .add_virtio_console_with_input(Arc::clone(input))
@@ -432,11 +426,11 @@ fn build_bzimage_cpu(
                 .map_err(|error| error.to_string())?,
         }
     }
-    if args.iter().any(|arg| arg == "--virtio-rng") {
+    if parsed.flag("--virtio-rng") {
         cpu.add_virtio_rng().map_err(|error| error.to_string())?;
     }
-    let net_backend = crate::parse_str_opt(args, "--net-backend");
-    if args.iter().any(|arg| arg == "--virtio-net") {
+    let net_backend = parsed.str("--net-backend");
+    if parsed.flag("--virtio-net") {
         let kind = match net_backend.as_deref() {
             None => NetBackendKind::Null,
             Some(value) => NetBackendKind::parse(value).ok_or_else(|| {
@@ -451,14 +445,14 @@ fn build_bzimage_cpu(
     } else if net_backend.is_some() {
         return Err("--net-backend requires --virtio-net".to_string());
     }
-    if let Some(path) = crate::parse_str_opt(args, "--inner-uart-input") {
+    if let Some(path) = parsed.str("--inner-uart-input") {
         cpu.set_riscv_inner_uart_input(Some(PathBuf::from(path)));
     }
-    let firmware_flag = crate::parse_str_opt(args, "--riscv-soc-firmware");
-    if firmware_flag.is_some() && !args.iter().any(|arg| arg == "--riscv-soc") {
+    let firmware_flag = parsed.str("--riscv-soc-firmware");
+    if firmware_flag.is_some() && !parsed.flag("--riscv-soc") {
         return Err("--riscv-soc-firmware requires --riscv-soc".to_string());
     }
-    if args.iter().any(|arg| arg == "--riscv-soc") {
+    if parsed.flag("--riscv-soc") {
         let firmware_path =
             firmware_flag.or_else(|| std::env::var("RHETSIM_RISCV_SOC_FIRMWARE").ok());
         if let Some(path) = firmware_path {
@@ -541,10 +535,10 @@ fn stream_output(cpu: &mut KvmCpu, sink: &mut dyn IoWrite) -> Result<bool, Strin
 /// the guest asked for a reset (reboot).
 fn stream_output_smp(
     cpu: &mut KvmCpu,
-    args: &[String],
+    parsed: &ParsedArgs,
     sink: &mut dyn IoWrite,
 ) -> Result<bool, String> {
-    let seconds = crate::parse_opt(args, "--boot-timeout", 120).max(1);
+    let seconds = parsed.num("--boot-timeout", 120).max(1);
     let mut write_error = None;
     let mut filter = ConsoleFilter::new();
     let result = cpu.run_smp(Duration::from_secs(seconds), &mut |chunk| {
@@ -570,10 +564,10 @@ fn stream_output_smp(
     Ok(cpu.reset_requested())
 }
 
-fn write_output(args: &[String], output: &[u8]) -> Result<(), String> {
+fn write_output(parsed: &ParsedArgs, output: &[u8]) -> Result<(), String> {
     let mut filter = ConsoleFilter::new();
     let filtered = filter.filter(output);
-    if let Some(path) = crate::parse_str_opt(args, "--uart-log") {
+    if let Some(path) = parsed.str("--uart-log") {
         std::fs::write(&path, &filtered)
             .map_err(|error| format!("write UART log '{path}': {error}"))?;
     } else {
@@ -588,18 +582,12 @@ fn write_output(args: &[String], output: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_mode(args: &[String]) -> Result<CpuMode, String> {
-    let value = if let Some(value) = args.iter().find_map(|arg| arg.strip_prefix("--mode=")) {
-        value
-    } else if let Some(position) = args.iter().position(|arg| arg == "--mode") {
-        args.get(position + 1)
-            .map(String::as_str)
-            .ok_or_else(|| "--mode requires a value".to_string())?
-    } else {
+fn parse_mode(parsed: &ParsedArgs) -> Result<CpuMode, String> {
+    let Some(value) = parsed.str("--mode") else {
         return Ok(CpuMode::Real16);
     };
 
-    match value {
+    match value.as_str() {
         "real16" | "real" => Ok(CpuMode::Real16),
         "protected32" | "prot32" | "p32" => Ok(CpuMode::Protected32),
         "long64" | "long" | "lm64" => Ok(CpuMode::Long64),
@@ -609,15 +597,8 @@ fn parse_mode(args: &[String]) -> Result<CpuMode, String> {
     }
 }
 
-fn parse_addr(args: &[String], flag: &str, default: u64) -> Result<u64, String> {
-    let prefix = format!("{flag}=");
-    let value = if let Some(value) = args.iter().find_map(|arg| arg.strip_prefix(&prefix)) {
-        value
-    } else if let Some(position) = args.iter().position(|arg| arg == flag) {
-        args.get(position + 1)
-            .map(String::as_str)
-            .ok_or_else(|| format!("{flag} requires a value"))?
-    } else {
+fn parse_addr(parsed: &ParsedArgs, flag: &str, default: u64) -> Result<u64, String> {
+    let Some(value) = parsed.str(flag) else {
         return Ok(default);
     };
 
