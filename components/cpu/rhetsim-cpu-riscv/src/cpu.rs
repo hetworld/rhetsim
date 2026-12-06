@@ -2451,6 +2451,158 @@ impl RiscvCpu {
         }
     }
 
+    /// True when the vector floating-point encoding is implemented.
+    ///
+    /// Checked before any lane work, so a reserved selector or a missing
+    /// operand form traps even with `vl == 0` or a fully cleared mask.
+    fn fp_alu_encoding_supported(funct3: u8, funct6: u32, vm: u32, rs1: u8, vs2: u8) -> bool {
+        match funct6 {
+            // vfadd/vfsub/vfmin/vfmax/vfsgnj{,n,x}/vfdiv/vfmul (vv/vf).
+            0x00 | 0x02 | 0x04 | 0x06 | 0x08 | 0x09 | 0x0A | 0x20 | 0x24 => {
+                matches!(funct3, 1 | 5)
+            }
+            // vfrdiv/vfrsub and the FP slide-one forms are .vf only.
+            0x21 | 0x27 | 0x0E | 0x0F => funct3 == 5,
+            // vfredusum/vfredosum/vfredmin/vfredmax (vv only).
+            0x01 | 0x03 | 0x05 | 0x07 => funct3 == 1,
+            // vfmv.f.s (vs1=0) and vfmv.s.f (vs2=0) are unmasked moves.
+            0x10 => {
+                vm == 1
+                    && match funct3 {
+                        1 => rs1 == 0,
+                        5 => vs2 == 0,
+                        _ => false,
+                    }
+            }
+            // vfmerge.vfm (vm=0) and vfmv.v.f (vm=1, vs2=0).
+            0x17 => funct3 == 5 && (vm == 0 || vs2 == 0),
+            // vfsqrt.v and vfclass.v. vfrec7/vfrsqrt7 need the softfloat
+            // reciprocal tables and stay reserved until K4.4.1.
+            0x13 => funct3 == 1 && vm == 1 && matches!(rs1, 0 | 16),
+            // FP compares; vmfgt/vmfge have no .vv form.
+            0x18 | 0x19 | 0x1B | 0x1C => matches!(funct3, 1 | 5),
+            0x1D | 0x1F => funct3 == 5,
+            // vfmadd/vfnmadd/vfmsub/vfnmsub/vfmacc/vfnmacc/vfmsac/vfnmsac.
+            0x28..=0x2F => matches!(funct3, 1 | 5),
+            _ => false,
+        }
+    }
+
+    /// `vfclass` result bits (bit 0 = -inf ... bit 9 = qNaN).
+    fn fp_classify(bits: u64, width: u64) -> u64 {
+        let exp_bits = if width == 32 { 8 } else { 11 };
+        let mant_bits = width - 1 - exp_bits;
+        let sign = bits >> (width - 1) & 1 != 0;
+        let exp = (bits >> mant_bits) & ((1u64 << exp_bits) - 1);
+        let mant = bits & ((1u64 << mant_bits) - 1);
+        if exp == 0 {
+            if mant == 0 {
+                if sign {
+                    1 << 3 // -0
+                } else {
+                    1 << 4 // +0
+                }
+            } else if sign {
+                1 << 2 // negative subnormal
+            } else {
+                1 << 5 // positive subnormal
+            }
+        } else if exp == (1u64 << exp_bits) - 1 {
+            if mant == 0 {
+                if sign {
+                    1 << 0 // -inf
+                } else {
+                    1 << 7 // +inf
+                }
+            } else if mant & (1u64 << (mant_bits - 1)) == 0 {
+                1 << 8 // signaling NaN
+            } else {
+                1 << 9 // quiet NaN
+            }
+        } else if sign {
+            1 << 1 // negative normal
+        } else {
+            1 << 6 // positive normal
+        }
+    }
+
+    /// RISC-V FMIN/FMAX semantics: one NaN operand returns the other
+    /// operand, two NaNs return canonical NaN, and the signed zero of the
+    /// chosen sign wins. Invalid is raised only for signaling NaNs.
+    fn fp_minmax_f32(a_bits: u32, b_bits: u32, max: bool) -> (u32, u32) {
+        let mut flags = 0;
+        if fp::is_snan_f32(a_bits) || fp::is_snan_f32(b_bits) {
+            flags |= fp::FFLAG_NV;
+        }
+        let result = if fp::is_nan_f32(a_bits) && fp::is_nan_f32(b_bits) {
+            fp::CANONICAL_F32
+        } else if fp::is_nan_f32(a_bits) {
+            b_bits
+        } else if fp::is_nan_f32(b_bits) {
+            a_bits
+        } else {
+            let a = f32::from_bits(a_bits);
+            let b = f32::from_bits(b_bits);
+            if a == 0.0 && b == 0.0 {
+                let negative = a_bits & 0x8000_0000 != 0;
+                let other_negative = b_bits & 0x8000_0000 != 0;
+                if max {
+                    if negative && other_negative {
+                        0x8000_0000
+                    } else {
+                        0
+                    }
+                } else if negative || other_negative {
+                    0x8000_0000
+                } else {
+                    0
+                }
+            } else if (max && a < b) || (!max && a > b) {
+                b_bits
+            } else {
+                a_bits
+            }
+        };
+        (result, flags)
+    }
+
+    fn fp_minmax_f64(a_bits: u64, b_bits: u64, max: bool) -> (u64, u32) {
+        let mut flags = 0;
+        if fp::is_snan_f64(a_bits) || fp::is_snan_f64(b_bits) {
+            flags |= fp::FFLAG_NV;
+        }
+        let result = if fp::is_nan_f64(a_bits) && fp::is_nan_f64(b_bits) {
+            fp::CANONICAL_F64
+        } else if fp::is_nan_f64(a_bits) {
+            b_bits
+        } else if fp::is_nan_f64(b_bits) {
+            a_bits
+        } else {
+            let a = f64::from_bits(a_bits);
+            let b = f64::from_bits(b_bits);
+            if a == 0.0 && b == 0.0 {
+                let negative = a_bits & 0x8000_0000_0000_0000 != 0;
+                let other_negative = b_bits & 0x8000_0000_0000_0000 != 0;
+                if max {
+                    if negative && other_negative {
+                        0x8000_0000_0000_0000
+                    } else {
+                        0
+                    }
+                } else if negative || other_negative {
+                    0x8000_0000_0000_0000
+                } else {
+                    0
+                }
+            } else if (max && a < b) || (!max && a > b) {
+                b_bits
+            } else {
+                a_bits
+            }
+        };
+        (result, flags)
+    }
+
     fn vector_load_store(&mut self, raw: u32, funct3: u8, vd: u8, rs1: u8, store: bool) -> bool {
         let mew = (raw >> 28) & 1;
         let mop = (raw >> 26) & 3;
@@ -2643,6 +2795,10 @@ impl RiscvCpu {
         };
         let funct6 = (raw >> 26) & 0x3F;
         let vm = (raw >> 25) & 1;
+        // OPFVV/OPFVF have their own decoder, encoding gate and SEW rules.
+        if matches!(funct3, 1 | 5) {
+            return self.vector_fp(raw, funct3, vd, vs2, rs1, sew);
+        }
         if !Self::alu_encoding_supported(funct3, funct6, vm, rs1) {
             self.illegal_insn();
             return false;
@@ -3216,6 +3372,547 @@ impl RiscvCpu {
         self.mark_vector_dirty();
         self.pc += self.insn_size;
         true
+    }
+
+    /// Vector floating-point ALU (OPFVV/OPFVF, funct3 1/5).
+    ///
+    /// Only SEW=32/64 is modelled; FP16/bf16 are outside the K230 profile
+    /// and stay reserved. Arithmetic runs under the dynamic `frm` with one
+    /// host rounding-mode/fenv bracket per instruction, and inactive lanes
+    /// are not executed, so they cannot raise flags.
+    fn vector_fp(&mut self, raw: u32, funct3: u8, vd: u8, vs2: u8, rs1: u8, sew: u64) -> bool {
+        let funct6 = (raw >> 26) & 0x3F;
+        let vm = (raw >> 25) & 1;
+        if !Self::fp_alu_encoding_supported(funct3, funct6, vm, rs1, vs2) {
+            self.illegal_insn();
+            return false;
+        }
+        if !self.require_fp() {
+            return false;
+        }
+        if !matches!(sew, 4 | 8) {
+            self.illegal_insn();
+            return false;
+        }
+        let double = sew == 8;
+        let vl = self.csr.vl;
+        let start = self.csr.vstart.min(vl);
+        let frm = self.frm();
+        let scalar = self.fregs[rs1 as usize];
+
+        // vfmv.f.s / vfmv.s.f: moves between an integer and an FP register;
+        // the scalar-width conversion is NaN-boxing, never rounding.
+        if funct6 == 0x10 {
+            if funct3 == 1 {
+                let bits = self.vreg_read_elem(vs2, 0, sew);
+                let value = if double {
+                    bits
+                } else {
+                    fp::nan_box(bits as u32)
+                };
+                self.set_rd(vd, value);
+            } else if start < vl {
+                let bits = if double {
+                    scalar
+                } else {
+                    u64::from(fp::single_bits(scalar))
+                };
+                self.vreg_write_elem(vd, 0, sew, bits);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfmerge.vfm picks the scalar into masked lanes and vs2 elsewhere;
+        // vfmv.v.f broadcasts the scalar to every element.
+        if funct6 == 0x17 {
+            let scalar_bits = if double {
+                scalar
+            } else {
+                u64::from(fp::single_bits(scalar))
+            };
+            for i in start..vl {
+                let value = if vm == 0 && !self.vmask_bit(i) {
+                    self.vreg_read_elem(vs2, i, sew)
+                } else {
+                    scalar_bits
+                };
+                self.vreg_write_elem(vd, i, sew, value);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfslide1up.vf / vfslide1down.vf: a one-element shift with the
+        // scalar entering at the boundary. slide1up iterates high to low so
+        // an aliased vd does not clobber the source lane.
+        if funct6 == 0x0E || funct6 == 0x0F {
+            let scalar_bits = if double {
+                scalar
+            } else {
+                u64::from(fp::single_bits(scalar))
+            };
+            if funct6 == 0x0E {
+                for i in (start..vl).rev() {
+                    if vm == 0 && !self.vmask_bit(i) {
+                        continue;
+                    }
+                    let value = if i == 0 {
+                        scalar_bits
+                    } else {
+                        self.vreg_read_elem(vs2, i - 1, sew)
+                    };
+                    self.vreg_write_elem(vd, i, sew, value);
+                }
+            } else {
+                for i in start..vl {
+                    if vm == 0 && !self.vmask_bit(i) {
+                        continue;
+                    }
+                    let value = if i + 1 == vl {
+                        scalar_bits
+                    } else {
+                        self.vreg_read_elem(vs2, i + 1, sew)
+                    };
+                    self.vreg_write_elem(vd, i, sew, value);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfclass.v: classify each element into an integer bit mask.
+        if funct6 == 0x13 && rs1 == 16 {
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let bits = self.vreg_read_elem(vs2, i, sew);
+                let class = Self::fp_classify(bits, sew * 8);
+                self.vreg_write_elem(vd, i, sew, class);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfsqrt.v (selector 0; vfrec7/vfrsqrt7 stay reserved for now).
+        if funct6 == 0x13 && rs1 == 0 {
+            fp::begin(7, frm);
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                if double {
+                    let value = f64::from_bits(self.vreg_read_elem(vs2, i, sew));
+                    let result = fp::canonical_f64(value.sqrt());
+                    self.vreg_write_elem(vd, i, sew, result.to_bits());
+                } else {
+                    let value = f32::from_bits(self.vreg_read_elem(vs2, i, sew) as u32);
+                    let result = fp::canonical_f32(value.sqrt());
+                    self.vreg_write_elem(vd, i, sew, u64::from(result.to_bits()));
+                }
+            }
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // FP compares write mask bits; inactive lanes leave the destination
+        // bit untouched. vmfeq/vmfne raise invalid only for sNaNs, the
+        // ordering compares for any NaN.
+        if matches!(funct6, 0x18 | 0x19 | 0x1B | 0x1C | 0x1D | 0x1F) {
+            let mut flags = 0;
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let (taken, any_nan, signaling) = if double {
+                    let a_bits = self.vreg_read_elem(vs2, i, sew);
+                    let b_bits = if funct3 == 5 {
+                        scalar
+                    } else {
+                        self.vreg_read_elem(rs1, i, sew)
+                    };
+                    let a = f64::from_bits(a_bits);
+                    let b = f64::from_bits(b_bits);
+                    (
+                        match funct6 {
+                            0x18 => a == b,
+                            0x19 => a <= b,
+                            0x1B => a < b,
+                            0x1C => a != b,
+                            0x1D => a > b,
+                            _ => a >= b,
+                        },
+                        fp::is_nan_f64(a_bits) || fp::is_nan_f64(b_bits),
+                        fp::is_snan_f64(a_bits) || fp::is_snan_f64(b_bits),
+                    )
+                } else {
+                    let a_bits = self.vreg_read_elem(vs2, i, sew) as u32;
+                    let b_bits = if funct3 == 5 {
+                        fp::single_bits(scalar)
+                    } else {
+                        self.vreg_read_elem(rs1, i, sew) as u32
+                    };
+                    let a = f32::from_bits(a_bits);
+                    let b = f32::from_bits(b_bits);
+                    (
+                        match funct6 {
+                            0x18 => a == b,
+                            0x19 => a <= b,
+                            0x1B => a < b,
+                            0x1C => a != b,
+                            0x1D => a > b,
+                            _ => a >= b,
+                        },
+                        fp::is_nan_f32(a_bits) || fp::is_nan_f32(b_bits),
+                        fp::is_snan_f32(a_bits) || fp::is_snan_f32(b_bits),
+                    )
+                };
+                if matches!(funct6, 0x18 | 0x1C) {
+                    if signaling {
+                        flags |= fp::FFLAG_NV;
+                    }
+                } else if any_nan {
+                    flags |= fp::FFLAG_NV;
+                }
+                if taken {
+                    self.vmask_set(vd, i);
+                } else {
+                    self.vmask_clear(vd, i);
+                }
+            }
+            self.add_fflags(flags);
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // Elementwise arithmetic: vfadd/vfsub/vfrsub/vfmul/vfdiv/vfrdiv.
+        if matches!(funct6, 0x00 | 0x02 | 0x20 | 0x21 | 0x24 | 0x27) {
+            fp::begin(7, frm);
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                if double {
+                    let a = f64::from_bits(self.vreg_read_elem(vs2, i, sew));
+                    let b = if funct3 == 5 {
+                        f64::from_bits(scalar)
+                    } else {
+                        f64::from_bits(self.vreg_read_elem(rs1, i, sew))
+                    };
+                    let result = match funct6 {
+                        0x00 => a + b,
+                        0x02 => a - b,
+                        0x20 => a / b,
+                        0x21 => b / a,
+                        0x24 => a * b,
+                        _ => b - a,
+                    };
+                    let result = fp::canonical_f64(result);
+                    self.vreg_write_elem(vd, i, sew, result.to_bits());
+                } else {
+                    let a = f32::from_bits(self.vreg_read_elem(vs2, i, sew) as u32);
+                    let b = if funct3 == 5 {
+                        fp::single_value(scalar)
+                    } else {
+                        f32::from_bits(self.vreg_read_elem(rs1, i, sew) as u32)
+                    };
+                    let result = match funct6 {
+                        0x00 => a + b,
+                        0x02 => a - b,
+                        0x20 => a / b,
+                        0x21 => b / a,
+                        0x24 => a * b,
+                        _ => b - a,
+                    };
+                    let result = fp::canonical_f32(result);
+                    self.vreg_write_elem(vd, i, sew, u64::from(result.to_bits()));
+                }
+            }
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfmin/vfmax with RISC-V NaN and signed-zero rules.
+        if funct6 == 0x04 || funct6 == 0x06 {
+            let max = funct6 == 0x06;
+            let mut flags = 0;
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                if double {
+                    let a = self.vreg_read_elem(vs2, i, sew);
+                    let b = if funct3 == 5 {
+                        scalar
+                    } else {
+                        self.vreg_read_elem(rs1, i, sew)
+                    };
+                    let (result, raised) = Self::fp_minmax_f64(a, b, max);
+                    flags |= raised;
+                    self.vreg_write_elem(vd, i, sew, result);
+                } else {
+                    let a = self.vreg_read_elem(vs2, i, sew) as u32;
+                    let b = if funct3 == 5 {
+                        fp::single_bits(scalar)
+                    } else {
+                        self.vreg_read_elem(rs1, i, sew) as u32
+                    };
+                    let (result, raised) = Self::fp_minmax_f32(a, b, max);
+                    flags |= raised;
+                    self.vreg_write_elem(vd, i, sew, u64::from(result));
+                }
+            }
+            self.add_fflags(flags);
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfsgnj/vfsgnjn/vfsgnjx: bitwise sign injection, no flags.
+        if matches!(funct6, 0x08..=0x0A) {
+            let sign_bit = if double { 1u64 << 63 } else { 1u64 << 31 };
+            let data_mask = !sign_bit;
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let a = self.vreg_read_elem(vs2, i, sew);
+                let b = if funct3 == 5 {
+                    if double {
+                        scalar
+                    } else {
+                        u64::from(fp::single_bits(scalar))
+                    }
+                } else {
+                    self.vreg_read_elem(rs1, i, sew)
+                };
+                let sign = match funct6 {
+                    0x08 => b & sign_bit,
+                    0x09 => !b & sign_bit,
+                    _ => (a ^ b) & sign_bit,
+                };
+                self.vreg_write_elem(vd, i, sew, (a & data_mask) | sign);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // Fused multiply-add family. The product operands are vs2/vs1 for
+        // the accumulate forms and vd/vs1 for the add forms; the addend is
+        // the other source (or vd), matching the RVV 1.0 operand order.
+        if (0x28..=0x2F).contains(&funct6) {
+            fp::begin(7, frm);
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                if double {
+                    let addend = if funct6 <= 0x2B {
+                        f64::from_bits(self.vreg_read_elem(vs2, i, sew))
+                    } else {
+                        f64::from_bits(self.vreg_read_elem(vd, i, sew))
+                    };
+                    let product = if funct6 <= 0x2B {
+                        f64::from_bits(self.vreg_read_elem(vd, i, sew))
+                    } else {
+                        f64::from_bits(self.vreg_read_elem(vs2, i, sew))
+                    };
+                    let factor = if funct3 == 5 {
+                        f64::from_bits(scalar)
+                    } else {
+                        f64::from_bits(self.vreg_read_elem(rs1, i, sew))
+                    };
+                    let negate = matches!(funct6, 0x29 | 0x2B | 0x2D | 0x2F);
+                    let subtract = matches!(funct6, 0x29 | 0x2A | 0x2D | 0x2E);
+                    let result = if negate {
+                        if subtract {
+                            fp::fma_f64(-product, factor, -addend)
+                        } else {
+                            fp::fma_f64(-product, factor, addend)
+                        }
+                    } else if subtract {
+                        fp::fma_f64(product, factor, -addend)
+                    } else {
+                        fp::fma_f64(product, factor, addend)
+                    };
+                    let result = fp::canonical_f64(result);
+                    self.vreg_write_elem(vd, i, sew, result.to_bits());
+                } else {
+                    let addend = if funct6 <= 0x2B {
+                        f32::from_bits(self.vreg_read_elem(vs2, i, sew) as u32)
+                    } else {
+                        f32::from_bits(self.vreg_read_elem(vd, i, sew) as u32)
+                    };
+                    let product = if funct6 <= 0x2B {
+                        f32::from_bits(self.vreg_read_elem(vd, i, sew) as u32)
+                    } else {
+                        f32::from_bits(self.vreg_read_elem(vs2, i, sew) as u32)
+                    };
+                    let factor = if funct3 == 5 {
+                        fp::single_value(scalar)
+                    } else {
+                        f32::from_bits(self.vreg_read_elem(rs1, i, sew) as u32)
+                    };
+                    let negate = matches!(funct6, 0x29 | 0x2B | 0x2D | 0x2F);
+                    let subtract = matches!(funct6, 0x29 | 0x2A | 0x2D | 0x2E);
+                    let result = if negate {
+                        if subtract {
+                            fp::fma_f32(-product, factor, -addend)
+                        } else {
+                            fp::fma_f32(-product, factor, addend)
+                        }
+                    } else if subtract {
+                        fp::fma_f32(product, factor, -addend)
+                    } else {
+                        fp::fma_f32(product, factor, addend)
+                    };
+                    let result = fp::canonical_f32(result);
+                    self.vreg_write_elem(vd, i, sew, u64::from(result.to_bits()));
+                }
+            }
+            let flags = fp::end();
+            self.add_fflags(flags);
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfredusum/vfredosum/vfredmin/vfredmax. Reductions cannot be
+        // restarted, so a non-zero vstart is reserved. vd[0] is written
+        // only when vl > 0; with no active lane a sum canonicalizes a NaN
+        // accumulator, while min/max copy it through unchanged.
+        if matches!(funct6, 0x01 | 0x03 | 0x05 | 0x07) {
+            if self.csr.vstart != 0 {
+                self.illegal_insn();
+                return false;
+            }
+            if vl > 0 {
+                let acc_bits = self.vreg_read_elem(rs1, 0, sew);
+                let mut active = false;
+                if funct6 == 0x01 || funct6 == 0x03 {
+                    fp::begin(7, frm);
+                    if double {
+                        let mut acc = f64::from_bits(acc_bits);
+                        for i in 0..vl {
+                            if vm == 0 && !self.vmask_bit(i) {
+                                continue;
+                            }
+                            active = true;
+                            let lane = f64::from_bits(self.vreg_read_elem(vs2, i, sew));
+                            acc = fp::canonical_f64(acc + lane);
+                        }
+                        if active {
+                            self.vreg_write_elem(vd, 0, sew, acc.to_bits());
+                        }
+                    } else {
+                        let mut acc = f32::from_bits(acc_bits as u32);
+                        for i in 0..vl {
+                            if vm == 0 && !self.vmask_bit(i) {
+                                continue;
+                            }
+                            active = true;
+                            let lane = f32::from_bits(self.vreg_read_elem(vs2, i, sew) as u32);
+                            acc = fp::canonical_f32(acc + lane);
+                        }
+                        if active {
+                            self.vreg_write_elem(vd, 0, sew, u64::from(acc.to_bits()));
+                        }
+                    }
+                    let flags = fp::end();
+                    self.add_fflags(flags);
+                    if !active {
+                        // Canonicalize a NaN accumulator and flag an sNaN.
+                        let (nan, snan) = if double {
+                            (fp::is_nan_f64(acc_bits), fp::is_snan_f64(acc_bits))
+                        } else {
+                            (
+                                fp::is_nan_f32(acc_bits as u32),
+                                fp::is_snan_f32(acc_bits as u32),
+                            )
+                        };
+                        if nan {
+                            if snan {
+                                self.add_fflags(fp::FFLAG_NV);
+                            }
+                            let canonical = if double {
+                                fp::CANONICAL_F64
+                            } else {
+                                u64::from(fp::CANONICAL_F32)
+                            };
+                            self.vreg_write_elem(vd, 0, sew, canonical);
+                        } else {
+                            self.vreg_write_elem(vd, 0, sew, acc_bits);
+                        }
+                    }
+                } else {
+                    let max = funct6 == 0x07;
+                    let mut flags = 0;
+                    let mut acc = acc_bits;
+                    for i in 0..vl {
+                        if vm == 0 && !self.vmask_bit(i) {
+                            continue;
+                        }
+                        active = true;
+                        let lane = self.vreg_read_elem(vs2, i, sew);
+                        let (result, raised) = if double {
+                            Self::fp_minmax_f64(acc, lane, max)
+                        } else {
+                            let (r, f) = Self::fp_minmax_f32(acc as u32, lane as u32, max);
+                            (u64::from(r), f)
+                        };
+                        flags |= raised;
+                        acc = result;
+                    }
+                    self.add_fflags(flags);
+                    if active {
+                        self.vreg_write_elem(vd, 0, sew, acc);
+                    } else {
+                        self.vreg_write_elem(vd, 0, sew, acc_bits);
+                    }
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        self.illegal_insn();
+        false
     }
 
     fn execute_vector(&mut self, raw: u32) {
@@ -6342,5 +7039,417 @@ mod tests {
         enable_vector(&mut cpu);
         cpu.exec(1).unwrap();
         assert_ne!(cpu.csr().mcause, 2);
+    }
+
+    // ── Vector floating-point ────────────────────────────────
+
+    fn enable_fp_vector(cpu: &mut RiscvCpu) {
+        cpu.csr_mut().mstatus |= csr::MSTATUS_VS_INITIAL | csr::MSTATUS_FS_INITIAL;
+    }
+
+    /// Fresh e32/m1 CPU with one vector FP instruction and FS enabled.
+    fn fp32_cpu(raw: u32) -> RiscvCpu {
+        let mut cpu = vector_cpu(&[raw]);
+        enable_fp_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x10; // e32, m1 -> VLMAX 4
+        cpu.csr_mut().vl = 4;
+        cpu
+    }
+
+    fn write_f32_vec(cpu: &mut RiscvCpu, reg: u8, values: &[f32]) {
+        for (i, value) in values.iter().enumerate() {
+            cpu.vreg_write_elem(reg, i as u64, 4, u64::from(value.to_bits()));
+        }
+    }
+
+    fn read_f32_vec(cpu: &RiscvCpu, reg: u8, lanes: u64) -> Vec<f32> {
+        (0..lanes)
+            .map(|i| f32::from_bits(cpu.vreg_read_elem(reg, i, 4) as u32))
+            .collect()
+    }
+
+    #[test]
+    fn test_vector_fp_requires_mstatus_fs() {
+        let raw = vector_alu_word(0x00, 1, 1, 2, 3); // vfadd.vv
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu); // VS on, FS still Off
+        cpu.csr_mut().vtype = 0x10;
+        cpu.csr_mut().vl = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_fp_arithmetic() {
+        let run = |raw: u32| -> Vec<f32> {
+            let mut cpu = fp32_cpu(raw);
+            write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+            write_f32_vec(&mut cpu, 3, &[4.0, 3.0, 2.0, 1.0]);
+            cpu.exec(1).unwrap();
+            read_f32_vec(&cpu, 11, 4)
+        };
+        assert_eq!(run(vector_alu_word(0x00, 1, 1, 2, 3)), vec![5.0; 4]); // vfadd.vv
+        assert_eq!(
+            run(vector_alu_word(0x02, 1, 1, 2, 3)),
+            vec![-3.0, -1.0, 1.0, 3.0]
+        ); // vfsub.vv
+        assert_eq!(
+            run(vector_alu_word(0x24, 1, 1, 2, 3)),
+            vec![4.0, 6.0, 6.0, 4.0]
+        ); // vfmul.vv
+        assert_eq!(
+            run(vector_alu_word(0x20, 1, 1, 2, 3)),
+            vec![0.25, 2.0 / 3.0, 1.5, 4.0]
+        ); // vfdiv.vv
+
+        // .vf forms: vfrsub uses scalar - vs2, vfrdiv uses scalar / vs2.
+        let mut cpu = fp32_cpu(vector_alu_word(0x27, 5, 1, 2, 1));
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+        cpu.set_fp32(1, 10.0);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f32_vec(&cpu, 11, 4), vec![9.0, 8.0, 7.0, 6.0]);
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x21, 5, 1, 2, 1));
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 4.0, 5.0]);
+        cpu.set_fp32(1, 20.0);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f32_vec(&cpu, 11, 4), vec![20.0, 10.0, 5.0, 4.0]);
+    }
+
+    #[test]
+    fn test_vector_fp_64bit_arithmetic() {
+        let raw = vector_alu_word(0x24, 1, 1, 2, 3); // vfmul.vv e64
+        let mut cpu = vector_cpu(&[raw]);
+        enable_fp_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18; // e64, m1 -> VLMAX 2
+        cpu.csr_mut().vl = 2;
+        for (i, value) in [1.5f64, -2.5].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 8, value.to_bits());
+        }
+        for (i, value) in [2.0f64, 4.0].iter().enumerate() {
+            cpu.vreg_write_elem(3, i as u64, 8, value.to_bits());
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 3.0f64.to_bits());
+        assert_eq!(cpu.vreg_read_elem(11, 1, 8), (-10.0f64).to_bits());
+    }
+
+    #[test]
+    fn test_vector_fp_minmax_nan_and_zero() {
+        let canonical = u64::from(fp::CANONICAL_F32);
+        let qnan = 0x7FC0_0000u32;
+        let snan = 0x7F80_0001u32;
+        let run = |raw: u32| -> (Vec<u32>, u32) {
+            let mut cpu = fp32_cpu(raw);
+            for (i, value) in [qnan, snan, (-0.0f32).to_bits(), 1.0f32.to_bits()]
+                .iter()
+                .enumerate()
+            {
+                cpu.vreg_write_elem(2, i as u64, 4, u64::from(*value));
+            }
+            for (i, value) in [2.0f32.to_bits(), 2.0f32.to_bits(), 0, qnan]
+                .iter()
+                .enumerate()
+            {
+                cpu.vreg_write_elem(3, i as u64, 4, u64::from(*value));
+            }
+            cpu.exec(1).unwrap();
+            let lanes = (0..4)
+                .map(|i| cpu.vreg_read_elem(11, i, 4) as u32)
+                .collect();
+            (lanes, cpu.csr().fcsr & fp::FFLAG_NV)
+        };
+        let (min, flags) = run(vector_alu_word(0x04, 1, 1, 2, 3)); // vfmin.vv
+        assert_eq!(min[0], 2.0f32.to_bits());
+        assert_eq!(min[1], 2.0f32.to_bits());
+        assert_eq!(min[2], (-0.0f32).to_bits());
+        assert_eq!(min[3], 1.0f32.to_bits());
+        assert_eq!(flags, fp::FFLAG_NV);
+
+        let (max, flags) = run(vector_alu_word(0x06, 1, 1, 2, 3)); // vfmax.vv
+        assert_eq!(max[0], 2.0f32.to_bits());
+        assert_eq!(max[1], 2.0f32.to_bits());
+        assert_eq!(max[2], 0);
+        assert_eq!(max[3], 1.0f32.to_bits());
+        assert_eq!(flags, fp::FFLAG_NV);
+
+        // Two NaNs produce the canonical NaN.
+        let mut cpu = fp32_cpu(vector_alu_word(0x04, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 4, u64::from(qnan));
+        cpu.vreg_write_elem(3, 0, 4, u64::from(qnan));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), canonical);
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NV, 0);
+    }
+
+    #[test]
+    fn test_vector_fp_sgnj() {
+        let run = |funct6: u32| -> Vec<u32> {
+            let mut cpu = fp32_cpu(vector_alu_word(funct6, 1, 1, 2, 3));
+            write_f32_vec(&mut cpu, 2, &[-2.0, 2.0, -0.0, 3.0]);
+            write_f32_vec(&mut cpu, 3, &[1.0, -1.0, 1.0, -1.0]);
+            cpu.exec(1).unwrap();
+            (0..4)
+                .map(|i| cpu.vreg_read_elem(11, i, 4) as u32)
+                .collect()
+        };
+        assert_eq!(
+            run(0x08),
+            [
+                2.0f32.to_bits(),
+                (-2.0f32).to_bits(),
+                0,
+                (-3.0f32).to_bits()
+            ]
+        ); // vfsgnj: sign from vs1
+        assert_eq!(
+            run(0x09),
+            [
+                (-2.0f32).to_bits(),
+                2.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                3.0f32.to_bits()
+            ]
+        ); // vfsgnjn
+        assert_eq!(
+            run(0x0A),
+            [
+                (-2.0f32).to_bits(),
+                (-2.0f32).to_bits(),
+                (-0.0f32).to_bits(),
+                (-3.0f32).to_bits()
+            ]
+        ); // vfsgnjx
+    }
+
+    #[test]
+    fn test_vector_fp_sqrt_and_class() {
+        // vfsqrt.v: sqrt(-1) yields the canonical NaN and raises NV.
+        let mut cpu = fp32_cpu(vector_alu_word(0x13, 1, 1, 2, 0));
+        write_f32_vec(&mut cpu, 2, &[4.0, -1.0, 0.0, -0.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), u64::from(2.0f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), u64::from(fp::CANONICAL_F32));
+        assert_eq!(cpu.vreg_read_elem(11, 2, 4), 0);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 4), u64::from((-0.0f32).to_bits()));
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NV, fp::FFLAG_NV);
+
+        // vfclass.v over each encoding class.
+        let raw = vector_alu_word(0x13, 1, 1, 2, 16);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_fp_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x11; // e32, m2 -> VLMAX 8
+        cpu.csr_mut().vl = 8;
+        let values: [u32; 8] = [
+            0,
+            0x8000_0000, // +0, -0
+            0x7F80_0000,
+            0xFF80_0000, // +inf, -inf
+            0x7F80_0001,
+            0x7FC0_0000, // sNaN, qNaN
+            0x0000_0001,
+            0x3F80_0000, // positive subnormal, 1.0
+        ];
+        for (i, value) in values.iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 4, u64::from(*value));
+        }
+        cpu.exec(1).unwrap();
+        let expected = [
+            1 << 4,
+            1 << 3,
+            1 << 7,
+            1 << 0,
+            1 << 8,
+            1 << 9,
+            1 << 5,
+            1 << 6,
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(cpu.vreg_read_elem(11, i as u64, 4), *want, "lane {i}");
+        }
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NV, 0);
+    }
+
+    #[test]
+    fn test_vector_fp_compares() {
+        let run = |raw: u32| -> (Vec<bool>, u32) {
+            let mut cpu = fp32_cpu(raw);
+            write_f32_vec(&mut cpu, 2, &[2.0, f32::NAN, -0.0, 3.0]);
+            cpu.set_fp32(1, 2.0);
+            cpu.exec(1).unwrap();
+            let bits = (0..4).map(|i| cpu.vreg_mask_bit(11, i)).collect();
+            (bits, cpu.csr().fcsr & fp::FFLAG_NV)
+        };
+        let (eq, flags) = run(vector_alu_word(0x18, 5, 1, 2, 1));
+        assert_eq!(eq, [true, false, false, false]);
+        assert_eq!(flags, 0); // quiet NaN does not raise on vmfeq
+        let (ne, flags) = run(vector_alu_word(0x1C, 5, 1, 2, 1));
+        assert_eq!(ne, [false, true, true, true]);
+        assert_eq!(flags, 0);
+        let (le, flags) = run(vector_alu_word(0x19, 5, 1, 2, 1));
+        assert_eq!(le, [true, false, true, false]);
+        assert_eq!(flags, fp::FFLAG_NV);
+        let (lt, flags) = run(vector_alu_word(0x1B, 5, 1, 2, 1));
+        assert_eq!(lt, [false, false, true, false]);
+        assert_eq!(flags, fp::FFLAG_NV);
+        let (gt, flags) = run(vector_alu_word(0x1D, 5, 1, 2, 1));
+        assert_eq!(gt, [false, false, false, true]);
+        assert_eq!(flags, fp::FFLAG_NV);
+        let (ge, flags) = run(vector_alu_word(0x1F, 5, 1, 2, 1));
+        assert_eq!(ge, [true, false, false, true]);
+        assert_eq!(flags, fp::FFLAG_NV);
+
+        // A signaling NaN raises invalid even for vmfeq.
+        let mut cpu = fp32_cpu(vector_alu_word(0x18, 5, 1, 2, 1));
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 4, u64::from(0x7F80_0001u32));
+        cpu.set_fp32(1, 2.0);
+        cpu.exec(1).unwrap();
+        assert!(!cpu.vreg_mask_bit(11, 0));
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NV, fp::FFLAG_NV);
+    }
+
+    #[test]
+    fn test_vector_fp_moves_merge_and_slides() {
+        // vfmv.f.s a1, v2: element 0 is NaN-boxed into the integer register.
+        let mut cpu = fp32_cpu(vector_alu_word(0x10, 1, 1, 2, 0));
+        cpu.csr_mut().vl = 1;
+        write_f32_vec(&mut cpu, 2, &[1.5]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.reg(11), 0xFFFF_FFFF_3FC0_0000);
+
+        // vfmv.s.f v11, f1 writes element 0 only.
+        let mut cpu = fp32_cpu(vector_alu_word(0x10, 5, 1, 0, 1));
+        cpu.vreg_write_elem(11, 1, 4, 0xDEAD);
+        cpu.set_fp32(1, 2.5);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), u64::from(2.5f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), 0xDEAD);
+
+        // vfmv.v.f broadcasts, vfmerge picks by v0.
+        let mut cpu = fp32_cpu(vector_alu_word(0x17, 5, 1, 0, 1));
+        cpu.set_fp32(1, 2.5);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f32_vec(&cpu, 11, 4), vec![2.5; 4]);
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x17, 5, 0, 2, 1));
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+        cpu.set_fp32(1, 9.0);
+        cpu.vmask_set(0, 0);
+        cpu.vmask_set(0, 2);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f32_vec(&cpu, 11, 4), vec![9.0, 2.0, 9.0, 4.0]);
+
+        // vfslide1up/down with the scalar entering at the boundary.
+        let mut cpu = fp32_cpu(vector_alu_word(0x0E, 5, 1, 2, 1));
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+        cpu.set_fp32(1, 9.0);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f32_vec(&cpu, 11, 4), vec![9.0, 1.0, 2.0, 3.0]);
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x0F, 5, 1, 2, 1));
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+        cpu.set_fp32(1, 9.0);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f32_vec(&cpu, 11, 4), vec![2.0, 3.0, 4.0, 9.0]);
+    }
+
+    #[test]
+    fn test_vector_fp_fma_operand_order() {
+        // vd=5, vs2=2, scalar=3 distinguishes the madd (vd*vs1+vs2) and
+        // macc (vs1*vs2+vd) families and the four sign combinations.
+        let expected: [(u32, f32); 8] = [
+            (0x28, 17.0),  // vfmadd:   5*3 + 2
+            (0x29, -17.0), // vfnmadd: -(5*3) - 2
+            (0x2A, 13.0),  // vfmsub:   5*3 - 2
+            (0x2B, -13.0), // vfnmsub: -(5*3) + 2
+            (0x2C, 11.0),  // vfmacc:   3*2 + 5
+            (0x2D, -11.0), // vfnmacc: -(3*2) - 5
+            (0x2E, 1.0),   // vfmsac:   3*2 - 5
+            (0x2F, -1.0),  // vfnmsac: -(3*2) + 5
+        ];
+        for (funct6, want) in expected {
+            let mut cpu = fp32_cpu(vector_alu_word(funct6, 5, 1, 2, 1));
+            cpu.csr_mut().vl = 1;
+            cpu.vreg_write_elem(11, 0, 4, u64::from(5.0f32.to_bits()));
+            cpu.vreg_write_elem(2, 0, 4, u64::from(2.0f32.to_bits()));
+            cpu.set_fp32(1, 3.0);
+            cpu.exec(1).unwrap();
+            assert_eq!(
+                cpu.vreg_read_elem(11, 0, 4),
+                u64::from(want.to_bits()),
+                "funct6=0x{funct6:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_vector_fp_reductions() {
+        let run = |raw: u32, masked: bool| -> f32 {
+            let mut cpu = fp32_cpu(raw);
+            write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+            cpu.vreg_write_elem(3, 0, 4, u64::from(10.0f32.to_bits()));
+            write_f32_vec(&mut cpu, 11, &[0.0; 4]);
+            if masked {
+                cpu.vmask_set(0, 0);
+                cpu.vmask_set(0, 2);
+            }
+            cpu.exec(1).unwrap();
+            f32::from_bits(cpu.vreg_read_elem(11, 0, 4) as u32)
+        };
+        assert_eq!(run(vector_alu_word(0x01, 1, 1, 2, 3), false), 20.0); // vfredusum
+        assert_eq!(run(vector_alu_word(0x03, 1, 1, 2, 3), false), 20.0); // vfredosum
+        assert_eq!(run(vector_alu_word(0x05, 1, 1, 2, 3), false), 1.0); // vfredmin
+        assert_eq!(run(vector_alu_word(0x07, 1, 1, 2, 3), false), 10.0); // vfredmax
+        assert_eq!(run(vector_alu_word(0x01, 1, 0, 2, 3), true), 14.0); // masked sum
+
+        // vl=0 leaves vd[0] untouched.
+        let raw = vector_alu_word(0x01, 1, 1, 2, 3);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vl = 0;
+        cpu.vreg_write_elem(11, 0, 4, 0xDEAD_BEEF);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0xDEAD_BEEF);
+
+        // An all-masked sum canonicalizes a NaN accumulator.
+        let raw = vector_alu_word(0x01, 1, 0, 2, 3);
+        let mut cpu = fp32_cpu(raw);
+        cpu.vreg_write_elem(3, 0, 4, u64::from(0x7FC0_0000u32));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), u64::from(fp::CANONICAL_F32));
+
+        // Reductions cannot be restarted from a non-zero vstart.
+        let raw = vector_alu_word(0x01, 1, 1, 2, 3);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vstart = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_fp_reserved_encodings_trap() {
+        // vfrec7.vf/vfrsqrt7 are deferred until the reciprocal tables land.
+        expect_vector_trap(&[vector_alu_word(0x13, 1, 1, 2, 5)]);
+        expect_vector_trap(&[vector_alu_word(0x13, 1, 1, 2, 4)]);
+        // Unknown funct6 in the FP operand class.
+        expect_vector_trap(&[vector_alu_word(0x14, 1, 1, 2, 0)]);
+        // vfmv.f.s and vfmv.s.f are fixed unmasked forms.
+        expect_vector_trap(&[vector_alu_word(0x10, 1, 0, 2, 0)]);
+        expect_vector_trap(&[vector_alu_word(0x17, 5, 1, 2, 1)]);
+
+        // FP16 is outside the profile: a legal vfadd encoding still traps
+        // at SEW=16 (and at SEW=8) once FS is on.
+        for vtype in [0u64, 0x08] {
+            let raw = vector_alu_word(0x00, 1, 1, 2, 3);
+            let mut cpu = fp32_cpu(raw);
+            cpu.csr_mut().vtype = vtype;
+            cpu.csr_mut().vl = 0;
+            cpu.exec(1).unwrap();
+            assert_eq!(cpu.csr().mcause, 2, "vtype={vtype}");
+            assert_eq!(cpu.csr().mtval, u64::from(raw));
+        }
     }
 }
