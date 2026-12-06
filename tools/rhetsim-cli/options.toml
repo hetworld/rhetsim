@@ -250,6 +250,12 @@ help = "Bytes fed to the second UART as guest input"
 help_section = "Manifest options"
 
 [[option]]
+name = "--aux-uart-input-fifo"
+arg = "<path>"
+help = "Live keyboard bytes from a FIFO to the auxiliary UART (requires --aux-uart-log)"
+help_section = "Manifest options"
+
+[[option]]
 name = "--uart-input-delay-ms"
 arg = "<n>"
 help = "Guest-time delay before the console input is injected"

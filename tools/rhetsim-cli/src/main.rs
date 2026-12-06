@@ -38,6 +38,7 @@ use rhetsim_virtio::{NullKicker, VirtioBackend, VirtioMmio, VirtioPci, VIRTIO_MM
 use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::io::{Read as IoRead, Write as IoWrite};
+use std::os::fd::FromRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1623,6 +1624,15 @@ pub(crate) fn boot_riscv_linux(
     };
     let uart_input = parsed.str("--uart-input").map(|path| read_input(&path));
     let aux_uart_input = parsed.str("--aux-uart-input").map(|path| read_input(&path));
+    let aux_uart_input_fifo = parsed.str("--aux-uart-input-fifo");
+    if aux_uart_input_fifo.is_some() && aux_console_out.is_none() {
+        error!(
+            target: "console",
+            "--aux-uart-input-fifo requires --aux-uart-log (the aux UART is only \
+             instantiated when its output is captured)"
+        );
+        std::process::exit(2);
+    }
     let uart_input_at = parsed
         .num("--uart-input-delay-ms", 0)
         .saturating_mul(timebase_hz / 1000);
@@ -1689,6 +1699,21 @@ pub(crate) fn boot_riscv_linux(
         }))
     } else {
         None
+    };
+
+    // Live keyboard input for the auxiliary UART. The reader opens a FIFO and
+    // pushes bytes into whichever aux UART the current boot instantiated; the
+    // slot is replaced on every reboot.
+    let aux_uart_slot: Arc<Mutex<Option<Arc<rhetsim_io_uart::Uart>>>> = Arc::new(Mutex::new(None));
+    let _aux_input_thread = match aux_uart_input_fifo {
+        Some(path) => {
+            if !require_fifo(&path, "--aux-uart-input-fifo") {
+                std::process::exit(2);
+            }
+            let slot = Arc::clone(&aux_uart_slot);
+            Some(std::thread::spawn(move || aux_uart_fifo_loop(&path, slot)))
+        }
+        None => None,
     };
 
     let mut all_output = Vec::new();
@@ -1811,6 +1836,9 @@ pub(crate) fn boot_riscv_linux(
             )
             .unwrap();
             info!(target: "boot", "  AUX UART @ 0x{:08X}  ({})", base, aux_uart_id);
+            if let Ok(mut slot) = aux_uart_slot.lock() {
+                *slot = Some(aux.clone());
+            }
             Some(aux)
         } else {
             None
@@ -3503,6 +3531,66 @@ fn parse_timed_uart_inputs(
             (millis.saturating_mul(timebase_hz / 1000), data)
         })
         .collect()
+}
+
+/// Require `path` to be an existing FIFO; print a clear error otherwise.
+fn require_fifo(path: &str, flag: &str) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.file_type().is_fifo() => true,
+        Ok(_) => {
+            error!(target: "console", "{flag} '{path}' is not a FIFO (create it with mkfifo)");
+            false
+        }
+        Err(error) => {
+            error!(target: "console", "{flag} '{path}': {error}");
+            false
+        }
+    }
+}
+
+/// Push host bytes from an auxiliary-UART FIFO into the current boot's UART.
+/// The FIFO is opened non-blocking so startup does not wait for a writer.
+fn aux_uart_fifo_loop(path: &str, slot: Arc<Mutex<Option<Arc<rhetsim_io_uart::Uart>>>>) {
+    let Ok(c_path) = std::ffi::CString::new(path) else {
+        error!(target: "console", "aux UART FIFO path contains a NUL byte");
+        return;
+    };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        error!(
+            target: "console",
+            "Failed to open aux UART FIFO '{path}': {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut buf = [0u8; 256];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(n) => {
+                let uart = slot.lock().ok().and_then(|slot| slot.clone());
+                if let Some(uart) = uart {
+                    uart.push_input(&buf[..n]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                warn!(target: "console", "aux UART FIFO '{path}' read failed: {error}");
+                break;
+            }
+        }
+    }
 }
 
 fn parse_mem_dump_spec(spec: &str) -> (u64, usize) {
