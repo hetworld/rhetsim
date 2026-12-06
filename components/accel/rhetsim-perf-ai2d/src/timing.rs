@@ -135,20 +135,18 @@ impl Ai2dTiming {
         let px_ns = if pixels == 0 || px_denominator == 0 {
             0
         } else {
-            ((u128::from(pixels) * 1_000_000_000 + px_denominator - 1) / px_denominator) as u64
+            (u128::from(pixels) * 1_000_000_000).div_ceil(px_denominator) as u64
         };
         let sram_ns = if bytes == 0 || self.sram_bytes_per_ns == 0 {
             0
         } else {
-            ((u128::from(bytes) + u128::from(self.sram_bytes_per_ns) - 1)
-                / u128::from(self.sram_bytes_per_ns)) as u64
+            u128::from(bytes).div_ceil(u128::from(self.sram_bytes_per_ns)) as u64
         };
         let compute_ns = px_ns.max(sram_ns);
         let transfer_ns = if bytes == 0 || self.ddr_bytes_per_ns == 0 {
             0
         } else {
-            ((u128::from(bytes) + u128::from(self.ddr_bytes_per_ns) - 1)
-                / u128::from(self.ddr_bytes_per_ns)) as u64
+            u128::from(bytes).div_ceil(u128::from(self.ddr_bytes_per_ns)) as u64
         };
         let memory_ns = jobs
             .saturating_mul(self.dma_latency_ns)
