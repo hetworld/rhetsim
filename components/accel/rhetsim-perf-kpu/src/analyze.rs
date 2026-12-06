@@ -71,6 +71,10 @@ pub enum AnalyzeError {
         functional: u64,
         replay: u64,
     },
+    StepLimit {
+        job: usize,
+        steps: u64,
+    },
     ProgramCounterBelowStart {
         job: usize,
         pc: u32,
@@ -117,6 +121,9 @@ impl fmt::Display for AnalyzeError {
                 f,
                 "job {job}: replay executed {replay} instructions, functional model {functional}"
             ),
+            AnalyzeError::StepLimit { job, steps } => {
+                write!(f, "job {job}: replay exceeded its step budget at {steps}")
+            }
             AnalyzeError::ProgramCounterBelowStart { job, pc, start } => {
                 write!(f, "job {job}: pc {pc:#010x} below start {start:#010x}")
             }
@@ -135,6 +142,47 @@ impl fmt::Display for AnalyzeError {
 }
 
 impl std::error::Error for AnalyzeError {}
+
+/// Result of replaying one job without a functional step oracle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobReplay {
+    pub work: KpuWork,
+    pub steps: u64,
+}
+
+/// Replay a single job's program/table without a functional step oracle.
+///
+/// This is the performance device's entry point: the program and tensor
+/// table come from the device's own DDR snapshot, and `step_limit` is the
+/// same budget the functional interpreter would use.
+pub fn replay_job(
+    job: usize,
+    program: &[u8],
+    tensor_table: &[u8],
+    start_pc: u32,
+    end_pc: u32,
+    step_limit: u64,
+) -> Result<JobReplay, AnalyzeError> {
+    if program.is_empty() {
+        return Err(AnalyzeError::EmptyProgram { job });
+    }
+    if tensor_table.len() != 512 {
+        return Err(AnalyzeError::MissingTensorTable { job });
+    }
+    if end_pc < start_pc {
+        return Err(AnalyzeError::ProgramCounterBelowStart {
+            job,
+            pc: end_pc,
+            start: start_pc,
+        });
+    }
+    let mut replay = Replay::new(program, tensor_table, start_pc, end_pc);
+    let steps = replay.run(job, step_limit)?;
+    Ok(JobReplay {
+        work: replay.work,
+        steps,
+    })
+}
 
 /// Replay every trace and cross-check its instruction count.
 pub fn analyze(traces: &[KpuJobTrace]) -> Result<Analysis, AnalyzeError> {
@@ -160,54 +208,27 @@ pub fn analyze(traces: &[KpuJobTrace]) -> Result<Analysis, AnalyzeError> {
 }
 
 fn analyze_job(job: usize, trace: &KpuJobTrace) -> Result<(KpuWork, u64), AnalyzeError> {
-    if trace.program.is_empty() {
-        return Err(AnalyzeError::EmptyProgram { job });
-    }
-    if trace.tensor_table.len() != 512 {
-        return Err(AnalyzeError::MissingTensorTable { job });
-    }
-    if trace.end_pc < trace.start_pc {
-        return Err(AnalyzeError::ProgramCounterBelowStart {
+    match replay_job(
+        job,
+        &trace.program,
+        &trace.tensor_table,
+        trace.start_pc,
+        trace.end_pc,
+        trace.functional_steps,
+    ) {
+        Ok(replay) if replay.steps == trace.functional_steps => Ok((replay.work, replay.steps)),
+        Ok(replay) => Err(AnalyzeError::StepMismatch {
             job,
-            pc: trace.end_pc,
-            start: trace.start_pc,
-        });
-    }
-    let mut replay = Replay::new(trace);
-    let mut steps = 0u64;
-    loop {
-        if replay.pc > trace.end_pc {
-            break;
-        }
-        if replay.pc < trace.start_pc {
-            return Err(AnalyzeError::ProgramCounterBelowStart {
-                job,
-                pc: replay.pc,
-                start: trace.start_pc,
-            });
-        }
-        if steps > trace.functional_steps {
-            return Err(AnalyzeError::StepMismatch {
-                job,
-                functional: trace.functional_steps,
-                replay: steps,
-            });
-        }
-        let (insn, used) = replay.fetch(job)?;
-        steps += 1;
-        match replay.execute(job, &insn, used)? {
-            Flow::Next(pc) => replay.pc = pc,
-            Flow::Stop => break,
-        }
-    }
-    if steps != trace.functional_steps {
-        return Err(AnalyzeError::StepMismatch {
+            functional: trace.functional_steps,
+            replay: replay.steps,
+        }),
+        Err(AnalyzeError::StepLimit { job, steps }) => Err(AnalyzeError::StepMismatch {
             job,
             functional: trace.functional_steps,
             replay: steps,
-        });
+        }),
+        Err(other) => Err(other),
     }
-    Ok((replay.work, steps))
 }
 
 struct Shape {
@@ -240,7 +261,9 @@ enum Flow {
 }
 
 struct Replay<'a> {
-    trace: &'a KpuJobTrace,
+    program: &'a [u8],
+    start_pc: u32,
+    end_pc: u32,
     gpr: [u32; 32],
     shape: [u64; 8],
     l2: HashMap<u32, u8>,
@@ -256,20 +279,22 @@ struct Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
-    fn new(trace: &'a KpuJobTrace) -> Self {
+    fn new(program: &'a [u8], tensor_table: &[u8], start_pc: u32, end_pc: u32) -> Self {
         let mut l2 = HashMap::new();
-        for (index, byte) in trace.tensor_table.iter().enumerate() {
+        for (index, byte) in tensor_table.iter().enumerate() {
             l2.insert(index as u32, *byte);
         }
         // The functional model mirrors the 512-byte tensor table into L2
-        // bank 0 before every job; the trace carries that table.
+        // bank 0 before every job; the probe/device input carries that table.
         let work = KpuWork {
-            ddr_read_bytes: trace.tensor_table.len() as u64,
-            l2_write_bytes: trace.tensor_table.len() as u64,
+            ddr_read_bytes: tensor_table.len() as u64,
+            l2_write_bytes: tensor_table.len() as u64,
             ..KpuWork::default()
         };
         Self {
-            trace,
+            program,
+            start_pc,
+            end_pc,
             gpr: [0; 32],
             shape: [0; 8],
             l2,
@@ -280,23 +305,51 @@ impl<'a> Replay<'a> {
             pdp: PdpState::default(),
             mfu: MfuAct1Config::default(),
             weight_rows: Vec::new(),
-            pc: trace.start_pc,
+            pc: start_pc,
             work,
         }
     }
 
+    /// Execute until the program stops or `step_limit` instructions are
+    /// reached. The step limit is the functional interpreter's budget.
+    fn run(&mut self, job: usize, step_limit: u64) -> Result<u64, AnalyzeError> {
+        let mut steps = 0u64;
+        loop {
+            if self.pc > self.end_pc {
+                break;
+            }
+            if self.pc < self.start_pc {
+                return Err(AnalyzeError::ProgramCounterBelowStart {
+                    job,
+                    pc: self.pc,
+                    start: self.start_pc,
+                });
+            }
+            if steps >= step_limit {
+                return Err(AnalyzeError::StepLimit { job, steps });
+            }
+            let (insn, used) = self.fetch(job)?;
+            steps += 1;
+            match self.execute(job, &insn, used)? {
+                Flow::Next(pc) => self.pc = pc,
+                Flow::Stop => break,
+            }
+        }
+        Ok(steps)
+    }
+
     fn fetch(&mut self, job: usize) -> Result<(Decoded, usize), AnalyzeError> {
-        let offset = self.pc.wrapping_sub(self.trace.start_pc) as usize;
-        if offset + 2 > self.trace.program.len() {
+        let offset = self.pc.wrapping_sub(self.start_pc) as usize;
+        if offset + 2 > self.program.len() {
             return Err(AnalyzeError::ProgramOutOfRange { job, pc: self.pc });
         }
-        let half = u16::from_le_bytes([self.trace.program[offset], self.trace.program[offset + 1]]);
+        let half = u16::from_le_bytes([self.program[offset], self.program[offset + 1]]);
         let opcode = (half & 0x7f) as u8;
         let used = if isa::is_16bit(opcode) { 2 } else { 4 };
-        if offset + used > self.trace.program.len() {
+        if offset + used > self.program.len() {
             return Err(AnalyzeError::ProgramOutOfRange { job, pc: self.pc });
         }
-        let (insn, _) = isa::decode(&self.trace.program[offset..offset + used], 0)
+        let (insn, _) = isa::decode(&self.program[offset..offset + used], 0)
             .ok_or(AnalyzeError::Decode { job, pc: self.pc })?;
         self.work.instructions = self.work.instructions.saturating_add(1);
         self.work.fetch_bytes = self.work.fetch_bytes.saturating_add(2 + used as u64);
@@ -1287,6 +1340,32 @@ mod tests {
             "tensor-table mirror is modeled per job"
         );
         assert_eq!(analysis.work.l2_write_bytes, 512);
+    }
+
+    #[test]
+    fn replay_without_oracle_returns_steps_and_work() {
+        let bytes = program(&[
+            ("ADDI", &[("rd", 1), ("rs", 0), ("imm", 1)]),
+            ("END", &[("rs", 0)]),
+        ]);
+        let replay = replay_job(0, &bytes, &table(), 0x100, 0x1000, 100).expect("replay");
+        assert_eq!(replay.steps, 2);
+        assert_eq!(replay.work.instructions, 2);
+        assert_eq!(replay.work.ddr_read_bytes, 512);
+        assert_eq!(replay.work.l2_write_bytes, 512);
+    }
+
+    #[test]
+    fn replay_step_limit_is_reported() {
+        let bytes = program(&[
+            ("ADDI", &[("rd", 1), ("rs", 1), ("imm", 1)]),
+            ("BEQ", &[("rs1", 0), ("rs2", 0), ("offset", 0xffc)]),
+        ]);
+        let err = replay_job(0, &bytes, &table(), 0x100, 0x1000, 10).expect_err("limit");
+        match err {
+            AnalyzeError::StepLimit { steps, .. } => assert_eq!(steps, 10),
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]

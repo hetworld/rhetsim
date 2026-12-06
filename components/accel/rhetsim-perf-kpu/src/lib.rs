@@ -21,5 +21,5 @@ pub mod report;
 pub mod timing;
 pub mod work;
 
-pub use analyze::{analyze, Analysis, AnalyzeError, KpuJobTrace};
+pub use analyze::{analyze, replay_job, Analysis, AnalyzeError, JobReplay, KpuJobTrace};
 pub use work::{KpuInstructionCounts, KpuWork};
