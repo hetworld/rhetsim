@@ -311,3 +311,6 @@ We welcome issues, discussions, and pull requests. The project follows standard 
 ## License
 
 RhetSim is licensed under the [Apache License 2.0](./LICENSE).
+
+Copyright 2026 OpenFunTech. RhetSim is developed in the
+[HetWorld Community](https://github.com/hetworld); see [NOTICE](./NOTICE).
