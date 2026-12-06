@@ -2408,6 +2408,10 @@ impl RiscvCpu {
         if vt & (1u64 << 63) != 0 || (vt >> 8) != 0 {
             return None;
         }
+        // vta/vma (bits 6/7) are accepted but deliberately not decoded:
+        // an agnostic destination may be left undisturbed, and every loop
+        // here writes only lanes in [vstart, vl) that pass the mask. The
+        // policy is pinned by test_vector_vta_vma_policy.
         let (lmul_num, lmul_den) = match vt & 7 {
             0 => (1, 1),
             1 => (2, 1),
@@ -9728,5 +9732,98 @@ mod tests {
         cpu.exec(1).unwrap();
         assert_eq!(cpu.csr().mcause, 2);
         assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_vta_vma_policy() {
+        // Agnostic (vta/vma=1) permits undisturbed; this model always keeps
+        // tail lanes and masked-off lanes unchanged. Pin all four bit
+        // combinations with sentinel pre-fills.
+        for policy in [0x00u64, 0x40, 0x80, 0xC0] {
+            // Masked vadd.vv with vl=8 (< VLMAX=16) and mask 0x55.
+            let mut cpu = vector_cpu(&[vector_alu_word(0x00, 0, 0, 2, 3)]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = policy; // e8, m1 plus the ta/ma bits
+            cpu.csr_mut().vl = 8;
+            for i in 0..16u64 {
+                cpu.vreg_write_elem(11, i, 1, 0xEE);
+                cpu.vreg_write_elem(2, i, 1, i);
+                cpu.vreg_write_elem(3, i, 1, 0x10);
+            }
+            for bit in [0u64, 2, 4, 6] {
+                cpu.vmask_set(0, bit);
+            }
+            cpu.exec(1).unwrap();
+            for i in 0..16u64 {
+                let expected = if matches!(i, 0 | 2 | 4 | 6) {
+                    i + 0x10
+                } else {
+                    0xEE
+                };
+                assert_eq!(
+                    cpu.vreg_read_elem(11, i, 1),
+                    expected,
+                    "policy={policy:#x} lane={i}"
+                );
+            }
+            assert_eq!(cpu.csr().vtype & 0xC0, policy);
+
+            // Masked vle8.v: only active lanes load.
+            let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 0, 0, 0, 0, 1, 8)]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = policy;
+            cpu.csr_mut().vl = 8;
+            cpu.regs[1] = 0x8000_0200;
+            for i in 0..8u64 {
+                cpu.phys_write(0x8000_0200 + i, 1, 0x30 + i);
+            }
+            for i in 0..16u64 {
+                cpu.vreg_write_elem(8, i, 1, 0xEE);
+            }
+            for bit in [0u64, 2, 4, 6] {
+                cpu.vmask_set(0, bit);
+            }
+            cpu.exec(1).unwrap();
+            for i in 0..16u64 {
+                let expected = if matches!(i, 0 | 2 | 4 | 6) {
+                    0x30 + i
+                } else {
+                    0xEE
+                };
+                assert_eq!(
+                    cpu.vreg_read_elem(8, i, 1),
+                    expected,
+                    "policy={policy:#x} lane={i}"
+                );
+            }
+
+            // Masked vslideup.vi offset 1.
+            let mut cpu = vector_cpu(&[vector_alu_word(0x0E, 3, 0, 2, 1)]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = policy;
+            cpu.csr_mut().vl = 8;
+            for i in 0..16u64 {
+                cpu.vreg_write_elem(11, i, 1, 0xEE);
+                cpu.vreg_write_elem(2, i, 1, i);
+            }
+            for bit in [0u64, 2, 4, 6] {
+                cpu.vmask_set(0, bit);
+            }
+            cpu.exec(1).unwrap();
+            for i in 0..16u64 {
+                let expected = match i {
+                    0 => 0xEE, // active but below the slide offset
+                    2 => 1,
+                    4 => 3,
+                    6 => 5,
+                    _ => 0xEE,
+                };
+                assert_eq!(
+                    cpu.vreg_read_elem(11, i, 1),
+                    expected,
+                    "policy={policy:#x} lane={i}"
+                );
+            }
+        }
     }
 }
