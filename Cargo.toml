@@ -9,6 +9,7 @@ members = [
     "crates/rhetsim-runtime",
     "crates/rhetsim-tcg",
     "crates/rhetsim-compat",
+    "components/accel/rhetsim-perf-kpu",
     "components/cpu/rhetsim-cpu-arm",
     "components/cpu/rhetsim-cpu-riscv",
     "components/cpu/rhetsim-cpu-x86",
@@ -56,6 +57,7 @@ rhetsim-misc-k230 = { path = "components/misc/rhetsim-misc-k230" }
 rhetsim-dtb      = { path = "crates/rhetsim-dtb" }
 rhetsim-runtime  = { path = "crates/rhetsim-runtime" }
 rhetsim-tcg      = { path = "crates/rhetsim-tcg" }
+rhetsim-perf-kpu = { path = "components/accel/rhetsim-perf-kpu" }
 serde            = { version = "1", features = ["derive"] }
 serde_json       = "1"
 thiserror        = "1"
