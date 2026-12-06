@@ -1125,6 +1125,7 @@ impl RiscvCpu {
                 self.pc = state.exit_pc;
                 self.insn_count += 1;
                 if self.priv_mode != csr::PRV_M {
+                    self.cur_raw = state.raw_insn as u32;
                     self.illegal_insn();
                 } else {
                     let (pc, mode) = self.csr.mret();
@@ -1140,6 +1141,7 @@ impl RiscvCpu {
                 if self.priv_mode < csr::PRV_S
                     || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TSR != 0)
                 {
+                    self.cur_raw = state.raw_insn as u32;
                     self.illegal_insn();
                 } else {
                     let (pc, mode) = self.csr.sret();
@@ -1153,6 +1155,7 @@ impl RiscvCpu {
                 self.pc = state.exit_pc;
                 self.insn_count += 1;
                 if self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TW != 0 {
+                    self.cur_raw = state.raw_insn as u32;
                     self.illegal_insn();
                 } else {
                     self.wfi = true;
@@ -1170,6 +1173,7 @@ impl RiscvCpu {
                 if self.priv_mode < csr::PRV_S
                     || (self.priv_mode == csr::PRV_S && self.csr.mstatus & csr::MSTATUS_TVM != 0)
                 {
+                    self.cur_raw = state.raw_insn as u32;
                     self.illegal_insn();
                 } else {
                     self.pc += 4;

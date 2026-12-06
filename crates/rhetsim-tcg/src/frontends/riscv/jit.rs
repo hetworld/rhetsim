@@ -921,28 +921,28 @@ impl RiscvFrontend {
                         builder.seal_block(nb);
                     }
                     Instruction::Mret => {
-                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_MRET, idx, 0);
+                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_MRET, idx, raw);
                         builder.ins().jump(exit_block, &[]);
                         let nb = builder.create_block();
                         builder.switch_to_block(nb);
                         builder.seal_block(nb);
                     }
                     Instruction::Sret => {
-                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_SRET, idx, 0);
+                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_SRET, idx, raw);
                         builder.ins().jump(exit_block, &[]);
                         let nb = builder.create_block();
                         builder.switch_to_block(nb);
                         builder.seal_block(nb);
                     }
                     Instruction::Wfi => {
-                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_WFI, idx, 0);
+                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_WFI, idx, raw);
                         builder.ins().jump(exit_block, &[]);
                         let nb = builder.create_block();
                         builder.switch_to_block(nb);
                         builder.seal_block(nb);
                     }
                     Instruction::SfenceVma { .. } => {
-                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_SFENCE, idx, 0);
+                        emit_exit_insn(&mut builder, state_ptr, insn_pc, EXIT_SFENCE, idx, raw);
                         builder.ins().jump(exit_block, &[]);
                         let nb = builder.create_block();
                         builder.switch_to_block(nb);
