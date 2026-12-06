@@ -7,6 +7,8 @@ use crate::profile::{IsaExtensions, RiscvCpuType};
 
 // Vector extension (RVV 1.0)
 pub const VSTART: u16 = 0x008;
+pub const VXSAT: u16 = 0x009;
+pub const VXRM: u16 = 0x00A;
 pub const VCSR: u16 = 0x00F;
 pub const VL: u16 = 0xC20;
 pub const VTYPE: u16 = 0xC21;
@@ -96,6 +98,7 @@ pub const MSTATUS_SPP: u64 = 1 << 8;
 pub const MSTATUS_MPP_MASK: u64 = 3 << 11;
 pub const MSTATUS_MPP_M: u64 = 3 << 11;
 pub const MSTATUS_FS_MASK: u64 = 3 << 13;
+pub const MSTATUS_FS_INITIAL: u64 = 1 << 13;
 pub const MSTATUS_FS_DIRTY: u64 = 3 << 13;
 /// Vector state status (Off/Initial/Clean/Dirty).
 pub const MSTATUS_VS_MASK: u64 = 3 << 9;
@@ -153,7 +156,7 @@ const SSTATUS_WRITABLE: u64 = MSTATUS_SIE
 /// (`mstatus.VS != Off`); a disabled access raises an illegal instruction
 /// that the RT-Smart trap handler recovers by enabling VS and retrying.
 pub fn is_vector_csr(addr: u16) -> bool {
-    matches!(addr, VSTART | VCSR | VL | VTYPE | VLENB)
+    matches!(addr, VSTART | VXSAT | VXRM | VCSR | VL | VTYPE | VLENB)
 }
 
 // ── mie/mip bit positions ─────────────────────────────────────
@@ -297,6 +300,8 @@ impl CsrFile {
     pub fn read(&self, addr: u16, insn_count: u64) -> Option<u64> {
         match addr {
             VSTART => Some(self.vstart),
+            VXSAT => Some(self.vcsr & 1),
+            VXRM => Some((self.vcsr >> 1) & 3),
             VCSR => Some(self.vcsr),
             VL => Some(self.vl),
             VTYPE => Some(self.vtype),
@@ -365,6 +370,8 @@ impl CsrFile {
     pub fn write(&mut self, addr: u16, val: u64) {
         match addr {
             VSTART => self.vstart = val,
+            VXSAT => self.vcsr = (self.vcsr & !1u64) | (val & 1),
+            VXRM => self.vcsr = (self.vcsr & !0x6u64) | ((val & 3) << 1),
             VCSR => self.vcsr = val & 0x7,
             FFLAGS => self.fcsr = (self.fcsr & !0x1F) | (val as u32 & 0x1F),
             FRM => self.fcsr = (self.fcsr & !(0x7 << 5)) | ((val as u32 & 0x7) << 5),
@@ -1019,5 +1026,18 @@ mod tests {
         assert_eq!(csr2.satp, 0xDEF0);
         assert_eq!(csr2.stimecmp, u64::MAX);
         assert!(!csr2.sstc_active);
+    }
+
+    #[test]
+    fn test_vector_vxsat_vxrm_aliases() {
+        let mut csr = CsrFile::new(0);
+        csr.write(VXRM, 2);
+        assert_eq!(csr.read(VXRM, 0), Some(2));
+        csr.write(VXSAT, 1);
+        assert_eq!(csr.read(VXSAT, 0), Some(1));
+        assert_eq!(csr.read(VCSR, 0), Some(0b101));
+        csr.write(VCSR, 0b110);
+        assert_eq!(csr.read(VXRM, 0), Some(3));
+        assert_eq!(csr.read(VXSAT, 0), Some(0));
     }
 }

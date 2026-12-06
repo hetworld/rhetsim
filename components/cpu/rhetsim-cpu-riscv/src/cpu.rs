@@ -2442,7 +2442,10 @@ impl RiscvCpu {
             // vncvt.x.x.w is OPIVX with vs1=0; vnsrl.wv/wx are not modelled.
             0x2C => funct3 == 4 && vm == 1 && rs1 == 0,
             // Widening integer add/sub/mul/macc (vv/vx and .wv/.wx).
-            0x30..=0x38 | 0x3B..=0x3F => matches!(funct3, 2 | 6),
+            // vwmaccus has only the .vx form (0x3E funct3=6); 0x39 is
+            // reserved and 0x3A (vwmulsu) is handled separately.
+            0x30..=0x38 | 0x3B..=0x3D | 0x3F => matches!(funct3, 2 | 6),
+            0x3E => funct3 == 6,
             0x39 | 0x3A => false,
             _ => false,
         }
@@ -2631,7 +2634,7 @@ impl RiscvCpu {
     }
 
     fn vector_alu(&mut self, raw: u32, funct3: u8, vd: u8, vs2: u8, rs1: u8) -> bool {
-        let (sew, _lmul_num, _lmul_den, vlmax) = match self.vector_config() {
+        let (sew, lmul_num, lmul_den, vlmax) = match self.vector_config() {
             Some(cfg) => cfg,
             None => {
                 self.illegal_insn();
@@ -2917,7 +2920,12 @@ impl RiscvCpu {
 
         // OPMVV/OPMVX integer reductions (vredsum/vredand/.../vredmax):
         // vd[0] = vs1[0] op vs2[0..vl]; only element 0 of vd is written.
+        // Reductions cannot be restarted, so a non-zero vstart is reserved.
         if funct3 == 2 && funct6 <= 0x07 {
+            if self.csr.vstart != 0 {
+                self.illegal_insn();
+                return false;
+            }
             let mut acc = self.vreg_read_elem(rs1, 0, sew);
             for i in start..vl {
                 if vm == 0 && !self.vmask_bit(i) {
@@ -3041,11 +3049,16 @@ impl RiscvCpu {
 
         // Widening integer add/sub/multiply and multiply-accumulate. The
         // destination element is 2*SEW; results wider than 64 bits (SEW=64)
-        // are not modelled yet.
+        // are reserved because ELEN=64 (EEW=2*SEW must not exceed ELEN).
         if (0x30..=0x38).contains(&funct6) || (0x3B..=0x3F).contains(&funct6) {
             let wide = sew * 2;
             let wide_bits = bits * 2;
             if wide_bits > 64 {
+                self.illegal_insn();
+                return false;
+            }
+            // Widening uses EMUL = 2*LMUL; RVV requires EMUL <= 8.
+            if lmul_num * 2 > lmul_den * 8 {
                 self.illegal_insn();
                 return false;
             }
@@ -3065,12 +3078,14 @@ impl RiscvCpu {
             };
             let (a_signed, b_signed) = match funct6 {
                 0x30 | 0x32 | 0x34 | 0x36 | 0x38 | 0x3C => (false, false),
-                0x3E => (false, true), // vwmaccus: unsigned vs2 x signed vs1
-                0x3F => (true, false), // vwmaccsu: signed vs2 x unsigned vs1
+                // vwmaccus: signed vs2 x unsigned vs1 (only .vx exists).
+                0x3E => (true, false),
+                // vwmaccsu: unsigned vs2 x signed vs1.
+                0x3F => (false, true),
                 _ => (true, true),
             };
             let wide_b = (0x34..=0x37).contains(&funct6);
-            let sub = (0x32..=0x37).contains(&funct6);
+            let sub = matches!(funct6, 0x32 | 0x33 | 0x36 | 0x37);
             let mul = funct6 >= 0x38;
             let acc = funct6 >= 0x3C;
             for i in start..vl {
@@ -3078,14 +3093,14 @@ impl RiscvCpu {
                 if !active {
                     continue;
                 }
-                let a = ext(self.vreg_read_elem(vs2, i, sew), bits, a_signed);
-                let b = if wide_b {
-                    if funct3 == 6 {
-                        self.regs[rs1 as usize] & wide_mask
-                    } else {
-                        self.vreg_read_elem(rs1, i, wide) & wide_mask
-                    }
-                } else if funct3 == 6 {
+                // For .wv/.wx the first source (vs2) is the wide operand and
+                // vs1/rs1 is the narrow one; other forms read both at SEW.
+                let a = if wide_b {
+                    self.vreg_read_elem(vs2, i, wide) & wide_mask
+                } else {
+                    ext(self.vreg_read_elem(vs2, i, sew), bits, a_signed)
+                };
+                let b = if funct3 == 6 {
                     ext(self.regs[rs1 as usize], bits, b_signed)
                 } else {
                     ext(self.vreg_read_elem(rs1, i, sew), bits, b_signed)
@@ -6188,6 +6203,93 @@ mod tests {
         cpu.exec(1).unwrap();
         assert_eq!(cpu.vreg_read_elem(2, 0, 2), 16);
         assert_eq!(cpu.vreg_read_elem(2, 1, 2), 0xFFFD);
+    }
+
+    #[test]
+    fn test_vector_widening_wv_operand_order() {
+        // .wv reads vs2 at 2*SEW and vs1 at SEW; the old code had them
+        // reversed and treated the wv add forms as subtractions.
+        let run = |funct6: u32| -> [u64; 2] {
+            let raw = vector_alu_word(funct6, 2, 1, 4, 6);
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8, m1
+            cpu.csr_mut().vl = 2;
+            cpu.vreg_write_elem(4, 0, 2, 0x0100);
+            cpu.vreg_write_elem(4, 1, 2, 0x00FF);
+            cpu.vreg_write_elem(6, 0, 1, 0x20);
+            cpu.vreg_write_elem(6, 1, 1, 0x02);
+            cpu.exec(1).unwrap();
+            [cpu.vreg_read_elem(11, 0, 2), cpu.vreg_read_elem(11, 1, 2)]
+        };
+        assert_eq!(run(0x34), [0x0120, 0x0101]); // vwaddu.wv
+        assert_eq!(run(0x35), [0x0120, 0x0101]); // vwadd.wv
+        assert_eq!(run(0x36), [0x00E0, 0x00FD]); // vwsubu.wv
+    }
+
+    #[test]
+    fn test_vector_widening_mixed_sign() {
+        // vwmaccsu.vv: unsigned vs2 x signed vs1.
+        let raw = vector_alu_word(0x3F, 2, 1, 4, 6);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(4, 0, 1, 0xFF);
+        cpu.vreg_write_elem(6, 0, 1, 0x02);
+        cpu.vreg_write_elem(11, 0, 2, 10);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 2), 520);
+
+        // vwmaccus.vx: signed vs2 x unsigned rs1.
+        let raw = vector_alu_word(0x3E, 6, 1, 4, 10);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 1;
+        cpu.regs[10] = 0xFF;
+        cpu.vreg_write_elem(4, 0, 1, 0xFF);
+        cpu.vreg_write_elem(11, 0, 2, 300);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 2), 45);
+
+        // vwmaccus has no .vv form.
+        expect_vector_trap(&[vector_alu_word(0x3E, 2, 1, 4, 6)]);
+    }
+
+    #[test]
+    fn test_vector_widening_rejects_reserved_el_en() {
+        // SEW=64 widening would need a 128-bit destination element (ELEN=64).
+        let raw = vector_alu_word(0x30, 2, 1, 4, 6);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18; // e64, m1
+        cpu.csr_mut().vl = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // EMUL = 2*LMUL must not exceed 8.
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 3; // e8, m8
+        cpu.csr_mut().vl = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_reduction_traps_on_vstart() {
+        let raw = vector_alu_word(0x00, 2, 1, 4, 6); // vredsum.vs
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.csr_mut().vstart = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
     }
 
     #[test]
