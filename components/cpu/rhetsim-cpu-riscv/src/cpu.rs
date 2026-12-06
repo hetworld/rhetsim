@@ -43,6 +43,78 @@ struct MttcgContext {
     monitor: Arc<AtomicMonitor>,
 }
 
+/// Size of a vector register group in registers, as an exact rational.
+///
+/// The vector ISA derives an operand's EMUL from its element width (EEW),
+/// the configured SEW and LMUL: `EMUL = (EEW/SEW) * LMUL`. All widths and
+/// LMULs are powers of two, so the fraction is exact. Fractional EMULs
+/// occupy part of one register; Spike models them as `max(1, EMUL)` for
+/// stepping and treats alignment as vacuous.
+#[derive(Clone, Copy)]
+struct Emul {
+    num: u64,
+    den: u64,
+}
+
+impl Emul {
+    fn new(eew: u64, vsew: u64, lmul_num: u64, lmul_den: u64) -> Self {
+        Self {
+            num: eew * lmul_num,
+            den: vsew * lmul_den,
+        }
+    }
+
+    /// Register count used for group stepping and overlap intervals.
+    fn regs(self) -> u64 {
+        if self.num >= self.den {
+            self.num / self.den
+        } else {
+            1
+        }
+    }
+
+    /// RVV requires 1/8 <= EMUL <= 8.
+    fn legal(self) -> bool {
+        self.num * 8 >= self.den && self.num <= 8 * self.den
+    }
+
+    /// Group-base alignment: only integer EMULs constrain the register
+    /// number; fractional groups may start at any register.
+    fn aligned(self, base: u8) -> bool {
+        self.num < self.den || u64::from(base) % (self.num / self.den) == 0
+    }
+}
+
+/// Spike's `is_overlapped`: register-group intervals [start, start+size).
+fn groups_overlap(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool {
+    let a_size = a_size.max(1);
+    let b_size = b_size.max(1);
+    let a_end = a_start + a_size;
+    let b_end = b_start + b_size;
+    a_end.max(b_end) - a_start.min(b_start) < a_size + b_size
+}
+
+/// Alignment for a group of `regs` whole registers (whole-register moves).
+fn reg_group_aligned(base: u8, regs: u64) -> bool {
+    regs <= 1 || u64::from(base) % regs == 0
+}
+
+/// Spike's `is_overlapped_widen`, used when a narrow source is widened into
+/// a destination group of twice the size.
+fn groups_overlap_widen(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool {
+    let a_size = a_size.max(1);
+    let b_size = b_size.max(1);
+    let a_end = a_start + a_size;
+    let b_end = b_start + b_size;
+    if a_start < b_start
+        && groups_overlap(a_start, a_size, b_start, b_size)
+        && !groups_overlap(a_start, a_size, b_start + b_size, b_size)
+    {
+        return false;
+    }
+    a_end.max(b_end) - a_start.min(b_start) < a_size + b_size
+}
+
 /// RISC-V 本地中断输入线。
 ///
 /// 这些线由平台层连接到 CLINT/PLIC，CPU 在每次检查中断前轮询并同步到
@@ -2272,22 +2344,33 @@ impl RiscvCpu {
 
     /// Read element `idx` of the vector register group starting at `base`.
     fn vreg_read_elem(&self, base: u8, idx: u64, sew: u64) -> u64 {
-        let byte_off = idx * sew;
-        let reg = ((base as u64 + byte_off / Self::VREG_BYTES) % 32) as u8;
-        let start = (byte_off % Self::VREG_BYTES) as usize;
+        self.vreg_read_elem_at(base, idx * sew, sew)
+    }
+
+    /// Read `width` bytes at `byte_off` relative to the vector register
+    /// `base`. The offset may cross register boundaries; legal groups never
+    /// wrap past v31, but the register index keeps the `% 32` safety net.
+    fn vreg_read_elem_at(&self, base: u8, byte_off: u64, width: u64) -> u64 {
         let mut val = 0u64;
-        for i in 0..sew as usize {
-            val |= (self.vreg_read_byte(reg, start + i) as u64) << (i * 8);
+        for i in 0..width {
+            let off = byte_off + i;
+            let reg = ((u64::from(base) + off / Self::VREG_BYTES) % 32) as u8;
+            let byte = (off % Self::VREG_BYTES) as usize;
+            val |= u64::from(self.vreg_read_byte(reg, byte)) << (i * 8);
         }
         val
     }
 
     fn vreg_write_elem(&mut self, base: u8, idx: u64, sew: u64, val: u64) {
-        let byte_off = idx * sew;
-        let reg = ((base as u64 + byte_off / Self::VREG_BYTES) % 32) as u8;
-        let start = (byte_off % Self::VREG_BYTES) as usize;
-        for i in 0..sew as usize {
-            self.vreg_write_byte(reg, start + i, (val >> (i * 8)) as u8);
+        self.vreg_write_elem_at(base, idx * sew, sew, val);
+    }
+
+    fn vreg_write_elem_at(&mut self, base: u8, byte_off: u64, width: u64, val: u64) {
+        for i in 0..width {
+            let off = byte_off + i;
+            let reg = ((u64::from(base) + off / Self::VREG_BYTES) % 32) as u8;
+            let byte = (off % Self::VREG_BYTES) as usize;
+            self.vreg_write_byte(reg, byte, (val >> (i * 8)) as u8);
         }
     }
 
@@ -2407,10 +2490,11 @@ impl RiscvCpu {
     /// True when the vector load/store encoding is implemented.
     ///
     /// Called before any lane work so `vl == 0` and fully masked vectors
-    /// cannot silently execute an unsupported form. Architecturally reserved
-    /// fields and forms scheduled for K4.2 (indexed, strided segments,
-    /// multi-register whole-register moves, `vlm`/`vsm`) are rejected here
-    /// and must trap.
+    /// cannot silently execute an unsupported form. Reserved fields and
+    /// unknown unit-stride `sumop` values are rejected here and must trap.
+    /// Indexed forms (mop 1/3) now include segments; their encoded width is
+    /// the index EEW, not the data width (see `vector_load_store`).
+    #[allow(clippy::too_many_arguments)]
     fn ls_encoding_supported(
         funct3: u8,
         mop: u32,
@@ -2419,8 +2503,13 @@ impl RiscvCpu {
         nf: u32,
         mew: u32,
         store: bool,
+        vd: u8,
     ) -> bool {
         if mew != 0 || !matches!(funct3, 0 | 5 | 6 | 7) {
+            return false;
+        }
+        // Spike's VI_CHECK_LOAD require_vm: a masked load must not write v0.
+        if !store && vm == 0 && vd == 0 {
             return false;
         }
         match mop {
@@ -2436,10 +2525,31 @@ impl RiscvCpu {
             },
             // Strided forms; nf > 0 is a strided segment.
             2 => true,
-            // Indexed forms share the data/index EEW; segments are not
-            // modelled yet.
-            1 | 3 => nf == 0,
+            // Indexed (unordered/ordered) forms, optionally segmented.
+            1 | 3 => true,
             _ => false,
+        }
+    }
+
+    /// Vector memory access: load into or store from element `idx` of the
+    /// register group based at `vreg`, using `width` bytes.
+    fn vector_mem_access(
+        &mut self,
+        va: u64,
+        width: u64,
+        vreg: u8,
+        idx: u64,
+        store: bool,
+    ) -> Result<(), mmu::PageFault> {
+        if store {
+            let val = self.vreg_read_elem(vreg, idx, width);
+            self.translate(va, mmu::AccessType::Store, width)
+                .map(|pa| self.phys_write(pa, width as usize, val))
+        } else {
+            self.translate(va, mmu::AccessType::Load, width).map(|pa| {
+                let val = self.phys_read(pa, width as usize);
+                self.vreg_write_elem(vreg, idx, width, val);
+            })
         }
     }
 
@@ -2665,17 +2775,30 @@ impl RiscvCpu {
         (result, flags)
     }
 
+    /// Execute a vector load/store instruction.
+    ///
+    /// The encoded width has different meanings by form:
+    /// * unit-stride/strided (mop 0/2): the data EEW, so the data group has
+    ///   EMUL = (EEW/SEW) * LMUL;
+    /// * indexed (mop 1/3): the index EEW; the data EEW is the vtype SEW, so
+    ///   the index group has EMUL = (EEW/SEW) * LMUL and the data group has
+    ///   EMUL = LMUL.
+    ///
+    /// Segment field f starts at register `vd + f * max(1, EMUL)`; a
+    /// fractional LMUL still consumes one whole register per field. Operand
+    /// groups are range/alignment checked before the first element so
+    /// `vl == 0` cannot hide a reserved form.
     fn vector_load_store(&mut self, raw: u32, funct3: u8, vd: u8, rs1: u8, store: bool) -> bool {
         let mew = (raw >> 28) & 1;
         let mop = (raw >> 26) & 3;
         let vm = (raw >> 25) & 1;
         let sumop = (raw >> 20) & 0x1F;
         let nf = (raw >> 29) & 7;
-        if !Self::ls_encoding_supported(funct3, mop, sumop, vm, nf, mew, store) {
+        if !Self::ls_encoding_supported(funct3, mop, sumop, vm, nf, mew, store, vd) {
             self.illegal_insn();
             return false;
         }
-        let sew = match funct3 {
+        let eew = match funct3 {
             0 => 1u64,
             5 => 2,
             6 => 4,
@@ -2685,51 +2808,95 @@ impl RiscvCpu {
                 return false;
             }
         };
-        let (_, lmul_num, lmul_den, _) = match self.vector_config() {
+        let (vsew, lmul_num, lmul_den, _) = match self.vector_config() {
             Some(cfg) => cfg,
             None => {
                 self.illegal_insn();
                 return false;
             }
         };
-        if mew != 0 {
-            self.illegal_insn();
-            return false;
-        }
+        let indexed = matches!(mop, 1 | 3);
+        let data_width = if indexed { vsew } else { eew };
+        let data_emul = Emul::new(data_width, vsew, lmul_num, lmul_den);
+        let lmul_emul = Emul::new(vsew, vsew, lmul_num, lmul_den);
+        let fields = u64::from(nf) + 1;
         let base = self.regs[rs1 as usize];
+
         if mop == 0 && (sumop == 0x08 || sumop == 0x0B) {
-            // Whole-register moves transfer (nf + 1) * VLEN/8 bytes and mask
-            // moves (vlm/vsm) one register, both independent of LMUL/SEW.
-            let registers = if sumop == 0x0B { 1 } else { nf as u64 + 1 };
-            let bytes = (Self::VREG_BYTES * registers) as usize;
-            let start = self.csr.vstart.min(bytes as u64) as usize;
-            for i in start..bytes {
-                let reg = ((vd as u64 + (i as u64 / Self::VREG_BYTES)) % 32) as u8;
-                let byte = (i as u64 % Self::VREG_BYTES) as usize;
-                let va = base.wrapping_add(i as u64);
-                let result = if store {
-                    let val = self.vreg_read_byte(reg, byte);
-                    self.translate(va, mmu::AccessType::Store, 1)
-                        .map(|pa| self.phys_write(pa, 1, val as u64))
-                } else {
-                    self.translate(va, mmu::AccessType::Load, 1).map(|pa| {
-                        let val = self.phys_read(pa, 1);
-                        self.vreg_write_byte(reg, byte, val as u8);
-                    })
-                };
-                if let Err(fault) = result {
-                    self.csr.vstart = i as u64;
-                    self.take_trap(fault.cause, fault.tval);
+            // Whole-register moves transfer NREG whole registers and ignore
+            // LMUL/SEW; mask moves (vlm/vsm) move one register. Both require
+            // an unmasked encoding (checked by the gate).
+            if sumop == 0x0B {
+                // Known divergence: Spike transfers ceil(vl/8) bytes for a
+                // mask move; this model keeps the whole 16-byte register.
+                let bytes = Self::VREG_BYTES as usize;
+                let start = self.csr.vstart.min(bytes as u64) as usize;
+                for i in start..bytes {
+                    let reg = ((vd as u64 + (i as u64 / Self::VREG_BYTES)) % 32) as u8;
+                    let byte = (i as u64 % Self::VREG_BYTES) as usize;
+                    let va = base.wrapping_add(i as u64);
+                    let result = if store {
+                        let val = self.vreg_read_byte(reg, byte);
+                        self.translate(va, mmu::AccessType::Store, 1)
+                            .map(|pa| self.phys_write(pa, 1, val as u64))
+                    } else {
+                        self.translate(va, mmu::AccessType::Load, 1).map(|pa| {
+                            let val = self.phys_read(pa, 1);
+                            self.vreg_write_byte(reg, byte, val as u8);
+                        })
+                    };
+                    if let Err(fault) = result {
+                        self.csr.vstart = i as u64;
+                        self.take_trap(fault.cause, fault.tval);
+                        return false;
+                    }
+                }
+                self.csr.vstart = 0;
+            } else {
+                let registers = fields;
+                if !reg_group_aligned(vd, registers) || u64::from(vd) + registers > 32 {
+                    self.illegal_insn();
                     return false;
                 }
+                let elem_bytes = Self::VREG_BYTES * registers;
+                let elems = elem_bytes / eew;
+                let start = self.csr.vstart.min(elems);
+                for e in start..elems {
+                    let byte_off = e * eew;
+                    let va = base.wrapping_add(byte_off);
+                    let result = if store {
+                        let val = self.vreg_read_elem_at(vd, byte_off, eew);
+                        self.translate(va, mmu::AccessType::Store, eew)
+                            .map(|pa| self.phys_write(pa, eew as usize, val))
+                    } else {
+                        self.translate(va, mmu::AccessType::Load, eew).map(|pa| {
+                            let val = self.phys_read(pa, eew as usize);
+                            self.vreg_write_elem_at(vd, byte_off, eew, val);
+                        })
+                    };
+                    if let Err(fault) = result {
+                        self.csr.vstart = e;
+                        self.take_trap(fault.cause, fault.tval);
+                        return false;
+                    }
+                }
+                self.csr.vstart = 0;
             }
-            self.csr.vstart = 0;
         } else if mop == 0 && (sumop == 0x00 || (sumop == 0x10 && !store)) {
-            // Unit-stride, optionally a segment load/store (`vlseg*`/`vsseg*`,
-            // nf + 1 fields) and optionally fault-only-first (`vle*ff.v`).
+            // Unit-stride, optionally a segment load/store (`vlseg*`/`vsseg*`)
+            // and optionally fault-only-first (`vle*ff.v`).
+            if !data_emul.legal() || !data_emul.aligned(vd) {
+                self.illegal_insn();
+                return false;
+            }
+            let step = data_emul.regs();
+            let span = fields * step;
+            if span > 8 || u64::from(vd) + span > 32 {
+                self.illegal_insn();
+                return false;
+            }
             let ff = sumop == 0x10;
-            let fields = nf as u64 + 1;
-            let group = sew * fields;
+            let group = eew * fields;
             let vl = self.csr.vl;
             let start = self.csr.vstart.min(vl);
             let mut loaded = vl;
@@ -2738,28 +2905,18 @@ impl RiscvCpu {
                     continue;
                 }
                 for f in 0..fields {
-                    let va = base.wrapping_add(i * group + f * sew);
-                    // Field f occupies the register group starting at
-                    // vd + f * LMUL (EMUL = LMUL for all our SEW/LMUL
-                    // combinations).
-                    let lmul_step = if lmul_num >= lmul_den {
-                        lmul_num / lmul_den
-                    } else {
-                        0
-                    };
-                    let reg = (vd as u64 + f * lmul_step) as u8;
-                    let result = if store {
-                        let val = self.vreg_read_elem(reg, i, sew);
-                        self.translate(va, mmu::AccessType::Store, sew)
-                            .map(|pa| self.phys_write(pa, sew as usize, val))
-                    } else {
-                        self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
-                            let val = self.phys_read(pa, sew as usize);
-                            self.vreg_write_elem(reg, i, sew, val);
-                        })
-                    };
+                    let va = base.wrapping_add(i.wrapping_mul(group).wrapping_add(f * eew));
+                    let reg = vd + (f * step) as u8;
+                    let result = self.vector_mem_access(va, eew, reg, i, store);
                     if let Err(fault) = result {
                         if ff {
+                            if i == 0 {
+                                // A fault on the first element is a real
+                                // exception; later faults only reduce vl.
+                                self.csr.vstart = 0;
+                                self.take_trap(fault.cause, fault.tval);
+                                return false;
+                            }
                             loaded = i;
                             break 'segments;
                         }
@@ -2775,14 +2932,18 @@ impl RiscvCpu {
             self.csr.vstart = 0;
         } else if mop == 2 {
             // Strided (optionally segmented): address = base + i * stride
-            // + f * EEW; field f lives in the register group vd + f * LMUL.
+            // + f * EEW; field f lives at vd + f * max(1, EMUL).
+            if !data_emul.legal() || !data_emul.aligned(vd) {
+                self.illegal_insn();
+                return false;
+            }
+            let step = data_emul.regs();
+            let span = fields * step;
+            if span > 8 || u64::from(vd) + span > 32 {
+                self.illegal_insn();
+                return false;
+            }
             let stride = self.regs[sumop as usize];
-            let fields = nf as u64 + 1;
-            let lmul_step = if lmul_num >= lmul_den {
-                lmul_num / lmul_den
-            } else {
-                0
-            };
             let vl = self.csr.vl;
             let start = self.csr.vstart.min(vl);
             for i in start..vl {
@@ -2790,20 +2951,11 @@ impl RiscvCpu {
                     continue;
                 }
                 for f in 0..fields {
-                    let reg = (vd as u64 + f * lmul_step) as u8;
+                    let reg = vd + (f * step) as u8;
                     let va = base
                         .wrapping_add(i.wrapping_mul(stride))
-                        .wrapping_add(f * sew);
-                    let result = if store {
-                        let val = self.vreg_read_elem(reg, i, sew);
-                        self.translate(va, mmu::AccessType::Store, sew)
-                            .map(|pa| self.phys_write(pa, sew as usize, val))
-                    } else {
-                        self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
-                            let val = self.phys_read(pa, sew as usize);
-                            self.vreg_write_elem(reg, i, sew, val);
-                        })
-                    };
+                        .wrapping_add(f * eew);
+                    let result = self.vector_mem_access(va, eew, reg, i, store);
                     if let Err(fault) = result {
                         self.csr.vstart = i;
                         self.take_trap(fault.cause, fault.tval);
@@ -2813,8 +2965,49 @@ impl RiscvCpu {
             }
             self.csr.vstart = 0;
         } else {
-            // Indexed (unordered or ordered): address = base + index; the
-            // index vector is `vs2` and uses the same EEW as the data.
+            // Indexed (unordered or ordered), optionally segmented. The
+            // encoded width is the index EEW; the data uses the vtype SEW.
+            let index_emul = Emul::new(eew, vsew, lmul_num, lmul_den);
+            if !index_emul.legal() || !index_emul.aligned(sumop as u8) || !lmul_emul.aligned(vd) {
+                self.illegal_insn();
+                return false;
+            }
+            let step = lmul_emul.regs();
+            let span = fields * step;
+            if span > 8 || u64::from(vd) + span > 32 {
+                self.illegal_insn();
+                return false;
+            }
+            if !store {
+                // Spike's VI_CHECK_LD_INDEX overlap rules; a multi-field
+                // segment may never overlap the index group.
+                let a = lmul_emul.regs();
+                let b = index_emul.regs();
+                let index_reg = u64::from(sumop as u8);
+                for f in 0..fields {
+                    let seg_vd = u64::from(vd) + f * step;
+                    if eew > vsew {
+                        if seg_vd != index_reg && groups_overlap(seg_vd, a, index_reg, b) {
+                            self.illegal_insn();
+                            return false;
+                        }
+                    } else if eew < vsew {
+                        let hit = if index_emul.num < index_emul.den {
+                            groups_overlap(seg_vd, a, index_reg, b)
+                        } else {
+                            groups_overlap_widen(seg_vd, a, index_reg, b)
+                        };
+                        if hit {
+                            self.illegal_insn();
+                            return false;
+                        }
+                    }
+                    if fields >= 2 && groups_overlap(seg_vd, a, index_reg, b) {
+                        self.illegal_insn();
+                        return false;
+                    }
+                }
+            }
             let index_reg = sumop as u8;
             let vl = self.csr.vl;
             let start = self.csr.vstart.min(vl);
@@ -2822,22 +3015,16 @@ impl RiscvCpu {
                 if vm == 0 && !self.vmask_bit(i) {
                     continue;
                 }
-                let index = self.vreg_read_elem(index_reg, i, sew);
-                let va = base.wrapping_add(index);
-                let result = if store {
-                    let val = self.vreg_read_elem(vd, i, sew);
-                    self.translate(va, mmu::AccessType::Store, sew)
-                        .map(|pa| self.phys_write(pa, sew as usize, val))
-                } else {
-                    self.translate(va, mmu::AccessType::Load, sew).map(|pa| {
-                        let val = self.phys_read(pa, sew as usize);
-                        self.vreg_write_elem(vd, i, sew, val);
-                    })
-                };
-                if let Err(fault) = result {
-                    self.csr.vstart = i;
-                    self.take_trap(fault.cause, fault.tval);
-                    return false;
+                let index = self.vreg_read_elem(index_reg, i, eew);
+                for f in 0..fields {
+                    let va = base.wrapping_add(index).wrapping_add(f * data_width);
+                    let reg = vd + (f * step) as u8;
+                    let result = self.vector_mem_access(va, data_width, reg, i, store);
+                    if let Err(fault) = result {
+                        self.csr.vstart = i;
+                        self.take_trap(fault.cause, fault.tval);
+                        return false;
+                    }
                 }
             }
             self.csr.vstart = 0;
@@ -5448,13 +5635,27 @@ mod tests {
         nf: u32,
         rs1: u32,
     ) -> u32 {
+        vector_mem_word_vd(opcode, funct3, mop, vm, field, nf, rs1, 8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vector_mem_word_vd(
+        opcode: u32,
+        funct3: u32,
+        mop: u32,
+        vm: u32,
+        field: u32,
+        nf: u32,
+        rs1: u32,
+        vd: u32,
+    ) -> u32 {
         (nf << 29)
             | (mop << 26)
             | (vm << 25)
             | (field << 20)
             | (rs1 << 15)
             | (funct3 << 12)
-            | (8 << 7)
+            | (vd << 7)
             | opcode
     }
 
@@ -8644,5 +8845,253 @@ mod tests {
         cpu.exec(1).unwrap();
         assert_eq!(cpu.vreg_read_elem(11, 0, 4), 7);
         assert_eq!(cpu.vreg_read_elem(11, 1, 4), 10);
+    }
+
+    // ── Vector memory group addressing (K4.4 tail) ───────────
+
+    #[test]
+    fn test_vector_whole_register_alignment_and_vstart() {
+        // vl2re32.v v8, (x1): nf=1 -> two 16-byte registers.
+        let mut cpu = vector_cpu(&[vector_mem_word(0x07, 6, 0, 1, 0x08, 1, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e32
+        cpu.regs[1] = 0x8000_0200;
+        for i in 0..32u64 {
+            cpu.phys_write(0x8000_0200 + i, 1, 0xA0 + i);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_byte(8, 0), 0xA0);
+        assert_eq!(cpu.vreg_read_byte(9, 15), 0xBF);
+
+        // vstart counts EEW elements, not bytes: skip the first 4 bytes.
+        let mut cpu = vector_cpu(&[vector_mem_word(0x07, 6, 0, 1, 0x08, 1, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vstart = 1;
+        cpu.regs[1] = 0x8000_0200;
+        for i in 0..32u64 {
+            cpu.phys_write(0x8000_0200 + i, 1, 0xA0 + i);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_byte(8, 0), 0);
+        assert_eq!(cpu.vreg_read_byte(8, 4), 0xA4);
+
+        // An unaligned vd for a two-register group traps.
+        let raw = vector_mem_word_vd(0x07, 6, 0, 1, 0x08, 1, 1, 9);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // vd=24 with NREG=8 ends exactly at v31.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 0, 1, 0x08, 7, 1, 24)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.phys_write(0x8000_0200, 1, 0x5A);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_byte(24, 0), 0x5A);
+    }
+
+    #[test]
+    fn test_vector_mixed_width_load_store() {
+        // e8 vtype + vle32.v v4: data EMUL=4, vd must be 4-aligned.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 6, 0, 1, 0, 0, 1, 4)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 4;
+        cpu.regs[1] = 0x8000_0200;
+        for i in 0..4u64 {
+            cpu.phys_write(0x8000_0200 + i * 4, 4, 0x1122_3300 + i);
+        }
+        cpu.exec(1).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(cpu.vreg_read_elem(4, i, 4), 0x1122_3300 + i);
+        }
+
+        // vd=5 is unaligned for EMUL=4.
+        let raw = vector_mem_word_vd(0x07, 6, 0, 1, 0, 0, 1, 5);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // e8/m1 + vlseg2e32.v v8: EMUL=4, fields at v8 and v12.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 6, 0, 1, 0, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        for i in 0..2u64 {
+            for f in 0..2u64 {
+                cpu.phys_write(0x8000_0200 + i * 8 + f * 4, 4, 0x100 + i * 2 + f);
+            }
+        }
+        cpu.exec(1).unwrap();
+        for i in 0..2u64 {
+            assert_eq!(cpu.vreg_read_elem(8, i, 4), 0x100 + i * 2);
+            assert_eq!(cpu.vreg_read_elem(12, i, 4), 0x101 + i * 2);
+        }
+
+        // e8/m2 + vlseg2e32: EMUL=8, fields=2 -> span 16 > 8.
+        let raw = vector_mem_word_vd(0x07, 6, 0, 1, 0, 1, 1, 8);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01; // e8, m2
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // e8/m8 + vle64: EMUL=64 exceeds the 8-register cap.
+        let raw = vector_mem_word_vd(0x07, 7, 0, 1, 0, 0, 1, 8);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x03; // e8, m8
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // e64/mf2 + vle8: EMUL=1/16 is below the architectural minimum.
+        let raw = vector_mem_word_vd(0x07, 0, 0, 1, 0, 0, 1, 8);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x1F; // e64, mf2
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_fractional_lmul_segment_fields() {
+        // e32/mf2 + vlseg2e8: EMUL=1/8 but each field still occupies one
+        // whole register (vd and vd+1), not the same register.
+        let mut cpu = vector_cpu(&[vector_mem_word(0x07, 0, 0, 1, 0, 1, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x17; // e32, mf2
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        for (i, value) in [0x11u64, 0x21, 0x12, 0x22].iter().enumerate() {
+            cpu.phys_write(0x8000_0200 + i as u64, 1, *value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 1), 0x11);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 1), 0x12);
+        assert_eq!(cpu.vreg_read_elem(9, 0, 1), 0x21);
+        assert_eq!(cpu.vreg_read_elem(9, 1, 1), 0x22);
+    }
+
+    #[test]
+    fn test_vector_indexed_width_and_emul() {
+        // e16 data with 8-bit indices.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 1, 1, 3, 0, 1, 11)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x08; // e16, m1
+        cpu.csr_mut().vl = 4;
+        cpu.regs[1] = 0x8000_0200;
+        for i in 0..4u64 {
+            cpu.vreg_write_elem(3, i, 1, i * 2);
+            cpu.phys_write(0x8000_0200 + i * 2, 2, 0x5000 + i);
+        }
+        cpu.exec(1).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(cpu.vreg_read_elem(11, i, 2), 0x5000 + i);
+        }
+
+        // e8 data with 32-bit indices: index EMUL=4, vs2 must be aligned.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 6, 1, 1, 4, 0, 1, 11)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 4;
+        cpu.regs[1] = 0x8000_0200;
+        for i in 0..4u64 {
+            cpu.vreg_write_elem(4, i, 4, i);
+            cpu.phys_write(0x8000_0200 + i, 1, 0x60 + i);
+        }
+        cpu.exec(1).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(cpu.vreg_read_elem(11, i, 1), 0x60 + i);
+        }
+
+        // e64 data with 32-bit indices.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 6, 1, 1, 4, 0, 1, 11)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18; // e64, m1
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(4, 0, 4, 0);
+        cpu.vreg_write_elem(4, 1, 4, 8);
+        cpu.phys_write(0x8000_0200, 8, 0x1122_3344_5566_7788);
+        cpu.phys_write(0x8000_0208, 8, 0x99AA_BBCC_DDEE_FF00);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 0x1122_3344_5566_7788);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 8), 0x99AA_BBCC_DDEE_FF00);
+
+        // Index EMUL > 8: e8/m2 + vluxei64.
+        let raw = vector_mem_word_vd(0x07, 7, 1, 1, 4, 0, 1, 8);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01; // e8, m2
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Index EMUL < 1/8: e64/mf2 + vluxei8.
+        let raw = vector_mem_word_vd(0x07, 0, 1, 1, 8, 0, 1, 8);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x1F; // e64, mf2
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Misaligned index group: e8/m1 + vluxei32 requires vs2 % 4 == 0.
+        let raw = vector_mem_word_vd(0x07, 6, 1, 1, 3, 0, 1, 11);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Misaligned data group: e8/m2 + vluxei8 with vd=9.
+        let raw = vector_mem_word_vd(0x07, 0, 1, 1, 4, 0, 1, 9);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01; // e8, m2
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Single-field overlap when the index EEW is narrower than SEW.
+        let raw = vector_mem_word_vd(0x07, 0, 1, 1, 11, 0, 1, 11);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x08; // e16
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
     }
 }
