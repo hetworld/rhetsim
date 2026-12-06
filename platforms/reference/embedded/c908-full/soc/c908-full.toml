@@ -1,6 +1,6 @@
-# K230 SoC layer: T-Head C908-full cores plus the chip-side interrupt
-# controllers. The device map matches the reference virt platform until
-# K230-specific board devices and a K230 DTS land.
+# C908-full SoC layer: T-Head C908-full cores plus the chip-side interrupt
+# controllers, on the reference virt device map. This is the c908-full
+# boot-matrix profile; the full K230 SoC map is in embedded/canmv-k230.
 name = "k230-soc"
 isa = "rv64imafdc_zicsr_zifencei_zba_zbb_zbc_zbs_zbkc_zkt_zicbom_zicboz_zihintpause_svinval_svnapot_svpbmt_sstc_sscofpmf_xtheadba_xtheadbb_xtheadbs_xtheadcmo_xtheadcondmov_xtheadfmemidx_xtheadfmv_xtheadmac_xtheadmemidx_xtheadmempair_xtheadsync"
 cpu_profile = "thead-c908-full"

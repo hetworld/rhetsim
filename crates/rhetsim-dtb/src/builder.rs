@@ -692,7 +692,7 @@ mod tests {
         for (path, prefix) in [
             ("server/riscv-virt-advanced/machine.toml", "rv64imafdc"),
             ("embedded/visionfive2/machine.toml", "rv64gc"),
-            ("embedded/k230/machine.toml", "rv64imafdc"),
+            ("embedded/c908-full/machine.toml", "rv64imafdc"),
         ] {
             let fdt = build(path);
             let isa = fdt
@@ -706,7 +706,8 @@ mod tests {
 
     #[test]
     fn builds_per_hart_isa_from_profiles() {
-        let mut manifest = load_from_file(&reference("embedded/k230/machine.toml")).expect("load");
+        let mut manifest =
+            load_from_file(&reference("embedded/c908-full/machine.toml")).expect("load");
         let mut cpus: Vec<&mut UnitDesc> = manifest
             .units
             .iter_mut()

@@ -123,7 +123,7 @@ mod tests {
         for (machine, name, prefix) in [
             ("embedded/riscv-virt", "riscv-virt.dtb", "rv64imac"),
             ("embedded/visionfive2", "u74.dtb", "rv64imafdc_"),
-            ("embedded/k230", "c908-full.dtb", "rv64imafdc_"),
+            ("embedded/c908-full", "c908-full.dtb", "rv64imafdc_"),
             (
                 "server/riscv-virt-advanced",
                 "riscv-virt-advanced.dtb",
@@ -182,7 +182,7 @@ mod tests {
         for (machine, name) in [
             ("embedded/riscv-virt", "riscv-virt.dtb"),
             ("embedded/visionfive2", "u74.dtb"),
-            ("embedded/k230", "c908-full.dtb"),
+            ("embedded/c908-full", "c908-full.dtb"),
             ("embedded/canmv-k230", "k230.dtb"),
             ("server/riscv-virt-advanced", "riscv-virt-advanced.dtb"),
         ] {

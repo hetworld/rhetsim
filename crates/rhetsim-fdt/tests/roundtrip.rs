@@ -15,7 +15,7 @@ fn roundtrip_reference_dtbs() {
         ("embedded/riscv-virt", "riscv-virt.dtb"),
         ("server/riscv-virt-advanced", "riscv-virt-advanced.dtb"),
         ("embedded/visionfive2", "u74.dtb"),
-        ("embedded/k230", "c908-full.dtb"),
+        ("embedded/c908-full", "c908-full.dtb"),
     ] {
         let bytes = std::fs::read(reference(machine, name)).expect(name);
         let fdt = Fdt::parse(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));

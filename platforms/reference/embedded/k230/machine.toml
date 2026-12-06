@@ -1,8 +1,0 @@
-# K230 (T-Head C908 full) composed with the reference virt board. The
-# simulator reuses the virt device map; K230-specific board devices and a K230
-# DTS are not modelled yet.
-name = "k230"
-board = "board.toml"
-
-[boot]
-dtb = "soc/c908-full.dtb"
