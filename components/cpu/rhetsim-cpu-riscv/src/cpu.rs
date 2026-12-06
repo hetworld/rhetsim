@@ -2576,10 +2576,12 @@ impl RiscvCpu {
                 6 => vm == 1,
                 _ => false,
             },
-            // vrgather.vv/vx/vi (unmasked) and vslideup/vslidedown;
-            // vslide1up/down.vx is the funct3 6 form.
-            0x0C => matches!(funct3, 0 | 3 | 4) && vm == 1,
-            0x0E | 0x0F => matches!(funct3, 3 | 4 | 6) && vm == 1,
+            // vrgather.vv/vx/vi (maskable); vrgatherei16.vv is funct3 0 on
+            // 0x0E. The integer slide forms (funct3 3/4/6) stay unmasked
+            // until their mask support lands.
+            0x0C => matches!(funct3, 0 | 3 | 4),
+            0x0E => funct3 == 0 || (matches!(funct3, 3 | 4 | 6) && vm == 1),
+            0x0F => matches!(funct3, 3 | 4 | 6) && vm == 1,
             // vid.v and viota.m.
             0x14 => funct3 == 2 && ((rs1 == 17 && vm == 1) || rs1 == 16),
             // Widening zero/sign extension; vs1 selects factor and sign.
@@ -3052,6 +3054,10 @@ impl RiscvCpu {
             self.illegal_insn();
             return false;
         }
+        // Same-width operands use EMUL = LMUL; gather/slide alignment checks
+        // below rely on this group size.
+        let lmul_emul = Emul::new(sew, sew, lmul_num, lmul_den);
+        let lmul_regs = lmul_emul.regs();
         let vl = self.csr.vl;
         let start = self.csr.vstart.min(vl);
         let bits = sew * 8;
@@ -3364,9 +3370,26 @@ impl RiscvCpu {
             return true;
         }
 
-        // vrgather.vv/vx/vi: vd[i] = vs2[index], zero outside VLMAX.
+        // vrgather.vv/vx/vi: vd[i] = vs2[index], zero outside VLMAX. The
+        // destination may not overlap the data or (for .vv) the index
+        // group; masked-off lanes stay undisturbed.
         if funct6 == 0x0C {
+            if (vm == 0 && vd == 0)
+                || !lmul_emul.aligned(vd)
+                || !lmul_emul.aligned(vs2)
+                || vd == vs2
+            {
+                self.illegal_insn();
+                return false;
+            }
+            if funct3 == 0 && (vd == rs1 || !lmul_emul.aligned(rs1)) {
+                self.illegal_insn();
+                return false;
+            }
             for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
                 let index = if funct3 == 0 {
                     self.vreg_read_elem(rs1, i, sew)
                 } else if funct3 == 4 {
@@ -3374,6 +3397,40 @@ impl RiscvCpu {
                 } else {
                     u64::from((raw >> 15) & 0x1F)
                 };
+                let value = if index < vlmax {
+                    self.vreg_read_elem(vs2, index, sew)
+                } else {
+                    0
+                };
+                self.vreg_write_elem(vd, i, sew, value & mask);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vrgatherei16.vv: the index is always 16 bits, independent of SEW.
+        // Its index group has EMUL = (16/SEW)*LMUL and must not overlap the
+        // destination group.
+        if funct6 == 0x0E && funct3 == 0 {
+            let index_emul = Emul::new(2, sew, lmul_num, lmul_den);
+            if !index_emul.legal()
+                || (vm == 0 && vd == 0)
+                || vd == vs2
+                || !lmul_emul.aligned(vd)
+                || !lmul_emul.aligned(vs2)
+                || !index_emul.aligned(rs1)
+                || groups_overlap(u64::from(vd), lmul_regs, u64::from(rs1), index_emul.regs())
+            {
+                self.illegal_insn();
+                return false;
+            }
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let index = self.vreg_read_elem(rs1, i, 2);
                 let value = if index < vlmax {
                     self.vreg_read_elem(vs2, index, sew)
                 } else {
@@ -5623,7 +5680,11 @@ mod tests {
     }
 
     fn vector_alu_word(funct6: u32, funct3: u32, vm: u32, vs2: u32, vs1: u32) -> u32 {
-        (funct6 << 26) | (vm << 25) | (vs2 << 20) | (vs1 << 15) | (funct3 << 12) | (11 << 7) | 0x57
+        vector_alu_word_rd(funct6, funct3, vm, 11, vs2, vs1)
+    }
+
+    fn vector_alu_word_rd(funct6: u32, funct3: u32, vm: u32, vd: u32, vs2: u32, vs1: u32) -> u32 {
+        (funct6 << 26) | (vm << 25) | (vs2 << 20) | (vs1 << 15) | (funct3 << 12) | (vd << 7) | 0x57
     }
 
     fn vector_mem_word(
@@ -7280,10 +7341,12 @@ mod tests {
         expect_vector_trap(&[vector_alu_word(0x14, 2, 0, 8, 17)]);
         // vmvNr.v requires vm=1.
         expect_vector_trap(&[vector_alu_word(0x27, 3, 0, 1, 0)]);
-        // Gather and slide forms are unmasked.
-        expect_vector_trap(&[vector_alu_word(0x0C, 0, 0, 3, 4)]);
+        // Gathers may be masked but the destination may not alias the data
+        // or (for .vv) the index register.
+        expect_vector_trap(&[vector_alu_word(0x0C, 0, 1, 11, 4)]);
+        expect_vector_trap(&[vector_alu_word(0x0C, 0, 0, 3, 11)]);
+        // Integer slides remain unmasked for now.
         expect_vector_trap(&[vector_alu_word(0x0E, 3, 0, 3, 2)]);
-        // Masked slide-one forms are not modelled yet.
         expect_vector_trap(&[vector_alu_word(0x0E, 6, 0, 3, 2)]);
     }
 
@@ -9259,5 +9322,194 @@ mod tests {
         cpu.exec(1).unwrap();
         assert_eq!(cpu.phys_read(0x8000_0200, 1), 0x01);
         assert_eq!(cpu.phys_read(0x8000_0201, 1), 0x22);
+    }
+
+    #[test]
+    fn test_vector_masked_gather() {
+        let setup = |raw: u32| -> RiscvCpu {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8, m1
+            cpu.csr_mut().vl = 4;
+            for (i, value) in [10u64, 20, 30, 40].iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 1, *value);
+                cpu.vreg_write_elem(11, i as u64, 1, 0xEE);
+            }
+            for (i, value) in [3u64, 0, 1, 2].iter().enumerate() {
+                cpu.vreg_write_elem(3, i as u64, 1, *value);
+            }
+            cpu.vmask_set(0, 0);
+            cpu.vmask_set(0, 2);
+            cpu
+        };
+        // vrgather.vv: active lanes 0 and 2 are permuted, others untouched.
+        let mut cpu = setup(vector_alu_word(0x0C, 0, 0, 2, 3));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 40);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 20);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0xEE);
+
+        // vrgather.vx with scalar index 2.
+        let mut cpu = setup(vector_alu_word(0x0C, 4, 0, 2, 1));
+        cpu.regs[1] = 2;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 30);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 30);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0xEE);
+
+        // vrgather.vi with immediate index 1.
+        let mut cpu = setup(vector_alu_word(0x0C, 3, 0, 2, 1));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 20);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 20);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+    }
+
+    #[test]
+    fn test_vector_vrgatherei16() {
+        // e8/m1: index EMUL=2, so vs1 must be even.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0E, 0, 1, 2, 4)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [10u64, 20, 30, 40].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 1, *value);
+        }
+        for (i, value) in [3u16, 1, 16, 0].iter().enumerate() {
+            cpu.vreg_write_elem(4, i as u64, 2, u64::from(*value));
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 40);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 20);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 0); // index >= VLMAX
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 10);
+
+        // e32/m1: index EMUL=1/2; the 16-bit indices are packed in v3.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0E, 0, 1, 2, 3)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x10; // e32, m1
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [0x1111_1111u64, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+            .iter()
+            .enumerate()
+        {
+            cpu.vreg_write_elem(2, i as u64, 4, *value);
+        }
+        for (i, value) in [2u16, 0, 4, 1].iter().enumerate() {
+            cpu.vreg_write_elem(3, i as u64, 2, u64::from(*value));
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0x3333_3333);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), 0x1111_1111);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 4), 0);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 4), 0x2222_2222);
+
+        // e64/m1: index EMUL=1/4; VLMAX=2.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0E, 0, 1, 2, 3)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18; // e64, m1
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(2, 0, 8, 0xAAAA_AAAA_AAAA_AAAA);
+        cpu.vreg_write_elem(2, 1, 8, 0xBBBB_BBBB_BBBB_BBBB);
+        cpu.vreg_write_elem(3, 0, 2, 1);
+        cpu.vreg_write_elem(3, 1, 2, 0);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 0xBBBB_BBBB_BBBB_BBBB);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 8), 0xAAAA_AAAA_AAAA_AAAA);
+
+        // e8/m2: data group EMUL=2, index EMUL=4; vd must be even and the
+        // index group must be 4-aligned.
+        let mut cpu = vector_cpu(&[vector_alu_word_rd(0x0E, 0, 0, 12, 2, 4)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01; // e8, m2
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [50u64, 60, 70, 80].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 1, *value);
+            cpu.vreg_write_elem(12, i as u64, 1, 0xEE);
+        }
+        for (i, value) in [1u16, 2, 3, 0].iter().enumerate() {
+            cpu.vreg_write_elem(4, i as u64, 2, u64::from(*value));
+        }
+        cpu.vmask_set(0, 1);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(12, 0, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(12, 1, 1), 70);
+        assert_eq!(cpu.vreg_read_elem(12, 2, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(12, 3, 1), 0xEE);
+
+        // e64/mf2: index EMUL=1/8 is the fractional minimum and remains legal.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0E, 0, 1, 2, 3)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x1F; // e64, mf2
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, 0x1234_5678_9ABC_DEF0);
+        cpu.vreg_write_elem(3, 0, 2, 0);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 0x1234_5678_9ABC_DEF0);
+    }
+
+    #[test]
+    fn test_vector_vrgatherei16_checks() {
+        // Index EMUL > 8: e8/m8 gives 16.
+        let raw = vector_alu_word_rd(0x0E, 0, 1, 8, 2, 4);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x03; // e8, m8
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Misaligned index group: e8/m1 index EMUL=2 with vs1=3.
+        let raw = vector_alu_word(0x0E, 0, 1, 2, 3);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Misaligned destination: e8/m2 with vd=11.
+        let raw = vector_alu_word_rd(0x0E, 0, 1, 11, 2, 4);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01;
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // rd == vs2.
+        let raw = vector_alu_word(0x0E, 0, 1, 11, 4);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Destination/index group overlap: vd=v11, index group v10-v11.
+        let raw = vector_alu_word(0x0E, 0, 1, 2, 10);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Masked form may not write v0.
+        let raw = vector_alu_word_rd(0x0E, 0, 0, 0, 2, 4);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
     }
 }
