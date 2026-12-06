@@ -17,9 +17,11 @@
 //! deterministic JSON+Markdown report.
 
 pub mod analyze;
+pub mod device;
 pub mod report;
 pub mod timing;
 pub mod work;
 
 pub use analyze::{analyze, replay_job, Analysis, AnalyzeError, JobReplay, KpuJobTrace};
+pub use device::{KpuPerf, PerfSnapshot};
 pub use work::{KpuInstructionCounts, KpuWork};

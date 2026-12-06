@@ -7,3 +7,4 @@ edition = "2021"
 rhetsim-core = { workspace = true }
 rhetsim-accel-kpu = { path = "../rhetsim-accel-kpu" }
 serde_json = { workspace = true }
+tracing = { workspace = true }
