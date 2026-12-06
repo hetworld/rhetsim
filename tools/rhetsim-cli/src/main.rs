@@ -61,6 +61,8 @@ const INIT_OK_MARKER: &[u8] = b"RHETSIM_INIT_OK";
 /// keeps the little core running at least this far so the batch boot counts
 /// as a success and the media smoke test sees a real kernel boot.
 const K230_MEDIA_INIT_MARKER: &[u8] = b"as init process";
+/// The AI harness prints this once after all requested inferences complete.
+const K230_AI_DONE_MARKER: &[u8] = b"AI_DONE";
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::Elf;
 use tracing::{debug, error, info, trace, warn};
@@ -181,6 +183,9 @@ fn print_usage() {
     );
     eprintln!(
         "  --k230-pipeline-perf-label <name>  Workload label for the K230 pipeline perf report"
+    );
+    eprintln!(
+        "  --k230-ai-stop-at-done  Stop once the AI harness prints AI_DONE and Linux reaches init"
     );
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
     eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
@@ -1564,6 +1569,11 @@ pub(crate) fn boot_riscv_linux(
     let k230_pipeline_perf_report = parse_str_opt(args, "--k230-pipeline-perf-report");
     let k230_pipeline_perf_label = parse_str_opt(args, "--k230-pipeline-perf-label")
         .unwrap_or_else(|| "k230-pipeline".to_string());
+    let k230_ai_stop_at_done = args.iter().any(|arg| arg == "--k230-ai-stop-at-done");
+    if k230_ai_stop_at_done && parse_str_opt(args, "--aux-uart-log").is_none() {
+        error!(target: "boot", "--k230-ai-stop-at-done requires --aux-uart-log");
+        std::process::exit(1);
+    }
     if big_core_data.is_some() && num_harts < 2 {
         error!(target: "boot", "--big-core-firmware requires at least two harts");
         std::process::exit(1);
@@ -2819,6 +2829,7 @@ pub(crate) fn boot_riscv_linux(
             let mut dump_done = false;
             let mut media_kpu_baseline: Option<u64> = None;
             let mut media_limit_steps: Option<u64> = None;
+            let mut aux_tail: Vec<u8> = Vec::new();
 
             while cpus.iter().any(|c| !c.is_halted())
                 && boot_steps < max_steps
@@ -3056,6 +3067,35 @@ pub(crate) fn boot_riscv_linux(
                             std::process::exit(1);
                         });
                         let _ = writer.flush();
+                        aux_tail.extend_from_slice(&out);
+                        if aux_tail.len() > 64 {
+                            let excess = aux_tail.len() - 64;
+                            aux_tail.drain(..excess);
+                        }
+                    }
+                }
+                if k230_ai_stop_at_done && !boot_stop.load(Ordering::Relaxed) {
+                    let ai_done = aux_tail
+                        .windows(K230_AI_DONE_MARKER.len())
+                        .any(|window| window == K230_AI_DONE_MARKER);
+                    let linux_ready = all_output
+                        .windows(K230_MEDIA_INIT_MARKER.len())
+                        .any(|window| window == K230_MEDIA_INIT_MARKER);
+                    let devices_idle = kpu_unit
+                        .as_ref()
+                        .map(|kpu| kpu.next_event_tick().is_none())
+                        .unwrap_or(true)
+                        && ai2d_unit
+                            .as_ref()
+                            .map(|ai2d| ai2d.next_event_tick().is_none())
+                            .unwrap_or(true);
+                    if ai_done && linux_ready && devices_idle {
+                        info!(
+                            target: "boot",
+                            "k230-ai: done marker reached; stopping (steps={})",
+                            boot_steps
+                        );
+                        boot_stop.store(true, Ordering::Relaxed);
                     }
                 }
                 if !interactive
