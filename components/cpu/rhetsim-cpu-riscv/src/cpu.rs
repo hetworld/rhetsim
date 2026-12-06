@@ -2466,9 +2466,10 @@ impl RiscvCpu {
                 6 => vm == 1,
                 _ => false,
             },
-            // vrgather.vv/vx/vi (unmasked) and vslideup/vslidedown.
+            // vrgather.vv/vx/vi (unmasked) and vslideup/vslidedown;
+            // vslide1up/down.vx is the funct3 6 form.
             0x0C => matches!(funct3, 0 | 3 | 4) && vm == 1,
-            0x0E | 0x0F => matches!(funct3, 3 | 4) && vm == 1,
+            0x0E | 0x0F => matches!(funct3, 3 | 4 | 6) && vm == 1,
             // vid.v and viota.m.
             0x14 => funct3 == 2 && ((rs1 == 17 && vm == 1) || rs1 == 16),
             // Widening zero/sign extension; vs1 selects factor and sign.
@@ -2483,8 +2484,12 @@ impl RiscvCpu {
             },
             // Integer division/remainder (vv/vx).
             0x20..=0x23 => matches!(funct3, 2 | 6),
-            0x25 => matches!(funct3, 2 | 6),
-            0x27 => funct3 == 3 && vm == 1 && matches!(rs1, 0 | 1 | 3 | 7),
+            // vmulhu/vmul/vmulhsu/vmulh (vv/vx); funct6 0x27 also holds
+            // vmvNr.v with funct3 3 and the N-1 selector in vs1.
+            0x24..=0x26 => matches!(funct3, 2 | 6),
+            0x27 => {
+                matches!(funct3, 2 | 6) || (funct3 == 3 && vm == 1 && matches!(rs1, 0 | 1 | 3 | 7))
+            }
             0x28 | 0x29 => matches!(funct3, 0 | 3 | 4),
             // vssrl/vssra (vv/vx/vi).
             0x2A | 0x2B => matches!(funct3, 0 | 3 | 4),
@@ -2493,10 +2498,10 @@ impl RiscvCpu {
             0x2C..=0x2F => matches!(funct3, 0 | 3 | 4),
             // Widening integer add/sub/mul/macc (vv/vx and .wv/.wx).
             // vwmaccus has only the .vx form (0x3E funct3=6); 0x39 is
-            // reserved and 0x3A (vwmulsu) is handled separately.
-            0x30..=0x38 | 0x3B..=0x3D | 0x3F => matches!(funct3, 2 | 6),
+            // reserved; 0x3A is vwmulsu (signed vs2 x unsigned vs1).
+            0x30..=0x38 | 0x3A..=0x3D | 0x3F => matches!(funct3, 2 | 6),
             0x3E => funct3 == 6,
-            0x39 | 0x3A => false,
+            0x39 => false,
             _ => false,
         }
     }
@@ -3195,6 +3200,36 @@ impl RiscvCpu {
             return true;
         }
 
+        // vslide1up.vx / vslide1down.vx (unmasked): the scalar enters at
+        // the boundary, truncated to SEW. slide1up iterates high to low so
+        // an aliased vd does not clobber the source lane.
+        if (funct6 == 0x0E || funct6 == 0x0F) && funct3 == 6 {
+            let scalar = self.regs[rs1 as usize] & mask;
+            if funct6 == 0x0E {
+                for i in (start..vl).rev() {
+                    let value = if i == 0 {
+                        scalar
+                    } else {
+                        self.vreg_read_elem(vs2, i - 1, sew)
+                    };
+                    self.vreg_write_elem(vd, i, sew, value & mask);
+                }
+            } else {
+                for i in start..vl {
+                    let value = if i + 1 == vl {
+                        scalar
+                    } else {
+                        self.vreg_read_elem(vs2, i + 1, sew)
+                    };
+                    self.vreg_write_elem(vd, i, sew, value & mask);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
         // vslideup/vslidedown (unmasked); vd may alias vs2.
         if funct6 == 0x0E || funct6 == 0x0F {
             let offset = if funct3 == 4 {
@@ -3338,6 +3373,42 @@ impl RiscvCpu {
             return true;
         }
 
+        // High multiply (vmulhu/vmulhsu/vmulh): the upper SEW bits of the
+        // 2*SEW-bit product. The operands are extended into a 128-bit
+        // two's complement value, multiplied modulo 2^128 and shifted
+        // logically, which reproduces the reference model's int128 product.
+        if matches!(funct6, 0x24 | 0x26 | 0x27) && matches!(funct3, 2 | 6) {
+            let (a_signed, b_signed) = match funct6 {
+                0x24 => (false, false), // vmulhu
+                0x26 => (true, false),  // vmulhsu
+                _ => (true, true),      // vmulh
+            };
+            let to_bits = |value: u64, signed: bool| -> u128 {
+                if signed {
+                    sext(value) as i128 as u128
+                } else {
+                    u128::from(value & mask)
+                }
+            };
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let a = to_bits(self.vreg_read_elem(vs2, i, sew), a_signed);
+                let b = if funct3 == 6 {
+                    to_bits(self.regs[rs1 as usize], b_signed)
+                } else {
+                    to_bits(self.vreg_read_elem(rs1, i, sew), b_signed)
+                };
+                let result = (a.wrapping_mul(b) >> bits) as u64;
+                self.vreg_write_elem(vd, i, sew, result & mask);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
         // Integer division and remainder (vv/vx), following the scalar
         // RISC-V corner cases: division by zero yields all ones, remainder
         // by zero returns the dividend, and INT_MIN / -1 overflows to
@@ -3394,7 +3465,7 @@ impl RiscvCpu {
         // Widening integer add/sub/multiply and multiply-accumulate. The
         // destination element is 2*SEW; results wider than 64 bits (SEW=64)
         // are reserved because ELEN=64 (EEW=2*SEW must not exceed ELEN).
-        if (0x30..=0x38).contains(&funct6) || (0x3B..=0x3F).contains(&funct6) {
+        if (0x30..=0x38).contains(&funct6) || (0x3A..=0x3F).contains(&funct6) {
             let wide = sew * 2;
             let wide_bits = bits * 2;
             if wide_bits > 64 {
@@ -3422,6 +3493,8 @@ impl RiscvCpu {
             };
             let (a_signed, b_signed) = match funct6 {
                 0x30 | 0x32 | 0x34 | 0x36 | 0x38 | 0x3C => (false, false),
+                // vwmulsu: signed vs2 x unsigned vs1.
+                0x3A => (true, false),
                 // vwmaccus: signed vs2 x unsigned vs1 (only .vx exists).
                 0x3E => (true, false),
                 // vwmaccsu: unsigned vs2 x signed vs1.
@@ -6992,7 +7065,7 @@ mod tests {
             vector_alu_word(0x28, 2, 1, 2, 3), // vsrl with an OPMVV funct3
             vector_alu_word(0x17, 6, 1, 2, 3), // vmerge with an OPMVX funct3
             vector_alu_word(0x21, 3, 1, 3, 4), // vdiv.vi (does not exist)
-            vector_alu_word(0x39, 2, 1, 2, 3), // vwmulsu is not modelled yet
+            vector_alu_word(0x39, 2, 1, 2, 3), // reserved (vwmulsu is 0x3a)
         ] {
             expect_vector_trap(&[raw]);
         }
@@ -7009,13 +7082,13 @@ mod tests {
         // Gather and slide forms are unmasked.
         expect_vector_trap(&[vector_alu_word(0x0C, 0, 0, 3, 4)]);
         expect_vector_trap(&[vector_alu_word(0x0E, 3, 0, 3, 2)]);
-        // vslide1* forms are not modelled yet.
-        expect_vector_trap(&[vector_alu_word(0x0E, 6, 1, 3, 2)]);
+        // Masked slide-one forms are not modelled yet.
+        expect_vector_trap(&[vector_alu_word(0x0E, 6, 0, 3, 2)]);
     }
 
     #[test]
     fn test_vector_traps_unknown_encoding_with_vl_zero() {
-        let unknown = vector_alu_word(0x39, 2, 1, 2, 3); // vwmulsu, not modelled
+        let unknown = vector_alu_word(0x39, 2, 1, 2, 3); // reserved encoding
         let insns = [
             0xc00072d7, // vsetivli t0, 0, e8, m1, ta, mu -> vl = 0
             unknown,
@@ -8418,5 +8491,158 @@ mod tests {
         cpu.exec(1).unwrap();
         assert_eq!(cpu.csr().mcause, 2);
         assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    // ── Widening mixed multiply, high multiply and slide-one ──
+
+    #[test]
+    fn test_vector_vwmulsu() {
+        // vwmulsu.vv: signed vs2 x unsigned vs1, widened to 2*SEW.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x3A, 2, 1, 2, 3)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(2, 0, 1, 0xFF); // -1
+        cpu.vreg_write_elem(2, 1, 1, 0x80); // -128
+        cpu.vreg_write_elem(3, 0, 1, 0xFF); // 255
+        cpu.vreg_write_elem(3, 1, 1, 0x02);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 2), 0xFF01); // -255
+        assert_eq!(cpu.vreg_read_elem(11, 1, 2), 0xFF00); // -256
+
+        // .vx: the scalar is unsigned at SEW width.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x3A, 6, 1, 2, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0xFF;
+        cpu.vreg_write_elem(2, 0, 1, 0xFF);
+        cpu.vreg_write_elem(2, 1, 1, 0x80);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 2), 0xFF01);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 2), 0x8080); // -32640
+    }
+
+    #[test]
+    fn test_vector_high_multiply() {
+        let run = |raw: u32| -> [u64; 3] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8, m1
+            cpu.csr_mut().vl = 3;
+            for (i, value) in [0xFFu64, 0x80, 0x12].iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 1, *value);
+            }
+            for (i, value) in [0xFFu64, 0x80, 0x34].iter().enumerate() {
+                cpu.vreg_write_elem(3, i as u64, 1, *value);
+            }
+            cpu.exec(1).unwrap();
+            [0, 1, 2].map(|i| cpu.vreg_read_elem(11, i, 1))
+        };
+        assert_eq!(run(vector_alu_word(0x24, 2, 1, 2, 3)), [0xFE, 0x40, 0x03]); // vmulhu
+        assert_eq!(run(vector_alu_word(0x27, 2, 1, 2, 3)), [0x00, 0x40, 0x03]); // vmulh
+        assert_eq!(run(vector_alu_word(0x26, 2, 1, 2, 3)), [0xFF, 0xC0, 0x03]); // vmulhsu
+
+        // .vx forms with rs1 = 0xFF.
+        let run_vx = |raw: u32| -> [u64; 3] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0;
+            cpu.csr_mut().vl = 3;
+            cpu.regs[1] = 0xFF;
+            for (i, value) in [0xFFu64, 0x80, 0x12].iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 1, *value);
+            }
+            cpu.exec(1).unwrap();
+            [0, 1, 2].map(|i| cpu.vreg_read_elem(11, i, 1))
+        };
+        assert_eq!(
+            run_vx(vector_alu_word(0x24, 6, 1, 2, 1)),
+            [0xFE, 0x7F, 0x11]
+        );
+        assert_eq!(
+            run_vx(vector_alu_word(0x27, 6, 1, 2, 1)),
+            [0x00, 0x00, 0xFF]
+        );
+        assert_eq!(
+            run_vx(vector_alu_word(0x26, 6, 1, 2, 1)),
+            [0xFF, 0x80, 0x11]
+        );
+
+        // SEW=64 uses a 128-bit intermediate product.
+        let run64 = |raw: u32, a: u64, b: u64| -> u64 {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0x18; // e64, m1
+            cpu.csr_mut().vl = 1;
+            cpu.vreg_write_elem(2, 0, 8, a);
+            cpu.vreg_write_elem(3, 0, 8, b);
+            cpu.exec(1).unwrap();
+            cpu.vreg_read_elem(11, 0, 8)
+        };
+        assert_eq!(
+            run64(
+                vector_alu_word(0x27, 2, 1, 2, 3),
+                i64::MIN as u64,
+                i64::MIN as u64
+            ),
+            1u64 << 62
+        );
+        assert_eq!(
+            run64(vector_alu_word(0x24, 2, 1, 2, 3), u64::MAX, u64::MAX),
+            u64::MAX - 1
+        );
+        assert_eq!(
+            run64(vector_alu_word(0x26, 2, 1, 2, 3), u64::MAX, 2),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn test_vector_integer_slide_one() {
+        let run = |raw: u32| -> [u64; 4] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8, m1
+            cpu.csr_mut().vl = 4;
+            cpu.regs[1] = 9;
+            for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 1, *value);
+            }
+            cpu.exec(1).unwrap();
+            [0, 1, 2, 3].map(|i| cpu.vreg_read_elem(11, i, 1))
+        };
+        assert_eq!(
+            run(vector_alu_word(0x0E, 6, 1, 2, 1)),
+            [9, 1, 2, 3] // vslide1up.vx
+        );
+        assert_eq!(
+            run(vector_alu_word(0x0F, 6, 1, 2, 1)),
+            [2, 3, 4, 9] // vslide1down.vx
+        );
+
+        // The scalar is truncated to SEW (0x1FF -> 0xFF for e8), and e32
+        // uses the low 32 bits.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0F, 6, 1, 2, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 4;
+        cpu.regs[1] = 0x1FF;
+        for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 1, *value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0xFF);
+
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0E, 6, 1, 2, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x10; // e32, m1
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x1_0000_0007;
+        cpu.vreg_write_elem(2, 0, 4, 10);
+        cpu.vreg_write_elem(2, 1, 4, 20);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 7);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), 10);
     }
 }
