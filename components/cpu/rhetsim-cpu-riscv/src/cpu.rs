@@ -2577,11 +2577,10 @@ impl RiscvCpu {
                 _ => false,
             },
             // vrgather.vv/vx/vi (maskable); vrgatherei16.vv is funct3 0 on
-            // 0x0E. The integer slide forms (funct3 3/4/6) stay unmasked
-            // until their mask support lands.
+            // 0x0E. All slide forms are maskable.
             0x0C => matches!(funct3, 0 | 3 | 4),
-            0x0E => funct3 == 0 || (matches!(funct3, 3 | 4 | 6) && vm == 1),
-            0x0F => matches!(funct3, 3 | 4 | 6) && vm == 1,
+            0x0E => matches!(funct3, 0 | 3 | 4 | 6),
+            0x0F => matches!(funct3, 3 | 4 | 6),
             // vid.v and viota.m.
             0x14 => funct3 == 2 && ((rs1 == 17 && vm == 1) || rs1 == 16),
             // Widening zero/sign extension; vs1 selects factor and sign.
@@ -3444,13 +3443,24 @@ impl RiscvCpu {
             return true;
         }
 
-        // vslide1up.vx / vslide1down.vx (unmasked): the scalar enters at
-        // the boundary, truncated to SEW. slide1up iterates high to low so
-        // an aliased vd does not clobber the source lane.
+        // vslide1up.vx / vslide1down.vx: the scalar enters at the boundary,
+        // truncated to SEW. slide1up requires distinct vd/vs2 groups;
+        // slide1down may alias. Masked-off lanes stay undisturbed.
         if (funct6 == 0x0E || funct6 == 0x0F) && funct3 == 6 {
+            if (vm == 0 && vd == 0)
+                || !lmul_emul.aligned(vd)
+                || !lmul_emul.aligned(vs2)
+                || (funct6 == 0x0E && vd == vs2)
+            {
+                self.illegal_insn();
+                return false;
+            }
             let scalar = self.regs[rs1 as usize] & mask;
             if funct6 == 0x0E {
                 for i in (start..vl).rev() {
+                    if vm == 0 && !self.vmask_bit(i) {
+                        continue;
+                    }
                     let value = if i == 0 {
                         scalar
                     } else {
@@ -3460,6 +3470,9 @@ impl RiscvCpu {
                 }
             } else {
                 for i in start..vl {
+                    if vm == 0 && !self.vmask_bit(i) {
+                        continue;
+                    }
                     let value = if i + 1 == vl {
                         scalar
                     } else {
@@ -3474,17 +3487,27 @@ impl RiscvCpu {
             return true;
         }
 
-        // vslideup/vslidedown (unmasked); vd may alias vs2.
+        // vslideup/vslidedown: slideup requires distinct vd/vs2 groups,
+        // slidedown may alias. Masked-off lanes stay undisturbed.
         if funct6 == 0x0E || funct6 == 0x0F {
+            if (vm == 0 && vd == 0)
+                || !lmul_emul.aligned(vd)
+                || !lmul_emul.aligned(vs2)
+                || (funct6 == 0x0E && vd == vs2)
+            {
+                self.illegal_insn();
+                return false;
+            }
             let offset = if funct3 == 4 {
                 self.regs[rs1 as usize]
             } else {
                 u64::from((raw >> 15) & 0x1F)
             };
             if funct6 == 0x0E {
-                // High to low so an aliased vd does not clobber sources.
+                // High to low keeps the source reads ahead of a shallow
+                // sliding window; active lanes below the offset are kept.
                 for i in (start..vl).rev() {
-                    if i < offset {
+                    if (vm == 0 && !self.vmask_bit(i)) || i < offset {
                         continue;
                     }
                     let src = i - offset;
@@ -3495,6 +3518,9 @@ impl RiscvCpu {
                 }
             } else {
                 for i in start..vl {
+                    if vm == 0 && !self.vmask_bit(i) {
+                        continue;
+                    }
                     let src = i + offset;
                     let value = if src < vlmax {
                         self.vreg_read_elem(vs2, src, sew)
@@ -3972,9 +3998,18 @@ impl RiscvCpu {
         }
 
         // vfslide1up.vf / vfslide1down.vf: a one-element shift with the
-        // scalar entering at the boundary. slide1up iterates high to low so
-        // an aliased vd does not clobber the source lane.
+        // scalar entering at the boundary. slide1up requires distinct
+        // vd/vs2 groups; masked-off lanes stay undisturbed.
         if funct6 == 0x0E || funct6 == 0x0F {
+            let lmul_emul = Emul::new(sew, sew, lmul_num, lmul_den);
+            if (vm == 0 && vd == 0)
+                || !lmul_emul.aligned(vd)
+                || !lmul_emul.aligned(vs2)
+                || (funct6 == 0x0E && vd == vs2)
+            {
+                self.illegal_insn();
+                return false;
+            }
             let scalar_bits = if double {
                 scalar
             } else {
@@ -7345,9 +7380,12 @@ mod tests {
         // or (for .vv) the index register.
         expect_vector_trap(&[vector_alu_word(0x0C, 0, 1, 11, 4)]);
         expect_vector_trap(&[vector_alu_word(0x0C, 0, 0, 3, 11)]);
-        // Integer slides remain unmasked for now.
-        expect_vector_trap(&[vector_alu_word(0x0E, 3, 0, 3, 2)]);
-        expect_vector_trap(&[vector_alu_word(0x0E, 6, 0, 3, 2)]);
+        // Slide forms are maskable but may not write v0; the up variants
+        // may not alias vd and vs2.
+        expect_vector_trap(&[vector_alu_word_rd(0x0E, 3, 0, 0, 3, 2)]);
+        expect_vector_trap(&[vector_alu_word(0x0E, 3, 1, 11, 2)]);
+        expect_vector_trap(&[vector_alu_word(0x0E, 6, 1, 11, 1)]);
+        expect_vector_trap(&[vector_alu_word_rd(0x0E, 5, 0, 0, 2, 1)]);
     }
 
     #[test]
@@ -9507,6 +9545,165 @@ mod tests {
         let mut cpu = vector_cpu(&[raw]);
         enable_vector(&mut cpu);
         cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_masked_slides() {
+        let setup = |raw: u32| -> RiscvCpu {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8, m1
+            cpu.csr_mut().vl = 4;
+            for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 1, *value);
+                cpu.vreg_write_elem(11, i as u64, 1, 0xEE);
+            }
+            cpu.vmask_set(0, 0);
+            cpu.vmask_set(0, 2);
+            cpu
+        };
+        // vslide1up.vx: lane 0 gets the scalar, lane 2 shifts in vs2[1].
+        let mut cpu = setup(vector_alu_word(0x0E, 6, 0, 2, 1));
+        cpu.regs[1] = 9;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 9);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0xEE);
+
+        // vslide1down.vx: lane 0 = vs2[1], lane 2 = vs2[3].
+        let mut cpu = setup(vector_alu_word(0x0F, 6, 0, 2, 1));
+        cpu.regs[1] = 9;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 4);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0xEE);
+
+        // The slide1down scalar only lands on an active last lane.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0F, 6, 0, 2, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 1, *value);
+            cpu.vreg_write_elem(11, i as u64, 1, 0xEE);
+        }
+        cpu.regs[1] = 9;
+        cpu.vmask_set(0, 3);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 9);
+
+        // vslideup.vi offset 1: active lane 0 is below the offset and kept,
+        // active lane 2 shifts in vs2[1].
+        let mut cpu = setup(vector_alu_word(0x0E, 3, 0, 2, 1));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0xEE);
+
+        // vslidedown.vi offset 1.
+        let mut cpu = setup(vector_alu_word(0x0F, 3, 0, 2, 1));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 4);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0xEE);
+
+        // slidedown may alias vd and vs2; slideup may not.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x0F, 4, 1, 11, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+            cpu.vreg_write_elem(11, i as u64, 1, *value);
+        }
+        cpu.regs[1] = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 3);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 1), 4);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 1), 0);
+
+        for raw in [
+            vector_alu_word(0x0E, 3, 1, 11, 1), // slideup vd == vs2
+            vector_alu_word(0x0E, 6, 1, 11, 1), // slide1up vd == vs2
+        ] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0;
+            cpu.csr_mut().vl = 0;
+            cpu.exec(1).unwrap();
+            assert_eq!(cpu.csr().mcause, 2);
+            assert_eq!(cpu.csr().mtval, u64::from(raw));
+        }
+
+        // e8/m2 with an odd vd is misaligned for the group.
+        let raw = vector_alu_word_rd(0x0E, 3, 1, 11, 2, 1);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01; // e8, m2
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    #[test]
+    fn test_vector_masked_fp_slides() {
+        let setup = |raw: u32| -> RiscvCpu {
+            let mut cpu = fp32_cpu(raw);
+            write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+            write_f32_vec(&mut cpu, 11, &[9.0; 4]);
+            cpu.set_fp32(1, 7.0);
+            cpu.vmask_set(0, 0);
+            cpu.vmask_set(0, 2);
+            cpu
+        };
+        // vfslide1up.vf: lane 0 gets the scalar, lane 2 shifts in vs2[1].
+        let mut cpu = setup(vector_alu_word(0x0E, 5, 0, 2, 1));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), u64::from(7.0f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), u64::from(9.0f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 2, 4), u64::from(2.0f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 3, 4), u64::from(9.0f32.to_bits()));
+
+        // vfslide1down.vf.
+        let mut cpu = setup(vector_alu_word(0x0F, 5, 0, 2, 1));
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), u64::from(2.0f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), u64::from(9.0f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 2, 4), u64::from(4.0f32.to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 3, 4), u64::from(9.0f32.to_bits()));
+
+        // vfslide1up requires distinct vd/vs2 groups.
+        let raw = vector_alu_word(0x0E, 5, 1, 11, 1);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // A masked FP slide may not write v0.
+        let raw = vector_alu_word_rd(0x0E, 5, 0, 0, 2, 1);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // e32/m2 with an odd vd is misaligned for the group.
+        let raw = vector_alu_word_rd(0x0E, 5, 1, 11, 2, 1);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vtype = 0x11; // e32, m2
         cpu.csr_mut().vl = 0;
         cpu.exec(1).unwrap();
         assert_eq!(cpu.csr().mcause, 2);
