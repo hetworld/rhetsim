@@ -42,6 +42,9 @@ use std::time::Duration;
 const UART_PLIC_IRQ: u32 = 10;
 /// CLINT timebase of the reference platforms (DTB `timebase-frequency`).
 const TIMEBASE_HZ: u64 = 10_000_000;
+/// Relocated SiFive test finisher for platforms whose memory map owns
+/// 0x100000 (the K230 maps its IPCM shared window inside DRAM there).
+const SIFIVE_TEST_BASE_ALT: u64 = 0x9120_0000;
 
 /// Convert CLINT mtime ticks to simulated nanoseconds.
 pub(crate) fn clint_ticks_to_ns(ticks: u64) -> u64 {
@@ -1001,7 +1004,8 @@ fn memory_override_size(args: &[String]) -> Option<u64> {
     }
 }
 
-/// Patch `/chosen`, the memory size and virtio-mmio nodes into a DTB.
+/// Patch `/chosen`, the memory size, virtio-mmio nodes and the reset finisher
+/// into a DTB.
 fn patch_boot_dtb(
     data: &[u8],
     bootargs: Option<&str>,
@@ -1009,6 +1013,7 @@ fn patch_boot_dtb(
     memory_size: Option<u64>,
     virtio_nodes: &[(u64, u64, u32)],
     pci: Option<&PciDtSpec>,
+    reset_mmio: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let mut fdt = Fdt::parse(data).map_err(|error| error.to_string())?;
     fdt.patch_chosen(&ChosenPatch {
@@ -1027,6 +1032,15 @@ fn patch_boot_dtb(
             })
             .ok_or_else(|| "memory node has no usable reg property".to_string())?;
         node.set_property(Property::cells("reg", &address_size_cells(base, size)));
+    }
+    if let Some(base) = reset_mmio {
+        if let Some(node) = find_test_node(&mut fdt.root) {
+            node.name = format!("test@{base:x}");
+            node.set_property(Property::cells(
+                "reg",
+                &address_size_cells(base, SIFIVE_TEST_SIZE),
+            ));
+        }
     }
     if !virtio_nodes.is_empty() {
         let plic = plic_phandle(&fdt.root).ok_or_else(|| "DTB has no PLIC phandle".to_string())?;
@@ -1116,6 +1130,19 @@ fn find_node_with_device_type<'a>(node: &'a mut Node, kind: &str) -> Option<&'a 
     }
     for child in &mut node.children {
         if let Some(found) = find_node_with_device_type(child, kind) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Find the SiFive test finisher node (the syscon used by poweroff/reboot).
+fn find_test_node(node: &mut Node) -> Option<&mut Node> {
+    if node.name.starts_with("test@") {
+        return Some(node);
+    }
+    for child in &mut node.children {
+        if let Some(found) = find_test_node(child) {
             return Some(found);
         }
     }
@@ -1640,6 +1667,16 @@ pub(crate) fn boot_riscv_linux(
     if net_kind.is_some() {
         virtio_nodes.push((net_base, VIRTIO_MMIO_SIZE, net_irq));
     }
+    // The finisher normally lives at the QEMU virt address. Platforms whose
+    // memory map owns that window (the K230 IPCM sits inside DRAM at
+    // 0x100000) get a relocated syscon node and MMIO window instead.
+    let test_base = if !manifest_targets_overlap(manifest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
+        SIFIVE_TEST_BASE
+    } else if !manifest_targets_overlap(manifest, SIFIVE_TEST_BASE_ALT, SIFIVE_TEST_SIZE) {
+        SIFIVE_TEST_BASE_ALT
+    } else {
+        0
+    };
     match patch_boot_dtb(
         &dtb_data,
         bootargs.as_deref(),
@@ -1647,6 +1684,7 @@ pub(crate) fn boot_riscv_linux(
         memory_size,
         &virtio_nodes,
         pci_spec.as_ref(),
+        (test_base != 0).then_some(test_base),
     ) {
         Ok(patched) => dtb_data = patched,
         Err(err) => {
@@ -1663,11 +1701,13 @@ pub(crate) fn boot_riscv_linux(
         Some(dtb_harts) => info!(target: "boot", "  HARTs   {} (DTB {})", num_harts, dtb_harts),
         None => info!(target: "boot", "  HARTs   {}", num_harts),
     }
-    info!(target: "boot", "  TEST    @ 0x{:08X}  ({})", SIFIVE_TEST_BASE,
-    if manifest_targets_overlap(manifest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
-        "not mapped: a platform target owns this window"
-    } else {
+    info!(target: "boot", "  TEST    @ 0x{:08X}  ({})", test_base,
+    if test_base == 0 {
+        "not mapped: a platform target owns both windows"
+    } else if test_base == SIFIVE_TEST_BASE {
         "poweroff/reboot"
+    } else {
+        "poweroff/reboot (relocated syscon)"
     });
     if net_kind.is_some() {
         info!(target: "boot", "  NET     @ 0x{:08X}  (IRQ {})", net_base, net_irq);
@@ -2425,11 +2465,12 @@ pub(crate) fn boot_riscv_linux(
 
         // The finisher inherits the QEMU virt address, which some boards use
         // for real devices (the K230 vendor IPCM shared zone lives at
-        // 0x100000). Do not shadow a platform target that owns the window.
-        if !manifest_targets_overlap(manifest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
+        // 0x100000). Platforms that own that window get the relocated syscon
+        // window selected above.
+        if test_base != 0 {
             bus.map(
                 finisher.clone() as Arc<dyn MemTarget>,
-                SIFIVE_TEST_BASE,
+                test_base,
                 MemAttrs::rw(),
                 None,
             )
