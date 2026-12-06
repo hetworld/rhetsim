@@ -5,9 +5,11 @@
 //! accepted; GPIO output pins also read back through `DATA_INPUT`.
 
 pub mod gpio;
+pub mod regs;
 pub mod sysctl;
 
 pub use gpio::K230Gpio;
+pub use regs::K230Regs;
 pub use sysctl::K230Sysctl;
 
 pub fn register() {}

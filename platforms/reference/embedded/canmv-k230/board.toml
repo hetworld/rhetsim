@@ -77,6 +77,87 @@ kind = "rhetsim-io-gpio-k230"
 id   = "sysctl0"
 kind = "rhetsim-misc-k230-sysctl"
 
+# K230 register windows that the device tree declares and the drivers probe
+# but that have no functional consumer in the acceptance workloads.  They are
+# mapped explicitly so the address map is complete and the unmapped-MMIO
+# trace stays quiet; reads return zero unless a window sets `readback = true`.
+[[units]]
+id   = "vo0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x90840000
+size = 0x10000
+
+[[units]]
+id   = "pdma0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x80800000
+size = 0x8000
+
+[[units]]
+id   = "wdt0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91106000
+size = 0x1000
+
+[[units]]
+id   = "tsensor0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91107000
+size = 0x1000
+
+[[units]]
+id   = "timer0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91108000
+size = 0x1000
+
+[[units]]
+id   = "puf0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91210000
+size = 0x1000
+
+[[units]]
+id   = "rsa0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91211000
+size = 0x1000
+
+[[units]]
+id   = "noc0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91302000
+size = 0x1000
+
+[[units]]
+id   = "adc0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x9140D000
+size = 0x1000
+
+[[units]]
+id   = "usb0"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91500000
+size = 0x1000
+
+[[units]]
+id   = "usb1"
+kind = "rhetsim-misc-k230-regs"
+[units.config]
+base = 0x91540000
+size = 0x1000
+
 [[buses]]
 kind       = "mem"
 id         = "sys-bus"
@@ -154,3 +235,58 @@ size = 0x1000
 unit = "sysctl0"
 base = 0x91100000
 size = 0x4000
+
+[[buses.targets]]
+unit = "vo0"
+base = 0x90840000
+size = 0x10000
+
+[[buses.targets]]
+unit = "pdma0"
+base = 0x80800000
+size = 0x8000
+
+[[buses.targets]]
+unit = "wdt0"
+base = 0x91106000
+size = 0x1000
+
+[[buses.targets]]
+unit = "tsensor0"
+base = 0x91107000
+size = 0x1000
+
+[[buses.targets]]
+unit = "timer0"
+base = 0x91108000
+size = 0x1000
+
+[[buses.targets]]
+unit = "puf0"
+base = 0x91210000
+size = 0x1000
+
+[[buses.targets]]
+unit = "rsa0"
+base = 0x91211000
+size = 0x1000
+
+[[buses.targets]]
+unit = "noc0"
+base = 0x91302000
+size = 0x1000
+
+[[buses.targets]]
+unit = "adc0"
+base = 0x9140D000
+size = 0x1000
+
+[[buses.targets]]
+unit = "usb0"
+base = 0x91500000
+size = 0x1000
+
+[[buses.targets]]
+unit = "usb1"
+base = 0x91540000
+size = 0x1000

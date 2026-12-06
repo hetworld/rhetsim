@@ -1818,6 +1818,42 @@ pub(crate) fn boot_riscv_linux(
             );
         }
 
+        // K230 TRNG. The model existed but the boot path never mapped it, so
+        // the kernel's hwrng read zeroes through the unmapped window.
+        if let Some(desc) = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-io-rng")
+        {
+            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9121_3000);
+            let rng = Arc::new(rhetsim_io_rng::Rng::new(&desc.id, base));
+            bus.map(rng as Arc<dyn MemTarget>, base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(target: "boot", "  RNG     @ 0x{:08X}", base);
+        }
+
+        // K230 register windows with no modelled behaviour (VO, PDMA, timers,
+        // WDT/tsensor, PUF/RSA, NOC, ADC, USB). Mapping them completes the
+        // boot path's address map and keeps the unmapped-MMIO trace quiet;
+        // the default reads as zero, matching the previous unmapped behaviour.
+        for desc in manifest
+            .units
+            .iter()
+            .filter(|unit| unit.kind == "rhetsim-misc-k230-regs")
+        {
+            let base = find_target_base(manifest, &desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0);
+            let size = cfg_u64(&desc.config, "size", 0x1000);
+            let readback = cfg_bool(&desc.config, "readback", false);
+            let regs = Arc::new(rhetsim_misc_k230::K230Regs::new(
+                &desc.id, base, size, readback,
+            ));
+            bus.map(regs as Arc<dyn MemTarget>, base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(target: "boot", "  REGS    @ 0x{:08X}  ({})", base, desc.id);
+        }
+
         let mut npu_unit = None;
         if let Some(desc) = npu_desc {
             let npu_base = find_target_base(manifest, &desc.id)
@@ -3142,6 +3178,7 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-io-i2c-dw",
         "rhetsim-io-gpio-k230",
         "rhetsim-misc-k230-sysctl",
+        "rhetsim-misc-k230-regs",
         "rhetsim-io-k230-csi",
         "rhetsim-io-k230-isp",
         "rhetsim-io-k230-vse",
@@ -3375,6 +3412,14 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         "rhetsim-misc-k230-sysctl" => {
             let base = cfg_u64(&desc.config, "base", 0x9110_0000);
             Ok(Box::new(rhetsim_misc_k230::K230Sysctl::new(&desc.id, base)))
+        }
+        "rhetsim-misc-k230-regs" => {
+            let base = cfg_u64(&desc.config, "base", 0);
+            let size = cfg_u64(&desc.config, "size", 0x1000);
+            let readback = cfg_bool(&desc.config, "readback", false);
+            Ok(Box::new(rhetsim_misc_k230::K230Regs::new(
+                &desc.id, base, size, readback,
+            )))
         }
         "rhetsim-io-k230-csi" => {
             let base = cfg_u64(&desc.config, "base", 0x9000_9000);
