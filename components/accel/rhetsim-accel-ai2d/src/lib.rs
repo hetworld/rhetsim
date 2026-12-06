@@ -12,6 +12,10 @@
 //! instead of hanging.
 
 pub mod job;
+pub mod work;
+
+pub use job::{decode, execute, Config, Outcome};
+pub use work::{measure, Ai2dWork};
 
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::diag::trace;
@@ -48,7 +52,12 @@ struct Ai2dState {
     regs: Vec<u8>,
     intr_num: u16,
     irq_raised: bool,
+    /// Successfully completed jobs.
     jobs: u64,
+    /// Unsupported-configuration jobs.
+    failed_jobs: u64,
+    /// Accumulated work of the completed jobs.
+    work: Ai2dWork,
     last_calc_word: u32,
 }
 
@@ -59,6 +68,8 @@ impl Default for Ai2dState {
             intr_num: INTR_OK,
             irq_raised: false,
             jobs: 0,
+            failed_jobs: 0,
+            work: Ai2dWork::default(),
             last_calc_word: 0,
         }
     }
@@ -146,9 +157,19 @@ impl Ai2d {
         self.irq_line = Some(line);
     }
 
-    /// Completed job count.
+    /// Completed job count (successful triggers only).
     pub fn jobs(&self) -> u64 {
         self.state.read().expect("ai2d state").jobs
+    }
+
+    /// Unsupported-configuration job count.
+    pub fn failed_jobs(&self) -> u64 {
+        self.state.read().expect("ai2d state").failed_jobs
+    }
+
+    /// Accumulated work of the completed jobs.
+    pub fn work(&self) -> Ai2dWork {
+        self.state.read().expect("ai2d state").work
     }
 }
 
@@ -248,7 +269,6 @@ impl MemTarget for Ai2d {
             if trigger {
                 state.intr_num = INTR_OK;
                 state.irq_raised = true;
-                state.jobs = state.jobs.saturating_add(1);
                 let bus = self.bus.read().expect("ai2d bus lock poisoned").clone();
                 if let Some(bus) = bus {
                     let mut words = [0u32; 36];
@@ -257,6 +277,8 @@ impl MemTarget for Ai2d {
                     }
                     match job::execute(&words, &bus, self.initiator) {
                         Ok(outcome) => {
+                            state.jobs = state.jobs.saturating_add(1);
+                            state.work.accumulate(&outcome.work);
                             state.intr_num = INTR_OK;
                             if outcome.cmd_id {
                                 // The KPU driver polls the status instead of
@@ -265,6 +287,7 @@ impl MemTarget for Ai2d {
                             }
                         }
                         Err(reason) => {
+                            state.failed_jobs = state.failed_jobs.saturating_add(1);
                             state.intr_num = INTR_EXCEPTION;
                             tracing::warn!(
                                 target: "rhetsim_accel_ai2d",
@@ -273,11 +296,20 @@ impl MemTarget for Ai2d {
                             );
                         }
                     }
+                } else {
+                    // No DMA bus (register-only unit tests): keep the
+                    // handshake and count one completed job with no work.
+                    state.jobs = state.jobs.saturating_add(1);
+                    state.work.accumulate(&Ai2dWork {
+                        jobs: 1,
+                        ..Ai2dWork::default()
+                    });
                 }
                 tracing::trace!(
                     target: trace::MMIO,
                     unit = "ai2d",
                     jobs = state.jobs,
+                    failed_jobs = state.failed_jobs,
                     intr = state.intr_num,
                     "ai2d: trigger"
                 );
@@ -324,6 +356,8 @@ mod tests {
             u64::from(INTR_OK)
         );
         assert_eq!(ai2d.jobs(), 1);
+        assert_eq!(ai2d.failed_jobs(), 0);
+        assert_eq!(ai2d.work().jobs, 1);
         ai2d.write(REG_INTR_CLEAR, MemAccessSize::U32, 1)
             .expect("clear");
         assert_eq!(

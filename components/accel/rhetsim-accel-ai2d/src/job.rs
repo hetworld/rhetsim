@@ -25,6 +25,7 @@
 //!   34     source tile origin x/y (16 bit each)
 //!   35     destination tile origin x/y, bit31 = calc_enable
 
+use crate::work::Ai2dWork;
 use rhetsim_core::bus::mem_bus::MemBus;
 
 /// Result of one successfully executed AI2D job.
@@ -32,32 +33,34 @@ pub struct Outcome {
     /// `cmd_id` from the register window: the KPU driver path suppresses the
     /// CPU interrupt and polls the status instead.
     pub cmd_id: bool,
+    /// Work counted by the execution loops.
+    pub work: Ai2dWork,
 }
 
-struct Config {
-    channels: usize,
-    src: [u32; 4],
-    dst: [u32; 4],
-    src_w: usize,
-    dst_w: usize,
-    src_h: usize,
-    dst_h: usize,
-    scale_x: f64,
-    scale_y: f64,
-    content_h: usize,
-    pad_top: usize,
-    pad_bottom: usize,
-    pad_val: [u8; 4],
-    dst_x: usize,
-    dst_y: usize,
-    tile_w: usize,
-    tile_h: usize,
-    src_x: u32,
-    src_y: u32,
-    cmd_id: bool,
+pub struct Config {
+    pub channels: usize,
+    pub src: [u32; 4],
+    pub dst: [u32; 4],
+    pub src_w: usize,
+    pub dst_w: usize,
+    pub src_h: usize,
+    pub dst_h: usize,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub content_h: usize,
+    pub pad_top: usize,
+    pub pad_bottom: usize,
+    pub pad_val: [u8; 4],
+    pub dst_x: usize,
+    pub dst_y: usize,
+    pub tile_w: usize,
+    pub tile_h: usize,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub cmd_id: bool,
 }
 
-fn decode(words: &[u32; 36]) -> Result<Config, &'static str> {
+pub fn decode(words: &[u32; 36]) -> Result<Config, &'static str> {
     let channel = (words[18] & 7) as usize;
     let dst_channel = ((words[18] >> 3) & 7) as usize;
     let interpolation = (words[18] >> 8) & 3;
@@ -173,9 +176,20 @@ fn clamp_index(value: i64, limit: usize) -> usize {
     value.clamp(0, limit as i64 - 1) as usize
 }
 
-/// Execute one AI2D tile from the register window words.
-pub fn execute(words: &[u32; 36], bus: &MemBus, initiator: u32) -> Result<Outcome, &'static str> {
-    let cfg = decode(words)?;
+/// Per-tile geometry shared by the functional loops and the analytic work
+/// model, so both derive identical pixels/taps/bytes.
+pub(crate) struct TilePlan {
+    pub cy0: usize,
+    pub content_x: usize,
+    pub content_y: usize,
+    pub columns: Vec<(usize, usize, f64)>,
+    pub x_min: usize,
+    pub span: usize,
+    pub top_rows: usize,
+    pub bottom_rows: usize,
+}
+
+pub(crate) fn plan_tile(cfg: &Config) -> TilePlan {
     let cx0 = (f64::from(cfg.src_x) / cfg.scale_x).round() as usize;
     let cy0 = (f64::from(cfg.src_y) / cfg.scale_y).round() as usize;
     // The first tile row's dst_y is the slice origin including the top pad;
@@ -203,30 +217,71 @@ pub fn execute(words: &[u32; 36], bus: &MemBus, initiator: u32) -> Result<Outcom
         columns.push((x0, x1, frac));
     }
     let span = x_max - x_min + 1;
+    let top_rows = if cfg.pad_top > 0 && cy0 == 0 {
+        cfg.pad_top
+    } else {
+        0
+    };
+    let bottom_rows = if cfg.pad_bottom > 0 && cy0 + cfg.tile_h == cfg.content_h {
+        cfg.dst_h.saturating_sub(content_y + cfg.tile_h)
+    } else {
+        0
+    };
+    TilePlan {
+        cy0,
+        content_x,
+        content_y,
+        columns,
+        x_min,
+        span,
+        top_rows,
+        bottom_rows,
+    }
+}
 
+/// Execute one AI2D tile from the register window words.
+pub fn execute(words: &[u32; 36], bus: &MemBus, initiator: u32) -> Result<Outcome, &'static str> {
+    let cfg = decode(words)?;
+    let plan = plan_tile(&cfg);
+    let mut work = Ai2dWork {
+        jobs: 1,
+        ..Ai2dWork::default()
+    };
     for ch in 0..cfg.channels {
         let src_base = u64::from(cfg.src[ch]);
         let dst_base = u64::from(cfg.dst[ch]);
         let pad_val = cfg.pad_val[ch];
         for v in 0..cfg.tile_h {
-            let cy = cy0 + v;
+            let cy = plan.cy0 + v;
             let sy = (cy as f64 + 0.5) * cfg.scale_y - 0.5;
             let y0f = sy.floor();
             let fy = sy - y0f;
             let y0 = clamp_index(y0f as i64, cfg.src_h);
             let y1 = clamp_index(y0f as i64 + 1, cfg.src_h);
             let row0 = bus
-                .read_bytes(src_base + (y0 * cfg.src_w + x_min) as u64, span, initiator)
+                .read_bytes(
+                    src_base + (y0 * cfg.src_w + plan.x_min) as u64,
+                    plan.span,
+                    initiator,
+                )
                 .map_err(|_| "source read")?;
             let row1 = bus
-                .read_bytes(src_base + (y1 * cfg.src_w + x_min) as u64, span, initiator)
+                .read_bytes(
+                    src_base + (y1 * cfg.src_w + plan.x_min) as u64,
+                    plan.span,
+                    initiator,
+                )
                 .map_err(|_| "source read")?;
+            work.dma_reads = work.dma_reads.saturating_add(2);
+            work.src_bytes = work
+                .src_bytes
+                .saturating_add((row0.len() + row1.len()) as u64);
             let mut out = vec![0u8; cfg.tile_w];
-            for (u, &(x0, x1, fx)) in columns.iter().enumerate() {
-                let p00 = f64::from(row0[x0 - x_min]);
-                let p01 = f64::from(row0[x1 - x_min]);
-                let p10 = f64::from(row1[x0 - x_min]);
-                let p11 = f64::from(row1[x1 - x_min]);
+            for (u, &(x0, x1, fx)) in plan.columns.iter().enumerate() {
+                let p00 = f64::from(row0[x0 - plan.x_min]);
+                let p01 = f64::from(row0[x1 - plan.x_min]);
+                let p10 = f64::from(row1[x0 - plan.x_min]);
+                let p11 = f64::from(row1[x1 - plan.x_min]);
                 let value = p00 * (1.0 - fx) * (1.0 - fy)
                     + p01 * fx * (1.0 - fy)
                     + p10 * (1.0 - fx) * fy
@@ -235,30 +290,44 @@ pub fn execute(words: &[u32; 36], bus: &MemBus, initiator: u32) -> Result<Outcom
                 // (validated against the C-model on 43k tie pixels).
                 out[u] = value.round().clamp(0.0, 255.0) as u8;
             }
-            let at = dst_base + ((content_y + v) * cfg.dst_w + content_x) as u64;
+            work.output_pixels = work.output_pixels.saturating_add(cfg.tile_w as u64);
+            work.taps = work.taps.saturating_add(4 * cfg.tile_w as u64);
+            let at = dst_base + ((plan.content_y + v) * cfg.dst_w + plan.content_x) as u64;
             bus.write_bytes(at, &out, initiator)
                 .map_err(|_| "destination write")?;
+            work.dma_writes = work.dma_writes.saturating_add(1);
+            work.dst_bytes = work.dst_bytes.saturating_add(cfg.tile_w as u64);
         }
 
         // Constant padding above the first content row and below the last.
-        if cfg.pad_top > 0 && cy0 == 0 {
+        if plan.top_rows > 0 {
             let row = vec![pad_val; cfg.tile_w];
-            for y in 0..cfg.pad_top {
-                let at = dst_base + (y * cfg.dst_w + content_x) as u64;
+            for y in 0..plan.top_rows {
+                let at = dst_base + (y * cfg.dst_w + plan.content_x) as u64;
                 bus.write_bytes(at, &row, initiator)
                     .map_err(|_| "pad write")?;
+                work.pad_pixels = work.pad_pixels.saturating_add(cfg.tile_w as u64);
+                work.dst_bytes = work.dst_bytes.saturating_add(cfg.tile_w as u64);
+                work.dma_writes = work.dma_writes.saturating_add(1);
             }
         }
-        if cfg.pad_bottom > 0 && cy0 + cfg.tile_h == cfg.content_h {
+        if plan.bottom_rows > 0 {
             let row = vec![pad_val; cfg.tile_w];
-            for y in (content_y + cfg.tile_h)..cfg.dst_h {
-                let at = dst_base + (y * cfg.dst_w + content_x) as u64;
+            for offset in 0..plan.bottom_rows {
+                let y = plan.content_y + cfg.tile_h + offset;
+                let at = dst_base + (y * cfg.dst_w + plan.content_x) as u64;
                 bus.write_bytes(at, &row, initiator)
                     .map_err(|_| "pad write")?;
+                work.pad_pixels = work.pad_pixels.saturating_add(cfg.tile_w as u64);
+                work.dst_bytes = work.dst_bytes.saturating_add(cfg.tile_w as u64);
+                work.dma_writes = work.dma_writes.saturating_add(1);
             }
         }
     }
-    Ok(Outcome { cmd_id: cfg.cmd_id })
+    Ok(Outcome {
+        cmd_id: cfg.cmd_id,
+        work,
+    })
 }
 
 #[cfg(test)]
@@ -347,6 +416,13 @@ mod tests {
         let w = config();
         let outcome = execute(&w, &bus, 2).expect("job");
         assert!(!outcome.cmd_id);
+        assert_eq!(outcome.work.jobs, 1);
+        assert_eq!(outcome.work.output_pixels, 8);
+        assert_eq!(outcome.work.taps, 32);
+        assert_eq!(outcome.work.src_bytes, 32);
+        assert_eq!(outcome.work.dst_bytes, 8);
+        assert_eq!(outcome.work.dma_reads, 8);
+        assert_eq!(outcome.work.dma_writes, 4);
         let out = bus.read_bytes(0x2000, 8, 2).expect("dest");
         // Content pixel (0,0): src (0.5, 0.5) -> average of the 2x2
         // neighbourhood (3, 14, 47, 58) = 30.5, rounded up.
@@ -364,5 +440,47 @@ mod tests {
         let mut w = config();
         w[18] = (w[18] & !(3 << 8)) | (3 << 8); // cv2_bilinear
         assert!(execute(&w, &bus, 2).is_err());
+    }
+
+    #[test]
+    fn measure_matches_execute_on_a_plain_tile() {
+        let bus = bus();
+        let data: Vec<u8> = (0..32).map(|i| (i * 7 + 1) as u8).collect();
+        bus.write_bytes(0x1000, &data, 2).expect("source");
+        let w = config();
+        let cfg = decode(&w).expect("config");
+        let expected = crate::work::measure(&cfg);
+        let outcome = execute(&w, &bus, 2).expect("job");
+        assert_eq!(outcome.work, expected);
+    }
+
+    #[test]
+    fn measure_matches_execute_with_padding() {
+        let bus = bus();
+        let data: Vec<u8> = (0..64).map(|i| (i * 5 + 9) as u8).collect();
+        bus.write_bytes(0x1000, &data, 2).expect("source");
+        let mut w = [0u32; 36];
+        w[0] = 0x1000;
+        w[1] = 0x1020;
+        w[2] = 0x1040;
+        w[3] = 0x1060;
+        w[4] = 0x2000;
+        w[5] = 0x2010;
+        w[6] = 0x2020;
+        w[7] = 0x2030;
+        w[8] = 8 | (8 << 16);
+        w[10] = 4 | (4 << 16);
+        w[12] = 2048.0f32.to_bits();
+        w[15] = 2048.0f32.to_bits();
+        w[18] = 2 | (2 << 3) | (1 << 8) | (3 << 24) | (3 << 28);
+        w[28] = 1 | (1 << 16);
+        w[31] = 2 | (2 << 16);
+        w[34] = 0;
+        w[35] = 0x8000_0000 | (1 << 16);
+        let cfg = decode(&w).expect("config");
+        let expected = crate::work::measure(&cfg);
+        let outcome = execute(&w, &bus, 2).expect("job");
+        assert_eq!(outcome.work, expected);
+        assert_eq!(outcome.work.pad_pixels, 8);
     }
 }
