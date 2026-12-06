@@ -67,7 +67,10 @@ pub(crate) fn class_key(raw: u32) -> u64 {
         u64::from(opcode) | u64::from(funct3) << 8 | u64::from(funct6) << 16 | u64::from(vm) << 24;
     if opcode == 0x57 {
         let selector = match (funct6, funct3) {
-            (0x10, 2) | (0x12, 2) | (0x14, 2) | (0x27, 3) => u64::from(rs1),
+            // vmv.x.s/vcpop/vfirst, the zero/sign-extension widths, vid/
+            // viota, vmvNr, the FP conversion selectors and the FP unary
+            // selectors (vfsqrt/vfrec7/vfrsqrt7/vfclass).
+            (0x10, 2) | (0x12, 2) | (0x14, 2) | (0x27, 3) | (0x12, 1) | (0x13, 1) => u64::from(rs1),
             _ => 0,
         };
         key |= selector << 25;
@@ -166,6 +169,28 @@ mod tests {
         assert_ne!(
             class_key(mem(6, 0, 1, 0x08, 0, 5)),
             class_key(mem(6, 0, 1, 0x08, 1, 5))
+        );
+    }
+
+    #[test]
+    fn fp_selectors_are_kept() {
+        // vfcvt/vfwcvt/vfncvt (funct6 0x12) selectors must not collapse.
+        assert_ne!(
+            class_key(alu(0x12, 1, 1, 8, 0)),
+            class_key(alu(0x12, 1, 1, 8, 12))
+        );
+        // vfsqrt (0), vfrec7 (4), vfrsqrt7 (5) and vfclass (16) differ.
+        assert_ne!(
+            class_key(alu(0x13, 1, 1, 8, 0)),
+            class_key(alu(0x13, 1, 1, 8, 4))
+        );
+        assert_ne!(
+            class_key(alu(0x13, 1, 1, 8, 4)),
+            class_key(alu(0x13, 1, 1, 8, 5))
+        );
+        assert_ne!(
+            class_key(alu(0x13, 1, 1, 8, 5)),
+            class_key(alu(0x13, 1, 1, 8, 16))
         );
     }
 }
