@@ -39,6 +39,27 @@ const SYSCTL_BOOT_PAGE: u64 = 0x2000;
 /// unlocked and returns a zero rate.
 const PLL_LOCK_OFFSETS: &[u64] = &[0x00C, 0x01C, 0x02C, 0x03C];
 
+/// Boot-time PLL programming left by the vendor BootROM/DDR init.  The
+/// Linux and RT-Smart clock drivers compute the rates from these dividers
+/// (`24 MHz * (fb+1) / (ref+1) / (out+1)`), so a zeroed register reads as a
+/// 24 MHz PLL and skews every derived clock.
+///
+/// - pll0: 1.6 GHz (`fb=199, ref=2`) for DDR
+/// - pll1: 2.376 GHz (`fb=98`) for the sensor MCLK
+/// - pll2: 2.664 GHz (`fb=110`, the value U-Boot's DDR init writes)
+/// - pll3: 1.6 GHz (`fb=199, ref=2`) for CPU1/KPU DVFS
+///
+/// The gate registers are left at reset (disabled): seeding the enable bit
+/// changes the self-built RT-Smart's clock consumers and reproducibly
+/// corrupts the little-core kernel's page tables, so only the dividers are
+/// modelled for now.
+const PLL_BOOT_VALUES: &[(u64, u32)] = &[
+    (SYSCTL_BOOT_PAGE, 199 | (2 << 16)),
+    (SYSCTL_BOOT_PAGE + 0x010, 98),
+    (SYSCTL_BOOT_PAGE + 0x020, 110),
+    (SYSCTL_BOOT_PAGE + 0x030, 199 | (2 << 16)),
+];
+
 fn is_pll_lock_register(offset: u64) -> bool {
     offset
         .checked_sub(SYSCTL_BOOT_PAGE)
@@ -56,8 +77,12 @@ impl K230Sysctl {
         Self {
             id: UnitId::new(id),
             base,
-            registers: Mutex::new(HashMap::new()),
+            registers: Mutex::new(Self::default_registers()),
         }
+    }
+
+    fn default_registers() -> HashMap<u64, u32> {
+        PLL_BOOT_VALUES.iter().copied().collect()
     }
 
     fn read_register(registers: &HashMap<u64, u32>, offset: u64) -> u32 {
@@ -102,7 +127,7 @@ impl Unit for K230Sysctl {
     }
 
     fn reset(&mut self) -> OmniResult<()> {
-        self.registers.lock().expect("sysctl state lock").clear();
+        *self.registers.lock().expect("sysctl state lock") = Self::default_registers();
         Ok(())
     }
 }
@@ -213,5 +238,21 @@ mod tests {
         for offset in PLL_LOCK_OFFSETS {
             assert_eq!(read(&sysctl, SYSCTL_BOOT_PAGE + offset) & 1, 1);
         }
+    }
+
+    #[test]
+    fn pll_defaults_match_the_clock_tree() {
+        let sysctl = K230Sysctl::new("sysctl0", 0x9110_0000);
+        let rate = |offset: u64| {
+            let cfg0 = read(&sysctl, offset);
+            let fb = u64::from(cfg0 & 0x1FFF) + 1;
+            let nr = u64::from((cfg0 >> 16) & 0x3F) + 1;
+            let od = u64::from((cfg0 >> 24) & 0xF) + 1;
+            24_000_000u64 * fb / nr / od
+        };
+        assert_eq!(rate(0x2000), 1_600_000_000);
+        assert_eq!(rate(0x2010), 2_376_000_000);
+        assert_eq!(rate(0x2020), 2_664_000_000);
+        assert_eq!(rate(0x2030), 1_600_000_000);
     }
 }
