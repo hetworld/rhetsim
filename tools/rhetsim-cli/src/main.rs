@@ -2848,6 +2848,7 @@ pub(crate) fn boot_riscv_linux(
             let mut media_kpu_baseline: Option<u64> = None;
             let mut media_limit_steps: Option<u64> = None;
             let mut aux_tail: Vec<u8> = Vec::new();
+            let mut ai_done_seen = false;
 
             while cpus.iter().any(|c| !c.is_halted())
                 && boot_steps < max_steps
@@ -3086,6 +3087,15 @@ pub(crate) fn boot_riscv_linux(
                         });
                         let _ = writer.flush();
                         aux_tail.extend_from_slice(&out);
+                        // Latch the marker before trimming: the harness may be
+                        // followed by more than the tail window within one
+                        // drained chunk.
+                        if aux_tail
+                            .windows(K230_AI_DONE_MARKER.len())
+                            .any(|window| window == K230_AI_DONE_MARKER)
+                        {
+                            ai_done_seen = true;
+                        }
                         if aux_tail.len() > 64 {
                             let excess = aux_tail.len() - 64;
                             aux_tail.drain(..excess);
@@ -3093,9 +3103,7 @@ pub(crate) fn boot_riscv_linux(
                     }
                 }
                 if k230_ai_stop_at_done && !boot_stop.load(Ordering::Relaxed) {
-                    let ai_done = aux_tail
-                        .windows(K230_AI_DONE_MARKER.len())
-                        .any(|window| window == K230_AI_DONE_MARKER);
+                    let ai_done = ai_done_seen;
                     let linux_ready = all_output
                         .windows(K230_MEDIA_INIT_MARKER.len())
                         .any(|window| window == K230_MEDIA_INIT_MARKER);
