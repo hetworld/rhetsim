@@ -2,6 +2,9 @@
 
 mod logging;
 mod mttcg;
+mod options_generated {
+    include!(concat!(env!("OUT_DIR"), "/options_generated.rs"));
+}
 mod pipeline_report;
 mod quick;
 mod timeline;
@@ -139,186 +142,7 @@ fn load_elf(
 }
 
 fn print_usage() {
-    eprintln!("Usage:");
-    eprintln!("  rhetsim-cli <manifest.toml> [options]       Manifest / topology mode");
-    eprintln!("  rhetsim-cli -machine virt -cpu rv64imac ... Quick mode (QEMU-style)");
-    eprintln!();
-    eprintln!("Manifest options:");
-    eprintln!("  --time <ns>     Simulation duration in nanoseconds (default: 10000)");
-    eprintln!("  --quantum <ns>  Scheduler quantum in nanoseconds (default: 1000000)");
-    eprintln!("  --steps <n>     Max instruction steps for boot mode (default: 100000000)");
-    eprintln!(
-        "  --max-reboots <n>  Reboot the guest up to N times on a SiFive test reset (default: 0)"
-    );
-    eprintln!("  --firmware <path>  Override firmware binary path");
-    eprintln!("  --kernel <path>    Override kernel image path");
-    eprintln!("  --initrd <path>    Override initrd/initramfs path");
-    eprintln!("  --initrd-addr <addr>  Override initrd load address");
-    eprintln!("  --dtb <path>       Override device tree blob path");
-    eprintln!("  --flatten          Print the resolved flat manifest and exit");
-    eprintln!("  --manifest-out <path>  Write the flattened manifest instead of printing it");
-    eprintln!("  --virtio-net       Attach a virtio-mmio NIC (default backend: user)");
-    eprintln!(
-        "  --net-backend <spec>  virtio-net backend: null, loopback, user (slirp), socket-*, tap[:NAME]"
-    );
-    eprintln!("  --pci-virtio-net    Attach a virtio-pci NIC behind a PCIe root port");
-    eprintln!(
-        "  --pci-net-backend <spec>  Backend for the PCIe NIC (default: --net-backend or user)"
-    );
-    eprintln!("  --pci-virtio-blk <disk>  Attach a virtio-pci disk, repeatable (raw/qcow2)");
-    eprintln!("  --batch         Non-interactive mode (UART output goes to stdout)");
-    eprintln!("  --uart-log <path>  Write UART output to file instead of stdout (batch mode)");
-    eprintln!("  --aux-uart-log <path>  Write a second UART's output to a file (batch mode)");
-    eprintln!("  --k230-media-frames <N>  Stop after N synthetic media frames (ISP/VSE)");
-    eprintln!("  --k230-media-jobs <N>    Stop once N KPU jobs completed after the frame limit");
-    eprintln!("  --k230-kpu-model <model>  KPU implementation: functional or performance");
-    eprintln!(
-        "  --k230-perf-report <dir>  Write the KPU L1 performance report at the end of the boot"
-    );
-    eprintln!("  --k230-perf-label <name>  Workload label for the K230 perf report");
-    eprintln!("  --k230-ai2d-model <model>  AI2D implementation: functional or performance");
-    eprintln!(
-        "  --k230-ai2d-perf-report <dir>  Write the AI2D L1 performance report at the end of the boot"
-    );
-    eprintln!("  --k230-ai2d-perf-label <name>  Workload label for the K230 AI2D perf report");
-    eprintln!(
-        "  --k230-pipeline-perf-report <dir>  Write the AI2D+KPU pipeline performance report at the end of the boot"
-    );
-    eprintln!(
-        "  --k230-pipeline-perf-label <name>  Workload label for the K230 pipeline perf report"
-    );
-    eprintln!(
-        "  --k230-pipeline-frames <n>  Inferences completed per boot for the pipeline report (default: 1)"
-    );
-    eprintln!(
-        "  --k230-ai-stop-at-done  Stop once the AI harness prints AI_DONE and Linux reaches init"
-    );
-    eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
-    eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
-    eprintln!("  --aux-uart-input <path>  Bytes fed to the second UART as guest input");
-    eprintln!("  --uart-input-delay-ms <n>  Guest-time delay before the console input is injected");
-    eprintln!("  --aux-uart-input-delay-ms <n>  Guest-time delay before the second UART input is injected");
-    eprintln!("  --uart-input-at <ms>:<path>  Extra console input at a guest-time ms (repeatable)");
-    eprintln!(
-        "  --aux-uart-input-at <ms>:<path>  Extra second-UART input at a guest-time ms (repeatable)"
-    );
-    eprintln!("  --dump-mem <addr:len>  Hex-dump guest DRAM at exit (hex, repeatable)");
-    eprintln!(
-        "  --dump-mem-bin <addr:len:path>  Write guest DRAM bytes to a file at exit (repeatable)"
-    );
-    eprintln!(
-        "  --dump-mem-at-ms <n>  Dump --dump-mem ranges once at guest time n ms (sequential path)"
-    );
-    eprintln!(
-        "  --big-core-firmware <path>  Firmware run by hart 1 (e.g. big-core OpenSBI + RT-Smart)"
-    );
-    eprintln!(
-        "  --big-core-addr <addr>  Load/entry address for --big-core-firmware (default: 0x200000)"
-    );
-    eprintln!(
-        "  --log-level <level>  Simulator log level: error|warn|info|debug|trace (default: info)"
-    );
-    eprintln!("  --log-file <path>    Write simulator logs to file (default: stderr)");
-    eprintln!("  --trace <items>      Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all");
-    eprintln!("  --trace-file <path>  Write execution trace to file (default: stderr)");
-    eprintln!("  --timeline <path>    Write the deterministic E2 event timeline (JSONL)");
-    eprintln!("  --seed <n>           Replay seed recorded in the timeline (default: 0)");
-    eprintln!("  --no-jit             Disable the JIT (interpreter only; useful for debugging)");
-    eprintln!("  --mttcg              Enable MTTCG (free-running hart threads; boot path only)");
-    eprintln!(
-        "  --mttcg-mode <m>     MTTCG memory mode: safe|fast (default: fast on x86-64 with JIT)"
-    );
-    eprintln!("  --mttcg-slice <n>    Instructions per hart scheduling slice (default: 1024)");
-    eprintln!("  --mttcg-clock <mode> Virtual clock: div (default) or aggregate");
-    eprintln!();
-    eprintln!("Quick mode:");
-    eprintln!("  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)");
-    eprintln!("  -machine x86-kvm       x86 KVM quick mode (real-mode flat payload)");
-    eprintln!("  -cpu <profile>       CPU profile (default: from -machine)");
-    eprintln!("  -m <size>            Memory size (64M, 128M, 1G; default: 64M)");
-    eprintln!("  -smp <n>[,sockets=<n>]  Number of harts (default: 2); sockets adds a cpu-map");
-    eprintln!("  -bios <path>         Firmware image (alias: -firmware)");
-    eprintln!("  -kernel <path>       Kernel image");
-    eprintln!("  -initrd <path>       Initrd image");
-    eprintln!("  -dtb <path>          External DTB (default: generated)");
-    eprintln!("  -append <args>       Kernel command line");
-    eprintln!("  -nographic           Non-interactive UART output");
-    eprintln!("  --dtb-out <path>     Write the generated DTB");
-    eprintln!("  --print-manifest     Print the flat manifest and exit");
-    eprintln!("  --print-dtb          Print the generated DTS and exit");
-    eprintln!("  --list-units         List available unit kinds and exit");
-    eprintln!(
-        "  --fidelity <name>    Model fidelity: fast|balanced|accurate (or a level name; manifest mode)"
-    );
-    eprintln!("  --checker <mode>     Access checker: off|warn|fail (manifest mode)");
-    eprintln!();
-    eprintln!("x86 KVM quick mode (-machine x86-kvm):");
-    eprintln!("  -kernel <path>       Flat payload or Linux bzImage (required)");
-    eprintln!("  -initrd <path>       Initrd for bzImage boot");
-    eprintln!("  -append <args>       Kernel command line for bzImage boot");
-    eprintln!("  -m <size>            Guest memory (default: 64M flat, 512M bzImage)");
-    eprintln!("  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)");
-    eprintln!("  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)");
-    eprintln!("  --max-reboots <n>    Reboot the guest up to N times on ACPI reset (default: 0)");
-    eprintln!("  --virtio-blk <path>  Attach a virtio-blk disk, repeatable (raw/qcow2; qcow2 -> <path>.cow)");
-    eprintln!("  --virtio-console     Attach a virtio-console device (hvc0, stdin/stdout)");
-    eprintln!("  --virtio-rng         Attach a virtio-rng device (/dev/hwrng)");
-    eprintln!("  --virtio-net         Attach a virtio-net NIC");
-    eprintln!(
-        "  --riscv-soc          Attach the heterogeneous PCIe endpoint with a 4-hart RISC-V SoC"
-    );
-    eprintln!(
-        "  --riscv-soc-firmware <path>  Bare-metal inner SoC firmware (default: $RHETSIM_RISCV_SOC_FIRMWARE)"
-    );
-    eprintln!(
-        "  --inner-os <dir>     Boot OpenSBI/Linux inside the SoC (fw_jump.bin, Image, inner.dtb, initramfs.cpio)"
-    );
-    eprintln!("  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)");
-    eprintln!("  --inner-uart-input <fifo>  Feed host keyboard bytes to the inner SoC UART");
-    eprintln!("  --riscv-soc-virtio-blk  Attach endpoint virtio-blk function backed by SoC SRAM");
-    eprintln!("  --riscv-soc-iommu    Attach virtio-iommu + ACPI VIOT and translate endpoint DMA");
-    eprintln!("  --riscv-soc-vdpa     Give the endpoint to the host vDPA subsystem");
-    eprintln!("                       (implies --riscv-soc-virtio-inner and --riscv-soc-iommu)");
-    eprintln!("  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),");
-    eprintln!(
-        "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]"
-    );
-    eprintln!("  --mode <mode>        Flat payload mode: real16 (default), protected32, long64");
-    eprintln!("  --load-addr <hex>    Payload load address (default: 0x1000)");
-    eprintln!("  --entry <hex>        Entry address (default: load address)");
-    eprintln!("  --stack <hex>        Real-mode stack pointer (default: 0x8000)");
-    eprintln!("  --max-exits <n>      KVM exit guard (default: 1000000)");
-    eprintln!("  --uart-log <path>    Write COM1 output to file instead of stdout");
-    eprintln!();
-    eprintln!("x86 manifest units (kind = \"rhetsim-cpu-x86\", backend = \"kvm\"):");
-    eprintln!("  config.payload       Flat image or Linux bzImage (alias: config.kernel)");
-    eprintln!("  config.firmware      Firmware flash image (OVMF.fd) at the 4 GiB reset vector");
-    eprintln!("  config.max_exits     KVM exit guard (0 disables it; default: 1000000)");
-    eprintln!("  --max-reboots <n>    Rebuild the platform on guest ACPI reset (default: 0)");
-    eprintln!("  config.vcpus         vCPUs for bzImage/firmware boot (1-64, default: 1)");
-    eprintln!("  config.initrd        Initrd path for bzImage boot");
-    eprintln!("  config.cmdline       Kernel command line (alias: config.append)");
-    eprintln!("  config.acpi          Install ACPI tables (default: on for bzImage)");
-    eprintln!("  config.virtio_blk    Disk image(s) for virtio-blk: string or array (alias: disk)");
-    eprintln!("  config.virtio_console  Attach a virtio-console device (hvc0, stdin/stdout)");
-    eprintln!("  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)");
-    eprintln!("  config.virtio_net    Attach a virtio-net NIC (alias: net)");
-    eprintln!("  config.riscv_soc     Attach the heterogeneous PCIe RISC-V SoC endpoint");
-    eprintln!("  config.riscv_soc_firmware  Bare-metal endpoint firmware path");
-    eprintln!("  config.riscv_soc_inner_os      Boot an OpenSBI/Linux bundle inside the SoC");
-    eprintln!("  config.riscv_soc_inner_uart_log  Inner SoC UART log path (default: stdout)");
-    eprintln!("  config.riscv_soc_inner_uart_input  FIFO for keyboard input to the inner UART");
-    eprintln!("  config.riscv_soc_virtio_blk    Attach the endpoint virtio-blk function");
-    eprintln!("  config.riscv_soc_virtio_inner  Backend virtio-blk with the inner Linux service");
-    eprintln!("  config.riscv_soc_iommu  Attach virtio-iommu + ACPI VIOT for endpoint DMA");
-    eprintln!(
-        "  config.riscv_soc_vdpa  Give the endpoint to vp-vdpa/virtio_vdpa (implies inner+iommu)"
-    );
-    eprintln!(
-        "  config.net_backend   virtio-net backend (null, loopback, user, socket-*, tap[:NAME])"
-    );
-    eprintln!("  config.console       Mirror COM1 to stdout (default: on)");
-    eprintln!("  bzImage manifests default to --time 10000000000 --quantum 100000000");
+    options_generated::print_usage();
 }
 
 fn main() {
@@ -334,6 +158,11 @@ fn main() {
     if args.len() < 2 {
         print_usage();
         std::process::exit(1);
+    }
+
+    if let Err(error) = options_generated::validate_args(&args) {
+        eprintln!("rhetsim-cli: {error}");
+        std::process::exit(2);
     }
 
     if args.iter().any(|a| a == "--list-units") {
@@ -4400,6 +4229,101 @@ impl Drop for RawTermGuard {
     fn drop(&mut self) {
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::options_generated;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn usage_lists_sections_and_options() {
+        let text = options_generated::usage_text();
+        assert!(text.starts_with("Usage:"));
+        for needle in [
+            "Manifest options:",
+            "Quick mode:",
+            "--k230-kpu-model <model>",
+            "-machine <virt|advanced|k230|visionfive2>",
+            "--list-units",
+        ] {
+            assert!(text.contains(needle), "usage is missing {needle:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_options_are_rejected() {
+        let error = options_generated::validate_args(&args(&["rhetsim-cli", "--bogus"]))
+            .expect_err("unknown option accepted");
+        assert!(error.contains("--bogus"), "{error}");
+        let error =
+            options_generated::validate_args(&args(&["rhetsim-cli", "--kernel=Image", "-x"]))
+                .expect_err("unknown short option accepted");
+        assert!(error.contains("-x"), "{error}");
+    }
+
+    #[test]
+    fn known_manifest_and_quick_options_are_accepted() {
+        for command in [
+            &[
+                "rhetsim-cli",
+                "manifest.toml",
+                "--kernel",
+                "Image",
+                "--initrd",
+                "initramfs.cpio",
+                "--no-jit",
+                "--uart-log",
+                "uart.log",
+            ][..],
+            &[
+                "rhetsim-cli",
+                "-machine",
+                "virt",
+                "-cpu",
+                "rv64imac",
+                "-m",
+                "64M",
+                "-smp",
+                "2",
+                "-kernel",
+                "Image",
+                "-nographic",
+                "--time",
+                "1000",
+            ][..],
+            &[
+                "rhetsim-cli",
+                "--k230-kpu-model",
+                "performance",
+                "--k230-pipeline-frames",
+                "3",
+                "--dump-mem-bin",
+                "0x14000000:0x1000:/tmp/out.bin",
+            ][..],
+        ] {
+            options_generated::validate_args(&args(command)).expect("known options rejected");
+        }
+    }
+
+    #[test]
+    fn quick_detection_comes_from_the_generated_table() {
+        for flag in ["-machine", "--machine", "-m", "--memory", "--max-reboots"] {
+            assert!(
+                options_generated::is_quick_flag(flag),
+                "{flag} should select quick mode"
+            );
+        }
+        for flag in ["--steps", "--k230-kpu-model", "--bogus"] {
+            assert!(
+                !options_generated::is_quick_flag(flag),
+                "{flag} should not select quick mode"
+            );
         }
     }
 }

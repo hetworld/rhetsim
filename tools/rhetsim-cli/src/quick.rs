@@ -136,42 +136,7 @@ impl QuickConfig {
 
 /// Flags that select quick mode when they are the first argument.
 pub fn is_quick_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-machine"
-            | "--machine"
-            | "-cpu"
-            | "--cpu"
-            | "-m"
-            | "--memory"
-            | "-smp"
-            | "--smp"
-            | "-bios"
-            | "--bios"
-            | "-firmware"
-            | "--firmware"
-            | "-kernel"
-            | "--kernel"
-            | "-initrd"
-            | "--initrd"
-            | "-dtb"
-            | "--dtb"
-            | "-append"
-            | "--append"
-            | "-nographic"
-            | "--nographic"
-            | "--virtio-console"
-            | "--virtio-rng"
-            | "--max-reboots"
-            | "--riscv-soc"
-            | "--inner-os"
-            | "--inner-uart-log"
-            | "--inner-uart-input"
-            | "--riscv-soc-virtio-blk"
-            | "--riscv-soc-virtio-inner"
-            | "--riscv-soc-iommu"
-            | "--riscv-soc-vdpa"
-    )
+    crate::options_generated::is_quick_flag(arg)
 }
 
 pub fn parse(args: &[String]) -> Result<QuickConfig, String> {

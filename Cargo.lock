@@ -673,6 +673,7 @@ dependencies = [
  "rhetsim-virtio-console",
  "rhetsim-virtio-net",
  "serde_json",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]

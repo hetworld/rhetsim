@@ -7,6 +7,9 @@ edition = "2021"
 name = "rhetsim-cli"
 path = "src/main.rs"
 
+[build-dependencies]
+toml = "0.8"
+
 [dependencies]
 rhetsim-core     = { workspace = true }
 rhetsim-fdt      = { workspace = true }

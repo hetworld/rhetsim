@@ -1,0 +1,605 @@
+# rhetsim-cli option metadata (single source of truth).
+#
+# build.rs generates the OPTIONS table, the --help text, quick-mode flag
+# detection and unknown-option validation from this file. Options parsed by
+# the runtime keep their typed parse calls for now; only the metadata, help
+# and validation are generated in phase 1.
+
+[usage]
+lines = [
+    "Usage:",
+    "  rhetsim-cli <manifest.toml> [options]       Manifest / topology mode",
+    "  rhetsim-cli -machine virt -cpu rv64imac ... Quick mode (QEMU-style)",
+    "",
+]
+
+# --- Manifest / runtime options -------------------------------------------
+
+[[option]]
+name = "--time"
+arg = "<ns>"
+help = "Simulation duration in nanoseconds (default: 10000)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--quantum"
+arg = "<ns>"
+help = "Scheduler quantum in nanoseconds (default: 1000000)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--steps"
+arg = "<n>"
+help = "Max instruction steps for boot mode (default: 100000000)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--max-reboots"
+arg = "<n>"
+help = "Reboot the guest up to N times on a SiFive test reset (default: 0)"
+help_section = "Manifest options"
+selects_quick = true
+
+[[option]]
+name = "--firmware"
+aliases = ["-firmware"]
+arg = "<path>"
+help = "Override firmware binary path"
+help_section = "Manifest options"
+selects_quick = true
+
+[[option]]
+name = "--kernel"
+aliases = ["-kernel"]
+arg = "<path>"
+help = "Override kernel image path"
+help_section = "Manifest options"
+selects_quick = true
+
+[[option]]
+name = "--initrd"
+aliases = ["-initrd"]
+arg = "<path>"
+help = "Override initrd/initramfs path"
+help_section = "Manifest options"
+selects_quick = true
+
+[[option]]
+name = "--initrd-addr"
+arg = "<addr>"
+help = "Override initrd load address"
+help_section = "Manifest options"
+
+[[option]]
+name = "--kernel-addr"
+arg = "<addr>"
+help = "Override kernel load address"
+help_section = "Manifest options"
+
+[[option]]
+name = "--dtb"
+aliases = ["-dtb"]
+arg = "<path>"
+help = "Override device tree blob path"
+help_section = "Manifest options"
+selects_quick = true
+
+[[option]]
+name = "--dtb-addr"
+arg = "<addr>"
+help = "Override DTB load address"
+help_section = "Manifest options"
+
+[[option]]
+name = "--flatten"
+help = "Print the resolved flat manifest and exit"
+help_section = "Manifest options"
+
+[[option]]
+name = "--manifest-out"
+arg = "<path>"
+help = "Write the flattened manifest instead of printing it"
+help_section = "Manifest options"
+
+[[option]]
+name = "--virtio-net"
+help = "Attach a virtio-mmio NIC (default backend: user)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--net-backend"
+arg = "<spec>"
+help = "virtio-net backend: null, loopback, user (slirp), socket-*, tap[:NAME]"
+help_section = "Manifest options"
+
+[[option]]
+name = "--pci-virtio-net"
+help = "Attach a virtio-pci NIC behind a PCIe root port"
+help_section = "Manifest options"
+
+[[option]]
+name = "--pci-net-backend"
+arg = "<spec>"
+help = "Backend for the PCIe NIC (default: --net-backend or user)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--pci-virtio-blk"
+arg = "<disk>"
+help = "Attach a virtio-pci disk, repeatable (raw/qcow2)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
+name = "--virtio-blk"
+arg = "<disk>"
+help = "Attach a virtio-mmio disk, repeatable (raw/qcow2)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
+name = "--sd-image"
+arg = "<path>"
+help = "SD card image for the K230 platform boot"
+help_section = "Manifest options"
+
+[[option]]
+name = "--batch"
+help = "Non-interactive mode (UART output goes to stdout)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--uart-log"
+arg = "<path>"
+help = "Write UART output to file instead of stdout (batch mode)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--aux-uart-log"
+arg = "<path>"
+help = "Write a second UART's output to a file (batch mode)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-media-frames"
+arg = "<N>"
+help = "Stop after N synthetic media frames (ISP/VSE)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-media-jobs"
+arg = "<N>"
+help = "Stop once N KPU jobs completed after the frame limit"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-kpu-model"
+arg = "<model>"
+help = "KPU implementation: functional or performance"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-perf-report"
+arg = "<dir>"
+help = "Write the KPU L1 performance report at the end of the boot"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-perf-label"
+arg = "<name>"
+help = "Workload label for the K230 perf report"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-ai2d-model"
+arg = "<model>"
+help = "AI2D implementation: functional or performance"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-ai2d-perf-report"
+arg = "<dir>"
+help = "Write the AI2D L1 performance report at the end of the boot"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-ai2d-perf-label"
+arg = "<name>"
+help = "Workload label for the K230 AI2D perf report"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-pipeline-perf-report"
+arg = "<dir>"
+help = "Write the AI2D+KPU pipeline performance report at the end of the boot"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-pipeline-perf-label"
+arg = "<name>"
+help = "Workload label for the K230 pipeline perf report"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-pipeline-frames"
+arg = "<n>"
+help = "Inferences completed per boot for the pipeline report (default: 1)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--k230-ai-stop-at-done"
+help = "Stop once the AI harness prints AI_DONE and Linux reaches init"
+help_section = "Manifest options"
+
+[[option]]
+name = "--aux-uart"
+arg = "<id>"
+help = "UART unit used by --aux-uart-log (default: uart3)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--uart-input"
+arg = "<path>"
+help = "Bytes fed to the console UART as guest input"
+help_section = "Manifest options"
+
+[[option]]
+name = "--aux-uart-input"
+arg = "<path>"
+help = "Bytes fed to the second UART as guest input"
+help_section = "Manifest options"
+
+[[option]]
+name = "--uart-input-delay-ms"
+arg = "<n>"
+help = "Guest-time delay before the console input is injected"
+help_section = "Manifest options"
+
+[[option]]
+name = "--aux-uart-input-delay-ms"
+arg = "<n>"
+help = "Guest-time delay before the second UART input is injected"
+help_section = "Manifest options"
+
+[[option]]
+name = "--uart-input-at"
+arg = "<ms>:<path>"
+help = "Extra console input at a guest-time ms (repeatable)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
+name = "--aux-uart-input-at"
+arg = "<ms>:<path>"
+help = "Extra second-UART input at a guest-time ms (repeatable)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
+name = "--dump-mem"
+arg = "<addr:len>"
+help = "Hex-dump guest DRAM at exit (hex, repeatable)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
+name = "--dump-mem-bin"
+arg = "<addr:len:path>"
+help = "Write guest DRAM bytes to a file at exit (repeatable)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
+name = "--dump-mem-at-ms"
+arg = "<n>"
+help = "Dump --dump-mem ranges once at guest time n ms (sequential path)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--big-core-firmware"
+arg = "<path>"
+help = "Firmware run by hart 1 (e.g. big-core OpenSBI + RT-Smart)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--big-core-addr"
+arg = "<addr>"
+help = "Load/entry address for --big-core-firmware (default: 0x200000)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--log-level"
+arg = "<level>"
+help = "Simulator log level: error|warn|info|debug|trace (default: info)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--log-file"
+arg = "<path>"
+help = "Write simulator logs to file (default: stderr)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--trace"
+arg = "<items>"
+help = "Execution trace categories: exec,cpu,jit,int,plic,clint,uart,loader,all"
+help_section = "Manifest options"
+
+[[option]]
+name = "--trace-file"
+arg = "<path>"
+help = "Write execution trace to file (default: stderr)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--timeline"
+arg = "<path>"
+help = "Write the deterministic E2 event timeline (JSONL)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--seed"
+arg = "<n>"
+help = "Replay seed recorded in the timeline (default: 0)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--no-jit"
+help = "Disable the JIT (interpreter only; useful for debugging)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--mttcg"
+help = "Enable MTTCG (free-running hart threads; boot path only)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--mttcg-mode"
+arg = "<m>"
+help = "MTTCG memory mode: safe|fast (default: fast on x86-64 with JIT)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--mttcg-slice"
+arg = "<n>"
+help = "Instructions per hart scheduling slice (default: 1024)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--mttcg-clock"
+arg = "<mode>"
+help = "Virtual clock: div (default) or aggregate"
+help_section = "Manifest options"
+
+[[option]]
+name = "--fidelity"
+arg = "<name>"
+help = "Model fidelity: fast|balanced|accurate (or a level name)"
+help_section = "Manifest options"
+
+[[option]]
+name = "--checker"
+arg = "<mode>"
+help = "Access checker: off|warn|fail"
+help_section = "Manifest options"
+
+# --- Quick-mode selectors and options (help text is static below) ---------
+
+[[option]]
+name = "-machine"
+aliases = ["--machine"]
+arg = "<name>"
+selects_quick = true
+
+[[option]]
+name = "-cpu"
+aliases = ["--cpu"]
+arg = "<profile>"
+selects_quick = true
+
+[[option]]
+name = "-m"
+aliases = ["--memory"]
+arg = "<size>"
+selects_quick = true
+
+[[option]]
+name = "-smp"
+aliases = ["--smp"]
+arg = "<n>"
+selects_quick = true
+
+[[option]]
+name = "-bios"
+aliases = ["--bios"]
+arg = "<path>"
+selects_quick = true
+
+[[option]]
+name = "-append"
+aliases = ["--append"]
+arg = "<args>"
+selects_quick = true
+
+[[option]]
+name = "-nographic"
+aliases = ["--nographic"]
+selects_quick = true
+
+[[option]]
+name = "--dtb-out"
+arg = "<path>"
+
+[[option]]
+name = "--print-manifest"
+
+[[option]]
+name = "--print-dtb"
+
+[[option]]
+name = "--boot-timeout"
+arg = "<s>"
+
+[[option]]
+name = "--max-exits"
+arg = "<n>"
+
+[[option]]
+name = "--mode"
+arg = "<mode>"
+
+[[option]]
+name = "--load-addr"
+arg = "<hex>"
+
+[[option]]
+name = "--entry"
+arg = "<hex>"
+
+[[option]]
+name = "--stack"
+arg = "<hex>"
+
+[[option]]
+name = "--virtio-console"
+selects_quick = true
+
+[[option]]
+name = "--virtio-rng"
+selects_quick = true
+
+[[option]]
+name = "--riscv-soc"
+selects_quick = true
+
+[[option]]
+name = "--riscv-soc-firmware"
+arg = "<path>"
+
+[[option]]
+name = "--inner-os"
+arg = "<dir>"
+selects_quick = true
+
+[[option]]
+name = "--inner-uart-log"
+arg = "<path>"
+selects_quick = true
+
+[[option]]
+name = "--inner-uart-input"
+arg = "<fifo>"
+selects_quick = true
+
+[[option]]
+name = "--riscv-soc-virtio-blk"
+selects_quick = true
+
+[[option]]
+name = "--riscv-soc-virtio-inner"
+selects_quick = true
+
+[[option]]
+name = "--riscv-soc-iommu"
+selects_quick = true
+
+[[option]]
+name = "--riscv-soc-vdpa"
+selects_quick = true
+
+# --- General --------------------------------------------------------------
+
+[[option]]
+name = "--help"
+aliases = ["-h"]
+help = "Print this help and exit"
+
+[[option]]
+name = "--list-units"
+help = "List available unit kinds and exit"
+
+# --- Static help sections (kept verbatim from the previous usage text) ----
+
+[[static_section]]
+title = "Quick mode"
+lines = [
+    "  -machine <virt|advanced|k230|visionfive2>  Board/SoC preset (default: virt)",
+    "  -machine x86-kvm       x86 KVM quick mode (real-mode flat payload)",
+    "  -cpu <profile>       CPU profile (default: from -machine)",
+    "  -m <size>            Memory size (64M, 128M, 1G; default: 64M)",
+    "  -smp <n>[,sockets=<n>]  Number of harts (default: 2); sockets adds a cpu-map",
+    "  -bios <path>         Firmware image (alias: -firmware)",
+    "  -kernel <path>       Kernel image",
+    "  -initrd <path>       Initrd image",
+    "  -dtb <path>          External DTB (default: generated)",
+    "  -append <args>       Kernel command line",
+    "  -nographic           Non-interactive UART output",
+    "  --dtb-out <path>     Write the generated DTB",
+    "  --print-manifest     Print the flat manifest and exit",
+    "  --print-dtb          Print the generated DTS and exit",
+    "  --list-units         List available unit kinds and exit",
+    "  --fidelity <name>    Model fidelity: fast|balanced|accurate (or a level name; manifest mode)",
+    "  --checker <mode>     Access checker: off|warn|fail (manifest mode)",
+]
+
+[[static_section]]
+title = "x86 KVM quick mode (-machine x86-kvm)"
+lines = [
+    "  -kernel <path>       Flat payload or Linux bzImage (required)",
+    "  -initrd <path>       Initrd for bzImage boot",
+    "  -append <args>       Kernel command line for bzImage boot",
+    "  -m <size>            Guest memory (default: 64M flat, 512M bzImage)",
+    "  -smp <n>             vCPUs for bzImage boot (1-64, default: 1)",
+    "  --boot-timeout <s>   SMP boot deadline in seconds (default: 120)",
+    "  --max-reboots <n>    Reboot the guest up to N times on ACPI reset (default: 0)",
+    "  --virtio-blk <path>  Attach a virtio-blk disk, repeatable (raw/qcow2; qcow2 -> <path>.cow)",
+    "  --virtio-console     Attach a virtio-console device (hvc0, stdin/stdout)",
+    "  --virtio-rng         Attach a virtio-rng device (/dev/hwrng)",
+    "  --virtio-net         Attach a virtio-net NIC",
+    "  --riscv-soc          Attach the heterogeneous PCIe endpoint with a 4-hart RISC-V SoC",
+    "  --riscv-soc-firmware <path>  Bare-metal inner SoC firmware (default: $RHETSIM_RISCV_SOC_FIRMWARE)",
+    "  --inner-os <dir>     Boot OpenSBI/Linux inside the SoC (fw_jump.bin, Image, inner.dtb, initramfs.cpio)",
+    "  --inner-uart-log <path>  Write the inner SoC UART to a file (default: stdout)",
+    "  --inner-uart-input <fifo>  Feed host keyboard bytes to the inner SoC UART",
+    "  --riscv-soc-virtio-blk  Attach endpoint virtio-blk function backed by SoC SRAM",
+    "  --riscv-soc-iommu    Attach virtio-iommu + ACPI VIOT and translate endpoint DMA",
+    "  --riscv-soc-vdpa     Give the endpoint to the host vDPA subsystem",
+    "                       (implies --riscv-soc-virtio-inner and --riscv-soc-iommu)",
+    "  --net-backend <spec> virtio-net backend: null, loopback, user (slirp),",
+    "                       socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME]",
+    "  --mode <mode>        Flat payload mode: real16 (default), protected32, long64",
+    "  --load-addr <hex>    Payload load address (default: 0x1000)",
+    "  --entry <hex>        Entry address (default: load address)",
+    "  --stack <hex>        Real-mode stack pointer (default: 0x8000)",
+    "  --max-exits <n>      KVM exit guard (default: 1000000)",
+    "  --uart-log <path>    Write COM1 output to file instead of stdout",
+]
+
+[[static_section]]
+title = "x86 manifest units (kind = \"rhetsim-cpu-x86\", backend = \"kvm\")"
+lines = [
+    "  config.payload       Flat image or Linux bzImage (alias: config.kernel)",
+    "  config.firmware      Firmware flash image (OVMF.fd) at the 4 GiB reset vector",
+    "  config.max_exits     KVM exit guard (0 disables it; default: 1000000)",
+    "  --max-reboots <n>    Rebuild the platform on guest ACPI reset (default: 0)",
+    "  config.vcpus         vCPUs for bzImage/firmware boot (1-64, default: 1)",
+    "  config.initrd        Initrd path for bzImage boot",
+    "  config.cmdline       Kernel command line (alias: config.append)",
+    "  config.acpi          Install ACPI tables (default: on for bzImage)",
+    "  config.virtio_blk    Disk image(s) for virtio-blk: string or array (alias: disk)",
+    "  config.virtio_console  Attach a virtio-console device (hvc0, stdin/stdout)",
+    "  config.virtio_rng      Attach a virtio-rng device (/dev/hwrng)",
+    "  config.virtio_net    Attach a virtio-net NIC (alias: net)",
+    "  config.riscv_soc     Attach the heterogeneous PCIe RISC-V SoC endpoint",
+    "  config.riscv_soc_firmware  Bare-metal endpoint firmware path",
+    "  config.riscv_soc_inner_os      Boot an OpenSBI/Linux bundle inside the SoC",
+    "  config.riscv_soc_inner_uart_log  Inner SoC UART log path (default: stdout)",
+    "  config.riscv_soc_inner_uart_input  FIFO for keyboard input to the inner UART",
+    "  config.riscv_soc_virtio_blk    Attach the endpoint virtio-blk function",
+    "  config.riscv_soc_virtio_inner  Backend virtio-blk with the inner Linux service",
+    "  config.riscv_soc_iommu  Attach virtio-iommu + ACPI VIOT for endpoint DMA",
+    "  config.riscv_soc_vdpa  Give the endpoint to vp-vdpa/virtio_vdpa (implies inner+iommu)",
+    "  config.net_backend   virtio-net backend (null, loopback, user, socket-*, tap[:NAME])",
+    "  config.console       Mirror COM1 to stdout (default: on)",
+    "  bzImage manifests default to --time 10000000000 --quantum 100000000",
+]
