@@ -10,8 +10,10 @@
 //! rows, pixels and bytes they actually move. The delayed-completion device
 //! and the deterministic report build on these modules.
 
+pub mod device;
 pub mod timing;
 pub mod work;
 
+pub use device::{Ai2dPerf, PerfSnapshot};
 pub use timing::{Ai2dTiming, Ai2dTimingBreakdown};
 pub use work::{prepare, Ai2dWork, PreparedJob};
