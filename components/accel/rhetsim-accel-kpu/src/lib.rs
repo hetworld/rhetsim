@@ -99,6 +99,9 @@ struct KpuState {
     intr_status: bool,
     intr_num: u32,
     jobs: u64,
+    /// Sum of the executed instruction counts of successfully completed jobs
+    /// (the functional oracle for cross-model step checks).
+    steps: u64,
     last_start_pc: u32,
     last_end_pc: u32,
     /// Internal L2 banks, created on the first job and preserved across
@@ -118,6 +121,7 @@ impl Default for KpuState {
             intr_status: false,
             intr_num: 0,
             jobs: 0,
+            steps: 0,
             last_start_pc: 0,
             last_end_pc: 0,
             l2: None,
@@ -237,6 +241,11 @@ impl Kpu {
         self.state.read().expect("kpu state").jobs
     }
 
+    /// Sum of the executed instruction counts of successfully completed jobs.
+    pub fn kpu_steps(&self) -> u64 {
+        self.state.read().expect("kpu state").steps
+    }
+
     /// Program counter range of the last enabled job.
     pub fn last_pc_range(&self) -> (u32, u32) {
         let state = self.state.read().expect("kpu state");
@@ -275,6 +284,7 @@ impl Kpu {
         state.l2 = Some(vm.into_l2());
         match outcome {
             Ok(Stop::End { steps, .. }) | Ok(Stop::Interrupt { steps, .. }) => {
+                state.steps = state.steps.saturating_add(steps);
                 tracing::trace!(
                     target: trace::MMIO,
                     unit = "kpu",
@@ -283,8 +293,9 @@ impl Kpu {
                 );
                 state.complete_job();
             }
-            Ok(Stop::PcOutOfRange { pc, .. }) if pc > state.last_end_pc => {
+            Ok(Stop::PcOutOfRange { pc, steps }) if pc > state.last_end_pc => {
                 // The runtime's end PC may cut the program before its END.
+                state.steps = state.steps.saturating_add(steps);
                 state.complete_job();
             }
             Ok(Stop::PcOutOfRange { pc, .. }) => {

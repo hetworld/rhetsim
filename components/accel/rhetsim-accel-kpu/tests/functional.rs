@@ -171,7 +171,17 @@ fn enabled_program_executes_and_completes() {
     assert_eq!((status(&kpu) >> STATUS_WORK_SHIFT) & 3, WORK_IDLE);
     assert_ne!(status(&kpu) & STATUS_INTR, 0);
     assert_eq!(kpu.jobs(), 1);
+    assert_eq!(kpu.kpu_steps(), 2, "ADDI + END");
     assert_eq!(sink.raises.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn faulted_program_adds_no_steps() {
+    let program = [0x7f, 0x00, 0x00, 0x00];
+    let (kpu, _sink, _bus) = kpu_bus(&program, None);
+    enable(&kpu);
+    assert_eq!(kpu.jobs(), 0);
+    assert_eq!(kpu.kpu_steps(), 0);
 }
 
 #[test]
