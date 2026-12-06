@@ -2476,14 +2476,21 @@ impl RiscvCpu {
             }
             // vfmerge.vfm (vm=0) and vfmv.v.f (vm=1, vs2=0).
             0x17 => funct3 == 5 && (vm == 0 || vs2 == 0),
-            // vfsqrt.v and vfclass.v. vfrec7/vfrsqrt7 need the softfloat
-            // reciprocal tables and stay reserved until K4.4.1.
-            0x13 => funct3 == 1 && vm == 1 && matches!(rs1, 0 | 16),
+            // vfsqrt/vfrec7/vfrsqrt7/vfclass (vs1 is the unary selector).
+            0x13 => funct3 == 1 && vm == 1 && matches!(rs1, 0 | 4 | 5 | 16),
+            // vfcvt/vfwcvt/vfncvt (vs1 is the conversion selector; the
+            // SEW-dependent legality table is checked in vector_fp_convert).
+            0x12 => funct3 == 1,
             // FP compares; vmfgt/vmfge have no .vv form.
             0x18 | 0x19 | 0x1B | 0x1C => matches!(funct3, 1 | 5),
             0x1D | 0x1F => funct3 == 5,
             // vfmadd/vfnmadd/vfmsub/vfnmsub/vfmacc/vfnmacc/vfmsac/vfnmsac.
             0x28..=0x2F => matches!(funct3, 1 | 5),
+            // Widening FP add/sub/mul/macc and the wide reductions. The
+            // integer widening forms share these funct6 values with
+            // funct3 2/6 and are dispatched before this gate.
+            0x30 | 0x32 | 0x34 | 0x36 | 0x38 | 0x3C..=0x3F => matches!(funct3, 1 | 5),
+            0x31 | 0x33 => funct3 == 1,
             _ => false,
         }
     }
@@ -2797,7 +2804,7 @@ impl RiscvCpu {
         let vm = (raw >> 25) & 1;
         // OPFVV/OPFVF have their own decoder, encoding gate and SEW rules.
         if matches!(funct3, 1 | 5) {
-            return self.vector_fp(raw, funct3, vd, vs2, rs1, sew);
+            return self.vector_fp(raw, funct3, vd, vs2, rs1, sew, lmul_num, lmul_den);
         }
         if !Self::alu_encoding_supported(funct3, funct6, vm, rs1) {
             self.illegal_insn();
@@ -3380,7 +3387,18 @@ impl RiscvCpu {
     /// and stay reserved. Arithmetic runs under the dynamic `frm` with one
     /// host rounding-mode/fenv bracket per instruction, and inactive lanes
     /// are not executed, so they cannot raise flags.
-    fn vector_fp(&mut self, raw: u32, funct3: u8, vd: u8, vs2: u8, rs1: u8, sew: u64) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn vector_fp(
+        &mut self,
+        raw: u32,
+        funct3: u8,
+        vd: u8,
+        vs2: u8,
+        rs1: u8,
+        sew: u64,
+        lmul_num: u64,
+        lmul_den: u64,
+    ) -> bool {
         let funct6 = (raw >> 26) & 0x3F;
         let vm = (raw >> 25) & 1;
         if !Self::fp_alu_encoding_supported(funct3, funct6, vm, rs1, vs2) {
@@ -3393,6 +3411,12 @@ impl RiscvCpu {
         if !matches!(sew, 4 | 8) {
             self.illegal_insn();
             return false;
+        }
+        if funct6 == 0x12 {
+            return self.vector_fp_convert(rs1, vd, vs2, vm, sew, lmul_num, lmul_den);
+        }
+        if (0x30..=0x3F).contains(&funct6) {
+            return self.vector_fp_widen(funct6, funct3, vd, vs2, rs1, vm, sew, lmul_num, lmul_den);
         }
         let double = sew == 8;
         let vl = self.csr.vl;
@@ -3483,6 +3507,40 @@ impl RiscvCpu {
                     self.vreg_write_elem(vd, i, sew, value);
                 }
             }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // vfrec7.v / vfrsqrt7.v: 7-bit reciprocal estimates. These use the
+        // dynamic rounding mode only to pick the boundary result for
+        // subnormal inputs.
+        if funct6 == 0x13 && (rs1 == 4 || rs1 == 5) {
+            let mut flags = 0;
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let bits = self.vreg_read_elem(vs2, i, sew);
+                let (result, raised) = if rs1 == 4 {
+                    if double {
+                        fp::recip7_f64(bits, frm)
+                    } else {
+                        let (result, raised) = fp::recip7_f32(bits as u32, frm);
+                        (u64::from(result), raised)
+                    }
+                } else if double {
+                    fp::rsqrt7_f64(bits, frm)
+                } else {
+                    let (result, raised) = fp::rsqrt7_f32(bits as u32, frm);
+                    (u64::from(result), raised)
+                };
+                flags |= raised;
+                self.vreg_write_elem(vd, i, sew, result);
+            }
+            self.add_fflags(flags);
             self.csr.vstart = 0;
             self.mark_vector_dirty();
             self.mark_fp_dirty();
@@ -3913,6 +3971,226 @@ impl RiscvCpu {
 
         self.illegal_insn();
         false
+    }
+
+    /// vfcvt/vfwcvt/vfncvt: OPFVV funct6 0x12 with the conversion selector
+    /// in vs1. Integer results saturate with invalid on NaN/out-of-range and
+    /// raise inexact only for in-range values; float results use canonical
+    /// NaNs and the dynamic rounding mode unless the form says `.rtz`/`.rod`.
+    #[allow(clippy::too_many_arguments)]
+    fn vector_fp_convert(
+        &mut self,
+        selector: u8,
+        vd: u8,
+        vs2: u8,
+        vm: u32,
+        sew: u64,
+        lmul_num: u64,
+        lmul_den: u64,
+    ) -> bool {
+        // vfcvt converts within SEW. vfwcvt reads SEW and writes 2*SEW;
+        // vfncvt reads 2*SEW and writes SEW. With ELEN=64 and no FP16
+        // vector support only SEW=32 is legal for the last two groups.
+        let (src_sew, dst_sew) = match selector {
+            0 | 1 | 2 | 3 | 6 | 7 => (sew, sew),
+            8 | 9 | 10 | 11 | 12 | 14 | 15 => (4, 8),
+            16..=23 => (8, 4),
+            _ => {
+                self.illegal_insn();
+                return false;
+            }
+        };
+        if src_sew != dst_sew && (sew != 4 || lmul_num * 2 > lmul_den * 8) {
+            self.illegal_insn();
+            return false;
+        }
+        let vl = self.csr.vl;
+        let start = self.csr.vstart.min(vl);
+        let frm = self.frm();
+        let width = (src_sew * 8) as u32;
+        let src_double = src_sew == 8;
+        let dst_double = dst_sew == 8;
+        let mut flags = 0;
+        for i in start..vl {
+            if vm == 0 && !self.vmask_bit(i) {
+                continue;
+            }
+            let src = self.vreg_read_elem(vs2, i, src_sew);
+            let src_float = if src_double {
+                f64::from_bits(src)
+            } else {
+                f64::from(f32::from_bits(src as u32))
+            };
+            let (result, raised) = match selector {
+                // vfcvt.xu.f / vfcvt.x.f.
+                0 | 1 => fp::fcvt_to_int_width(src_float, width, selector == 1, 7, frm),
+                // vfcvt.f.xu / vfcvt.f.x.
+                2 | 3 => fp::fcvt_from_int_width(src, width, selector == 3, dst_double, 7, frm),
+                // vfcvt.rtz.xu.f / vfcvt.rtz.x.f.
+                6 | 7 => fp::fcvt_to_int_width(src_float, width, selector == 7, 1, frm),
+                // vfwcvt.xu.f / vfwcvt.x.f: f32 -> 64-bit integer.
+                8 | 9 => fp::fcvt_to_int_width(src_float, 64, selector == 9, 7, frm),
+                // vfwcvt.f.xu / vfwcvt.f.x: 32-bit integer -> f64.
+                10 | 11 => fp::fcvt_from_int_width(src, 32, selector == 11, true, 7, frm),
+                // vfwcvt.f.f: exact widening with canonical NaN.
+                12 => fp::f32_to_f64_bits(src as u32),
+                // vfwcvt.rtz.xu.f / vfwcvt.rtz.x.f.
+                14 | 15 => fp::fcvt_to_int_width(src_float, 64, selector == 15, 1, frm),
+                // vfncvt.xu.f / vfncvt.x.f: f64 -> 32-bit integer.
+                16 | 17 => fp::fcvt_to_int_width(src_float, 32, selector == 17, 7, frm),
+                // vfncvt.f.xu / vfncvt.f.x: 64-bit integer -> f32.
+                18 | 19 => fp::fcvt_from_int_width(src, 64, selector == 19, false, 7, frm),
+                // vfncvt.f.f with the dynamic rounding mode.
+                20 => {
+                    let (result, raised) = fp::f64_to_f32_round(src, fp::effective_rm(7, frm));
+                    (u64::from(result), raised)
+                }
+                // vfncvt.rod.f.f: round-to-odd.
+                21 => {
+                    let (result, raised) = fp::f64_to_f32_round(src, 5);
+                    (u64::from(result), raised)
+                }
+                // vfncvt.rtz.xu.f / vfncvt.rtz.x.f.
+                _ => fp::fcvt_to_int_width(src_float, 32, selector == 23, 1, frm),
+            };
+            flags |= raised;
+            self.vreg_write_elem(vd, i, dst_sew, result);
+        }
+        self.add_fflags(flags);
+        self.csr.vstart = 0;
+        self.mark_vector_dirty();
+        self.mark_fp_dirty();
+        self.pc += self.insn_size;
+        true
+    }
+
+    /// Widening FP add/sub/mul/macc and the wide reductions. Sources are
+    /// f32 (SEW=32), destinations and accumulators are f64. With ELEN=64 a
+    /// wider source would need EEW=128, so SEW=64 stays reserved.
+    #[allow(clippy::too_many_arguments)]
+    fn vector_fp_widen(
+        &mut self,
+        funct6: u32,
+        funct3: u8,
+        vd: u8,
+        vs2: u8,
+        rs1: u8,
+        vm: u32,
+        sew: u64,
+        lmul_num: u64,
+        lmul_den: u64,
+    ) -> bool {
+        if sew != 4 || lmul_num * 2 > lmul_den * 8 {
+            self.illegal_insn();
+            return false;
+        }
+        let wide = 8u64;
+        let vl = self.csr.vl;
+        let start = self.csr.vstart.min(vl);
+        let frm = self.frm();
+        let scalar = self.fregs[rs1 as usize];
+
+        // vfwredusum.vs / vfwredosum.vs: acc is vs1[0] at 2*SEW, lanes are
+        // f32 widened to f64. Reductions cannot be restarted.
+        if funct6 == 0x31 || funct6 == 0x33 {
+            if self.csr.vstart != 0 {
+                self.illegal_insn();
+                return false;
+            }
+            if vl > 0 {
+                let acc_bits = self.vreg_read_elem(rs1, 0, wide);
+                let mut acc = f64::from_bits(acc_bits);
+                let mut active = false;
+                let mut flags = 0;
+                fp::begin(7, frm);
+                for i in 0..vl {
+                    if vm == 0 && !self.vmask_bit(i) {
+                        continue;
+                    }
+                    active = true;
+                    let (lane, raised) =
+                        fp::f32_to_f64_bits(self.vreg_read_elem(vs2, i, sew) as u32);
+                    flags |= raised;
+                    acc = fp::canonical_f64(acc + f64::from_bits(lane));
+                }
+                let host = fp::end();
+                self.add_fflags(flags | host);
+                if active {
+                    self.vreg_write_elem(vd, 0, wide, acc.to_bits());
+                } else if fp::is_nan_f64(acc_bits) {
+                    if fp::is_snan_f64(acc_bits) {
+                        self.add_fflags(fp::FFLAG_NV);
+                    }
+                    self.vreg_write_elem(vd, 0, wide, fp::CANONICAL_F64);
+                } else {
+                    self.vreg_write_elem(vd, 0, wide, acc_bits);
+                }
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.mark_fp_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // .wv/.wf read vs2 at 2*SEW; the other forms widen vs2 and vs1/rs1
+        // from f32. The macc forms accumulate in vd with one f64 rounding.
+        let wide_vs2 = funct6 == 0x34 || funct6 == 0x36;
+        let mul = funct6 == 0x38;
+        let fused = funct6 >= 0x3C;
+        let negate = funct6 == 0x3D || funct6 == 0x3F;
+        let subtract = funct6 == 0x3D || funct6 == 0x3E;
+        let sub = funct6 == 0x32 || funct6 == 0x36;
+        let mut flags = 0;
+        fp::begin(7, frm);
+        for i in start..vl {
+            if vm == 0 && !self.vmask_bit(i) {
+                continue;
+            }
+            let (a, raised_a) = if wide_vs2 {
+                (f64::from_bits(self.vreg_read_elem(vs2, i, wide)), 0)
+            } else {
+                let (bits, raised) = fp::f32_to_f64_bits(self.vreg_read_elem(vs2, i, sew) as u32);
+                (f64::from_bits(bits), raised)
+            };
+            flags |= raised_a;
+            let (b, raised_b) = if funct3 == 5 {
+                fp::f32_to_f64_bits(fp::single_bits(scalar))
+            } else {
+                fp::f32_to_f64_bits(self.vreg_read_elem(rs1, i, sew) as u32)
+            };
+            flags |= raised_b;
+            let b = f64::from_bits(b);
+            let result = if fused {
+                let addend = f64::from_bits(self.vreg_read_elem(vd, i, wide));
+                if negate {
+                    if subtract {
+                        fp::fma_f64(-a, b, -addend)
+                    } else {
+                        fp::fma_f64(-a, b, addend)
+                    }
+                } else if subtract {
+                    fp::fma_f64(a, b, -addend)
+                } else {
+                    fp::fma_f64(a, b, addend)
+                }
+            } else if mul {
+                a * b
+            } else if sub {
+                a - b
+            } else {
+                a + b
+            };
+            let result = fp::canonical_f64(result);
+            self.vreg_write_elem(vd, i, wide, result.to_bits());
+        }
+        let host = fp::end();
+        self.add_fflags(flags | host);
+        self.csr.vstart = 0;
+        self.mark_vector_dirty();
+        self.mark_fp_dirty();
+        self.pc += self.insn_size;
+        true
     }
 
     fn execute_vector(&mut self, raw: u32) {
@@ -7451,5 +7729,321 @@ mod tests {
             assert_eq!(cpu.csr().mcause, 2, "vtype={vtype}");
             assert_eq!(cpu.csr().mtval, u64::from(raw));
         }
+    }
+
+    // ── Vector FP conversions and widening ───────────────────
+
+    fn write_f64_vec(cpu: &mut RiscvCpu, reg: u8, values: &[f64]) {
+        for (i, value) in values.iter().enumerate() {
+            cpu.vreg_write_elem(reg, i as u64, 8, value.to_bits());
+        }
+    }
+
+    fn read_f64_vec(cpu: &RiscvCpu, reg: u8, lanes: u64) -> Vec<f64> {
+        (0..lanes)
+            .map(|i| f64::from_bits(cpu.vreg_read_elem(reg, i, 8)))
+            .collect()
+    }
+
+    #[test]
+    fn test_vector_fp_convert_same_width() {
+        // vfcvt.x.f.v (selector 1) with RNE and saturation.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 1));
+        cpu.csr_mut().vl = 4;
+        write_f32_vec(&mut cpu, 2, &[2.5, -2.5, f32::NAN, 3.0e9]);
+        cpu.exec(1).unwrap();
+        let expect = [
+            (2i64) as u64,
+            u64::from((-2i32) as u32),
+            i32::MAX as u64,
+            i32::MAX as u64,
+        ];
+        for (i, want) in expect.iter().enumerate() {
+            assert_eq!(cpu.vreg_read_elem(11, i as u64, 4), *want, "lane {i}");
+        }
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NV, fp::FFLAG_NV);
+
+        // vfcvt.xu.f.v: a negative fraction that rounds to -0 is inexact,
+        // not invalid; -1.5 rounds to -2 and saturates.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 0));
+        cpu.csr_mut().vl = 3;
+        write_f32_vec(&mut cpu, 2, &[-0.5, -1.5, 4.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), 0);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 4), 4);
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NX, fp::FFLAG_NX);
+
+        // vfcvt.rtz.x.f.v truncates toward zero.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 7));
+        cpu.csr_mut().vl = 2;
+        write_f32_vec(&mut cpu, 2, &[2.9, -2.9]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), u64::from((-2i32) as u32));
+
+        // vfcvt.f.x.v / vfcvt.f.xu.v.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(2, 0, 4, (-3i64) as u64);
+        cpu.vreg_write_elem(2, 1, 4, 7);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), u64::from((-3.0f32).to_bits()));
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), u64::from(7.0f32.to_bits()));
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 2));
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 4, u64::from(u32::MAX));
+        cpu.exec(1).unwrap();
+        assert_eq!(
+            cpu.vreg_read_elem(11, 0, 4),
+            u64::from(4_294_967_296.0f32.to_bits())
+        );
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NX, fp::FFLAG_NX);
+
+        // 64-bit conversions: i64 max -> f64 is imprecise by one.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x12, 1, 1, 2, 3)]);
+        enable_fp_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18; // e64, m1
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, i64::MAX as u64);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 2f64.powi(63).to_bits());
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NX, fp::FFLAG_NX);
+    }
+
+    #[test]
+    fn test_vector_fp_widening_conversions() {
+        // vfwcvt.f.f.v: f32 -> f64, canonical NaNs and sNaN invalid.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 12));
+        cpu.csr_mut().vl = 4;
+        write_f32_vec(
+            &mut cpu,
+            2,
+            &[1.5, -2.25, f32::NAN, f32::from_bits(0x7F80_0001)],
+        );
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 1.5f64.to_bits());
+        assert_eq!(cpu.vreg_read_elem(11, 1, 8), (-2.25f64).to_bits());
+        assert_eq!(cpu.vreg_read_elem(11, 2, 8), fp::CANONICAL_F64);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 8), fp::CANONICAL_F64);
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NV, fp::FFLAG_NV);
+
+        // vfwcvt.f.x.v: i32 -> f64.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 11));
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(2, 0, 4, (-3i64) as u64);
+        cpu.vreg_write_elem(2, 1, 4, 7);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), (-3.0f64).to_bits());
+        assert_eq!(cpu.vreg_read_elem(11, 1, 8), 7.0f64.to_bits());
+
+        // vfwcvt.x.f.v: f32 -> i64 with RNE, and the .rtz variant.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 9));
+        cpu.csr_mut().vl = 2;
+        write_f32_vec(&mut cpu, 2, &[2.5, -2.5]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 8), (-2i64) as u64);
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 15));
+        cpu.csr_mut().vl = 2;
+        write_f32_vec(&mut cpu, 2, &[2.9, -2.9]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 8), (-2i64) as u64);
+
+        // vfncvt.f.f.v honors the dynamic rounding mode; .rod ignores it.
+        let inexact = 0x3FF0_0000_3000_0000u64; // 1 + 3*2^-24
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 20));
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, inexact);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0x3F80_0002);
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NX, fp::FFLAG_NX);
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 20));
+        cpu.csr_mut().vl = 1;
+        cpu.csr_mut().fcsr = 1 << 5; // frm = RTZ
+        cpu.vreg_write_elem(2, 0, 8, inexact);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0x3F80_0001);
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 21));
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, inexact);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0x3F80_0001);
+
+        // vfncvt.x.f.v: f64 -> i32; vfncvt.f.x.v: i64 -> f32.
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 17));
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(2, 0, 8, 2.5f64.to_bits());
+        cpu.vreg_write_elem(2, 1, 8, (-2.5f64).to_bits());
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 2);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), u64::from((-2i32) as u32));
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x12, 1, 1, 2, 19));
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, 16_777_217);
+        cpu.exec(1).unwrap();
+        assert_eq!(
+            cpu.vreg_read_elem(11, 0, 4),
+            u64::from(16_777_216.0f32.to_bits())
+        );
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NX, fp::FFLAG_NX);
+    }
+
+    #[test]
+    fn test_vector_fp_widening_arithmetic() {
+        // vfwadd.vv: f32 + f32 from vs2/vs1, f64 in vd.
+        let mut cpu = fp32_cpu(vector_alu_word(0x30, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 2;
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0]);
+        write_f32_vec(&mut cpu, 3, &[3.0, 4.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f64_vec(&cpu, 11, 2), vec![4.0, 6.0]);
+
+        // vfwadd.vf: the scalar is a widened f32.
+        let mut cpu = fp32_cpu(vector_alu_word(0x30, 5, 1, 2, 1));
+        cpu.csr_mut().vl = 2;
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0]);
+        cpu.set_fp32(1, 0.5);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f64_vec(&cpu, 11, 2), vec![1.5, 2.5]);
+
+        // vfwadd.wv: vs2 is already f64, vs1 is widened.
+        let mut cpu = fp32_cpu(vector_alu_word(0x34, 1, 1, 2, 5));
+        cpu.csr_mut().vl = 2;
+        write_f64_vec(&mut cpu, 2, &[1.5, 2.5]);
+        write_f32_vec(&mut cpu, 5, &[0.25, 0.5]);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f64_vec(&cpu, 11, 2), vec![1.75, 3.0]);
+
+        // vfwsub.vv and vfwmul.vv.
+        let mut cpu = fp32_cpu(vector_alu_word(0x32, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 2;
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0]);
+        write_f32_vec(&mut cpu, 3, &[3.0, 4.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f64_vec(&cpu, 11, 2), vec![-2.0, -2.0]);
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x38, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 2;
+        write_f32_vec(&mut cpu, 2, &[1.5, -2.0]);
+        write_f32_vec(&mut cpu, 3, &[2.0, 4.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f64_vec(&cpu, 11, 2), vec![3.0, -8.0]);
+
+        // vfwmacc.vv: vd = vs1*vs2 + vd, with the product exact in f64.
+        let mut cpu = fp32_cpu(vector_alu_word(0x3C, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 2;
+        write_f64_vec(&mut cpu, 11, &[5.0, -1.0]);
+        write_f32_vec(&mut cpu, 2, &[2.0, 2.0]);
+        write_f32_vec(&mut cpu, 3, &[3.0, 3.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(read_f64_vec(&cpu, 11, 2), vec![11.0, 5.0]);
+
+        // vfwmsac.vv / vfwnmsac.vv sign forms.
+        let mut cpu = fp32_cpu(vector_alu_word(0x3E, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 1;
+        write_f64_vec(&mut cpu, 11, &[5.0]);
+        write_f32_vec(&mut cpu, 2, &[2.0]);
+        write_f32_vec(&mut cpu, 3, &[3.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 1.0f64.to_bits());
+
+        let mut cpu = fp32_cpu(vector_alu_word(0x3F, 1, 1, 2, 3));
+        cpu.csr_mut().vl = 1;
+        write_f64_vec(&mut cpu, 11, &[5.0]);
+        write_f32_vec(&mut cpu, 2, &[2.0]);
+        write_f32_vec(&mut cpu, 3, &[3.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), (-1.0f64).to_bits());
+
+        // vfwredusum: acc is vs1[0] at 64 bits, lanes widened from f32.
+        let mut cpu = fp32_cpu(vector_alu_word(0x31, 1, 1, 2, 3));
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0, 3.0, 4.0]);
+        cpu.vreg_write_elem(3, 0, 8, 10.0f64.to_bits());
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 20.0f64.to_bits());
+    }
+
+    #[test]
+    fn test_vector_fp_reciprocal_estimates() {
+        // vfrec7.v with 1.0, 2.0, -2.0 and +0.
+        let mut cpu = fp32_cpu(vector_alu_word(0x13, 1, 1, 2, 4));
+        write_f32_vec(&mut cpu, 2, &[1.0, 2.0, -2.0, 0.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0x3F7F_0000);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), 0x3EFF_0000);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 4), 0xBEFF_0000);
+        assert_eq!(cpu.vreg_read_elem(11, 3, 4), 0x7F80_0000);
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_DZ, fp::FFLAG_DZ);
+
+        // vfrsqrt7.v with 1.0, 4.0, -1.0 and +0.
+        let mut cpu = fp32_cpu(vector_alu_word(0x13, 1, 1, 2, 5));
+        write_f32_vec(&mut cpu, 2, &[1.0, 4.0, -1.0, 0.0]);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 0x3F7F_0000);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), 0x3EFF_0000);
+        assert_eq!(cpu.vreg_read_elem(11, 2, 4), u64::from(fp::CANONICAL_F32));
+        assert_eq!(cpu.vreg_read_elem(11, 3, 4), 0x7F80_0000);
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_NV, fp::FFLAG_NV);
+        assert_eq!(cpu.csr().fcsr & fp::FFLAG_DZ, fp::FFLAG_DZ);
+
+        // e64 vfrec7.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x13, 1, 1, 2, 4)]);
+        enable_fp_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18;
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, 1.0f64.to_bits());
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 0x3FEF_E000_0000_0000);
+    }
+
+    #[test]
+    fn test_vector_fp_conversion_reserved_forms() {
+        // Selectors 4/5 are not conversions and selector 13 is bf16.
+        expect_vector_trap(&[vector_alu_word(0x12, 1, 1, 2, 4)]);
+        expect_vector_trap(&[vector_alu_word(0x12, 1, 1, 2, 5)]);
+        expect_vector_trap(&[vector_alu_word(0x12, 1, 1, 2, 13)]);
+        expect_vector_trap(&[vector_alu_word(0x12, 1, 1, 2, 24)]);
+
+        // Widening/narrowing needs SEW=32: e16 and e64 are reserved.
+        for vtype in [0x08u64, 0x18] {
+            let raw = vector_alu_word(0x12, 1, 1, 2, 12);
+            let mut cpu = fp32_cpu(raw);
+            cpu.csr_mut().vtype = vtype;
+            cpu.exec(1).unwrap();
+            assert_eq!(cpu.csr().mcause, 2, "vtype={vtype}");
+            assert_eq!(cpu.csr().mtval, u64::from(raw));
+        }
+
+        // EMUL must stay <= 8: e32/m8 widening would need EMUL=16.
+        let raw = vector_alu_word(0x12, 1, 1, 2, 12);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vtype = 0x13; // e32, m8
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // Widening arithmetic is likewise reserved at SEW=64.
+        let raw = vector_alu_word(0x30, 1, 1, 2, 3);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vtype = 0x18; // e64, m1
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // The wide reductions cannot restart from vstart != 0.
+        let raw = vector_alu_word(0x31, 1, 1, 2, 3);
+        let mut cpu = fp32_cpu(raw);
+        cpu.csr_mut().vstart = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
     }
 }
