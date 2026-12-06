@@ -9094,4 +9094,170 @@ mod tests {
         assert_eq!(cpu.csr().mcause, 2);
         assert_eq!(cpu.csr().mtval, u64::from(raw));
     }
+
+    #[test]
+    fn test_vector_indexed_segments() {
+        // vluxseg2ei8.v v8, (x1), v3: 8-bit indices, two 8-bit data fields.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 1, 1, 3, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(3, 0, 1, 0);
+        cpu.vreg_write_elem(3, 1, 1, 4);
+        for (addr, value) in [(0u64, 0x11u64), (1, 0x21), (4, 0x12), (5, 0x22)] {
+            cpu.phys_write(0x8000_0200 + addr, 1, value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 1), 0x11);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 1), 0x12);
+        assert_eq!(cpu.vreg_read_elem(9, 0, 1), 0x21);
+        assert_eq!(cpu.vreg_read_elem(9, 1, 1), 0x22);
+
+        // vsuxseg2ei8.v v8, (x1), v3.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x27, 0, 1, 1, 3, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(3, 0, 1, 0);
+        cpu.vreg_write_elem(3, 1, 1, 4);
+        cpu.vreg_write_elem(8, 0, 1, 0x33);
+        cpu.vreg_write_elem(8, 1, 1, 0x44);
+        cpu.vreg_write_elem(9, 0, 1, 0x55);
+        cpu.vreg_write_elem(9, 1, 1, 0x66);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.phys_read(0x8000_0200, 1), 0x33);
+        assert_eq!(cpu.phys_read(0x8000_0201, 1), 0x55);
+        assert_eq!(cpu.phys_read(0x8000_0204, 1), 0x44);
+        assert_eq!(cpu.phys_read(0x8000_0205, 1), 0x66);
+
+        // e16 data with 8-bit indices: data width comes from vtype SEW.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 1, 1, 3, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x08; // e16, m1
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(3, 0, 1, 0);
+        cpu.vreg_write_elem(3, 1, 1, 4);
+        for (addr, value) in [(0u64, 0x1111u64), (2, 0x2222), (4, 0x3333), (6, 0x4444)] {
+            cpu.phys_write(0x8000_0200 + addr, 2, value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 2), 0x1111);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 2), 0x3333);
+        assert_eq!(cpu.vreg_read_elem(9, 0, 2), 0x2222);
+        assert_eq!(cpu.vreg_read_elem(9, 1, 2), 0x4444);
+
+        // e8/m2: field step is LMUL, so fields live at v8 and v10.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 1, 1, 4, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01; // e8, m2
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(4, 0, 1, 0);
+        cpu.vreg_write_elem(4, 1, 1, 4);
+        for (addr, value) in [(0u64, 0x11u64), (1, 0x21), (4, 0x12), (5, 0x22)] {
+            cpu.phys_write(0x8000_0200 + addr, 1, value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 1), 0x11);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 1), 0x12);
+        assert_eq!(cpu.vreg_read_elem(10, 0, 1), 0x21);
+        assert_eq!(cpu.vreg_read_elem(10, 1, 1), 0x22);
+
+        // e32/mf2: fractional data group but one whole register per field.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 1, 1, 4, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x17; // e32, mf2
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(4, 0, 1, 0);
+        cpu.vreg_write_elem(4, 1, 1, 8);
+        for (addr, value) in [(0u64, 0xA0u64), (4, 0xA1), (8, 0xA2), (12, 0xA3)] {
+            cpu.phys_write(0x8000_0200 + addr, 4, value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 4), 0xA0);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 4), 0xA2);
+        assert_eq!(cpu.vreg_read_elem(9, 0, 4), 0xA1);
+        assert_eq!(cpu.vreg_read_elem(9, 1, 4), 0xA3);
+
+        // Masked load: only lane 0 is active.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 1, 0, 3, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(3, 0, 1, 0);
+        cpu.vreg_write_elem(3, 1, 1, 4);
+        cpu.phys_write(0x8000_0200, 1, 0x77);
+        cpu.phys_write(0x8000_0201, 1, 0x78);
+        cpu.vreg_write_elem(8, 0, 1, 0xEE);
+        cpu.vreg_write_elem(8, 1, 1, 0xEE);
+        cpu.vreg_write_elem(9, 0, 1, 0xEE);
+        cpu.vreg_write_elem(9, 1, 1, 0xEE);
+        cpu.vmask_set(0, 0);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 1), 0x77);
+        assert_eq!(cpu.vreg_read_elem(9, 0, 1), 0x78);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(9, 1, 1), 0xEE);
+
+        // vstart restarts at element 1.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x07, 0, 1, 1, 3, 1, 1, 8)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.csr_mut().vstart = 1;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(3, 0, 1, 0);
+        cpu.vreg_write_elem(3, 1, 1, 4);
+        cpu.phys_write(0x8000_0200, 1, 0x91);
+        cpu.phys_write(0x8000_0204, 1, 0x92);
+        cpu.phys_write(0x8000_0205, 1, 0x93);
+        cpu.vreg_write_elem(8, 0, 1, 0xEE);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 1), 0xEE);
+        assert_eq!(cpu.vreg_read_elem(8, 1, 1), 0x92);
+        assert_eq!(cpu.vreg_read_elem(9, 1, 1), 0x93);
+    }
+
+    #[test]
+    fn test_vector_indexed_segment_checks() {
+        // Multi-field load with destination/index overlap: vd=vs2=v8, m2.
+        let raw = vector_mem_word_vd(0x07, 0, 1, 1, 8, 1, 1, 8);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x01; // e8, m2
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // e8/m4 with three fields needs 12 registers, over the cap of 8.
+        let raw = vector_mem_word_vd(0x07, 0, 1, 1, 4, 2, 1, 8);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x02; // e8, m4
+        cpu.csr_mut().vl = 0;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // A masked indexed store may use v0 as its data source.
+        let mut cpu = vector_cpu(&[vector_mem_word_vd(0x27, 0, 1, 0, 4, 1, 1, 0)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 1;
+        cpu.regs[1] = 0x8000_0200;
+        cpu.vreg_write_elem(4, 0, 1, 0);
+        cpu.vreg_write_elem(0, 0, 1, 0x01); // mask bit 0 set and field 0 data
+        cpu.vreg_write_elem(1, 0, 1, 0x22);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.phys_read(0x8000_0200, 1), 0x01);
+        assert_eq!(cpu.phys_read(0x8000_0201, 1), 0x22);
+    }
 }
