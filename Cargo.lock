@@ -912,6 +912,7 @@ dependencies = [
  "rhetsim-accel-kpu",
  "rhetsim-core",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

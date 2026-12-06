@@ -604,7 +604,11 @@ enum IdleOutcome {
 
 /// Earliest enabled timer deadline across the parked harts. `Some(0)` means a
 /// timer is already due; deadlines beyond [`IDLE_HORIZON_TICKS`] are ignored.
-fn next_idle_delta(clint: &Clint, cpus: &[rhetsim_cpu_riscv::RiscvCpu]) -> Option<u64> {
+fn next_idle_delta(
+    clint: &Clint,
+    cpus: &[rhetsim_cpu_riscv::RiscvCpu],
+    device_deadline: Option<u64>,
+) -> Option<u64> {
     let mtime = clint.mtime();
     let mut best: Option<u64> = None;
     for (hart, cpu) in cpus.iter().enumerate() {
@@ -634,6 +638,13 @@ fn next_idle_delta(clint: &Clint, cpus: &[rhetsim_cpu_riscv::RiscvCpu]) -> Optio
             }
         }
     }
+    if let Some(deadline) = device_deadline {
+        if deadline <= mtime {
+            return Some(0);
+        }
+        let delta = deadline - mtime;
+        best = Some(best.map_or(delta, |b| b.min(delta)));
+    }
     best
 }
 
@@ -647,6 +658,7 @@ fn idle_wait(
     clint: &Clint,
     cpus: &mut [rhetsim_cpu_riscv::RiscvCpu],
     interactive: bool,
+    device_deadline: Option<u64>,
 ) -> IdleOutcome {
     if cpus
         .iter_mut()
@@ -655,7 +667,7 @@ fn idle_wait(
         return IdleOutcome::Woke;
     }
 
-    let delta = next_idle_delta(clint, cpus);
+    let delta = next_idle_delta(clint, cpus, device_deadline);
     let advance = match delta {
         Some(delta) if delta > 0 => delta.min(if interactive {
             IDLE_SLICE_TICKS
@@ -1131,8 +1143,6 @@ enum KpuUnit {
     Performance(Arc<rhetsim_perf_kpu::KpuPerf>),
 }
 
-// The boot-loop/report integration uses the remaining accessors.
-#[allow(dead_code)]
 impl KpuUnit {
     fn jobs(&self) -> u64 {
         match self {
@@ -1417,6 +1427,9 @@ pub(crate) fn boot_riscv_linux(
         parse_str_opt(args, "--k230-media-frames").and_then(|value| value.parse::<u64>().ok());
     let media_job_target =
         parse_str_opt(args, "--k230-media-jobs").and_then(|value| value.parse::<u64>().ok());
+    let k230_perf_report = parse_str_opt(args, "--k230-perf-report");
+    let k230_perf_label =
+        parse_str_opt(args, "--k230-perf-label").unwrap_or_else(|| "k230".to_string());
     if big_core_data.is_some() && num_harts < 2 {
         error!(target: "boot", "--big-core-firmware requires at least two harts");
         std::process::exit(1);
@@ -2011,11 +2024,13 @@ pub(crate) fn boot_riscv_linux(
         // K230 KPU and AI2D. Both are programmed through /dev/mem MMIO; the
         // vendor kernel drivers only poll and acknowledge interrupts.
         let mut kpu_unit: Option<KpuUnit> = None;
+        let mut kpu_config = serde_json::Value::Null;
         if let Some(desc) = manifest
             .units
             .iter()
             .find(|unit| unit.kind == "rhetsim-accel-kpu")
         {
+            kpu_config = desc.config.clone();
             let base = find_target_base(manifest, &desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x8040_0000);
@@ -2560,6 +2575,12 @@ pub(crate) fn boot_riscv_linux(
             } else {
                 Some(&poll_net)
             };
+            let device_poll = || {
+                if let Some(kpu) = kpu_unit.as_ref() {
+                    let _ = kpu.poll(clint.mtime());
+                }
+            };
+            let device_next = || kpu_unit.as_ref().and_then(|kpu| kpu.next_event_tick());
             let stats = match mttcg::run_mttcg_boot(
                 &mut cpus,
                 clint.clone(),
@@ -2573,6 +2594,8 @@ pub(crate) fn boot_riscv_linux(
                 &mut console_out,
                 &mut boot_output,
                 poll_io,
+                Some(&device_poll),
+                Some(&device_next),
                 timeline_output.map(|output| Arc::clone(&output.handle)),
             ) {
                 Ok(stats) => stats,
@@ -2603,6 +2626,17 @@ pub(crate) fn boot_riscv_linux(
                 && boot_steps < max_steps
                 && !boot_stop.load(Ordering::Relaxed)
             {
+                // Complete any modeled KPU job whose deadline has arrived
+                // before the stop hook reads jobs().
+                if let Some(kpu) = kpu_unit.as_ref() {
+                    if kpu.poll(clint.mtime()) {
+                        for cpu in cpus.iter_mut() {
+                            if !cpu.is_halted() {
+                                let _ = cpu.wake_from_wfi();
+                            }
+                        }
+                    }
+                }
                 // Media-chain stop hook: once the modelled frame sources have
                 // produced the requested number of frames, wait for the demo's
                 // inference to finish, then stop. The demo runs model.run() and
@@ -2705,8 +2739,22 @@ pub(crate) fn boot_riscv_linux(
                 let mut tick_time = true;
                 if all_idle {
                     let mtime_before = clint.mtime();
-                    let outcome = idle_wait(&clint, &mut cpus, interactive);
+                    let outcome = idle_wait(
+                        &clint,
+                        &mut cpus,
+                        interactive,
+                        kpu_unit.as_ref().and_then(|kpu| kpu.next_event_tick()),
+                    );
                     let mtime_after = clint.mtime();
+                    if let Some(kpu) = kpu_unit.as_ref() {
+                        if kpu.poll(mtime_after) {
+                            for cpu in cpus.iter_mut() {
+                                if !cpu.is_halted() {
+                                    let _ = cpu.wake_from_wfi();
+                                }
+                            }
+                        }
+                    }
                     boot_idle_ticks += mtime_after - mtime_before;
                     if mtime_after > mtime_before {
                         timeline::record(
@@ -2749,12 +2797,27 @@ pub(crate) fn boot_riscv_linux(
                     }
                 }
 
+                let mut step = batch;
                 if tick_time {
-                    clint.tick(batch);
+                    if let Some(deadline) = kpu_unit.as_ref().and_then(|kpu| kpu.next_event_tick())
+                    {
+                        let now = clint.mtime();
+                        step = step.min(deadline.saturating_sub(now).max(1));
+                    }
+                    clint.tick(step);
+                    if let Some(kpu) = kpu_unit.as_ref() {
+                        if kpu.poll(clint.mtime()) {
+                            for cpu in cpus.iter_mut() {
+                                if !cpu.is_halted() {
+                                    let _ = cpu.wake_from_wfi();
+                                }
+                            }
+                        }
+                    }
                     for cpu in cpus.iter_mut() {
                         if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
                             // Time passes for a parked hart; its timer may now fire.
-                            cpu.advance_idle_time(batch);
+                            cpu.advance_idle_time(step);
                             cpu.wake_from_wfi();
                         }
                     }
@@ -2765,7 +2828,7 @@ pub(crate) fn boot_riscv_linux(
                     if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
                         continue;
                     }
-                    iter_steps += cpu.exec(batch).unwrap();
+                    iter_steps += cpu.exec(step).unwrap();
                 }
                 boot_steps += iter_steps;
                 idle_rounds = 0;
@@ -2877,6 +2940,50 @@ pub(crate) fn boot_riscv_linux(
                 "k230-media: summary frames={} kpu_jobs={} first_sum=0x{:08x}",
                 frames, jobs, first_sum
             );
+        }
+        if let Some(kpu) = kpu_unit.as_ref() {
+            info!(
+                target: "boot",
+                "k230-kpu: model={} jobs={} failed_jobs={} kpu_steps={} last_duration_ns={}",
+                kpu.model_name(),
+                kpu.jobs(),
+                kpu.failed_jobs(),
+                kpu.kpu_steps(),
+                kpu.snapshot()
+                    .map(|snapshot| snapshot.last_duration_ns)
+                    .unwrap_or(0)
+            );
+        }
+        if let Some(report_dir) = k230_perf_report.as_deref() {
+            match kpu_unit.as_ref().and_then(|kpu| kpu.snapshot()) {
+                Some(snapshot) => {
+                    let analysis = rhetsim_perf_kpu::Analysis {
+                        work: snapshot.work,
+                        functional_steps: 0,
+                        replay_steps: snapshot.replay_steps,
+                        jobs: snapshot.jobs as usize,
+                    };
+                    let inputs = rhetsim_perf_kpu::report::Inputs {
+                        label: &k230_perf_label,
+                        config: &kpu_config,
+                        analysis: &analysis,
+                        source: rhetsim_perf_kpu::report::ReportSource::Performance,
+                        failed_jobs: snapshot.failed_jobs,
+                    };
+                    if let Err(error) =
+                        rhetsim_perf_kpu::report::write_report(Path::new(report_dir), &inputs)
+                    {
+                        error!(
+                            target: "boot",
+                            "failed to write the K230 perf report: {error}"
+                        );
+                    }
+                }
+                None => error!(
+                    target: "boot",
+                    "--k230-perf-report requires the performance KPU model"
+                ),
+            }
         }
         steps_total += boot_steps;
         idle_ticks_total += boot_idle_ticks;

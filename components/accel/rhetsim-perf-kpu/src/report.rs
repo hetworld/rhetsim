@@ -18,11 +18,31 @@ use crate::work::KpuWork;
 use rhetsim_core::backend::timing::FidelityLevel;
 use std::path::Path;
 
+/// Which model produced the report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportSource {
+    /// Functional KPU with the trace step oracle.
+    Functional,
+    /// Pure-performance device (no functional output/oracle).
+    Performance,
+}
+
+impl ReportSource {
+    fn name(self) -> &'static str {
+        match self {
+            ReportSource::Functional => "functional",
+            ReportSource::Performance => "performance",
+        }
+    }
+}
+
 /// Report inputs captured at the end of a boot.
 pub struct Inputs<'a> {
     pub label: &'a str,
     pub config: &'a serde_json::Value,
     pub analysis: &'a Analysis,
+    pub source: ReportSource,
+    pub failed_jobs: u64,
 }
 
 /// Build the report and write `k230-perf.json` / `k230-perf.md`.
@@ -110,6 +130,8 @@ struct Report<'a> {
     label: &'a str,
     work: KpuWork,
     analysis: &'a Analysis,
+    source: ReportSource,
+    failed_jobs: u64,
     balanced: KpuTiming,
     accurate: KpuTiming,
     balanced_breakdown: KpuTimingBreakdown,
@@ -135,6 +157,8 @@ impl<'a> Report<'a> {
             label: inputs.label,
             work: inputs.analysis.work,
             analysis: inputs.analysis,
+            source: inputs.source,
+            failed_jobs: inputs.failed_jobs,
             balanced,
             accurate,
             balanced_breakdown,
@@ -145,25 +169,41 @@ impl<'a> Report<'a> {
 
     fn payload(&self) -> serde_json::Value {
         let fast = serde_json::Value::Null;
+        let (first_assumption, work_assumption, functional_steps, match_value) = match self.source {
+            ReportSource::Functional => (
+                "Times are analytical integer nanoseconds; jobs complete synchronously and the simulation clock is not advanced.",
+                "Work counters come from an independent count-only trace replay; its instruction count must equal the functional model's step count.",
+                serde_json::json!(self.analysis.functional_steps),
+                serde_json::json!(self.analysis.functional_steps == self.analysis.replay_steps),
+            ),
+            ReportSource::Performance => (
+                "Jobs complete at the modeled deadline; the boot loop advances CLINT time and raises the KPU level IRQ, and the device does not write functional output tensors.",
+                "Work counters come from the performance device's independent count-only replay; the test suite compares its step count with the functional build's kpu_steps.",
+                serde_json::Value::Null,
+                serde_json::Value::Null,
+            ),
+        };
         serde_json::json!({
             "report": "rhetsim-k230-perf",
-            "schema": 1,
+            "schema": 2,
             "label": self.label,
             "workload": self.label,
             "levels": ["fast", "balanced", "accurate"],
             "assumptions": [
-                "Times are analytical integer nanoseconds; jobs complete synchronously and the simulation clock is not advanced.",
-                "Work counters come from an independent count-only trace replay; its instruction count must equal the functional model's step count.",
+                first_assumption,
+                work_assumption,
                 "ai_clk is assumed 800 MHz (PLL0/PLL3 divided by 2) with 512 INT8 MACs/cycle at a calibrated utilization.",
                 "L2 traffic is operation-level tensor/parameter traffic; instruction fetch bytes are excluded from DMA time.",
                 "DDR is the CanMV-K230 LPDDR3 2133 Mbps x 32-bit part (8.532 GB/s), modeled as 8 bytes/ns with 100 ns latency.",
                 "Calibration MAC counts are multiply-adds per inference; published FLOPs convert at 2 FLOPs/MAC."
             ],
             "verification": {
+                "source": self.source.name(),
                 "jobs": self.analysis.jobs,
-                "functional_steps": self.analysis.functional_steps,
+                "functional_steps": functional_steps,
                 "replay_steps": self.analysis.replay_steps,
-                "match": self.analysis.functional_steps == self.analysis.replay_steps,
+                "match": match_value,
+                "failed_jobs": self.failed_jobs,
             },
             "models": {
                 "kpu": {
@@ -202,17 +242,39 @@ impl<'a> Report<'a> {
         out.push_str(
             "- Levels: fast (functional, no timing), balanced (overlap), accurate (serialized)\n",
         );
-        out.push_str(&format!(
-            "- Independent replay: {} jobs, functional steps {}, replay steps {}, match: {}\n\n",
-            self.analysis.jobs,
-            self.analysis.functional_steps,
-            self.analysis.replay_steps,
-            self.analysis.functional_steps == self.analysis.replay_steps
-        ));
+        match self.source {
+            ReportSource::Functional => out.push_str(&format!(
+                "- Independent replay: {} jobs, functional steps {}, replay steps {}, match: {}\n\n",
+                self.analysis.jobs,
+                self.analysis.functional_steps,
+                self.analysis.replay_steps,
+                self.analysis.functional_steps == self.analysis.replay_steps
+            )),
+            ReportSource::Performance => out.push_str(&format!(
+                "- Performance device: {} jobs, replay steps {}, failed jobs {}\n\n",
+                self.analysis.jobs, self.analysis.replay_steps, self.failed_jobs
+            )),
+        }
+        let first_assumption = match self.source {
+            ReportSource::Functional => {
+                "Times are analytical integer nanoseconds; jobs complete synchronously and the simulation clock is not advanced."
+            }
+            ReportSource::Performance => {
+                "Jobs complete at the modeled deadline; the boot loop advances CLINT time and raises the KPU level IRQ, and the device does not write functional output tensors."
+            }
+        };
+        let work_assumption = match self.source {
+            ReportSource::Functional => {
+                "Work counters come from an independent count-only trace replay; its instruction count must equal the functional model's step count."
+            }
+            ReportSource::Performance => {
+                "Work counters come from the performance device's independent count-only replay; the test suite compares its step count with the functional build's kpu_steps."
+            }
+        };
         out.push_str("## Assumptions\n\n");
         for assumption in [
-            "Times are analytical integer nanoseconds; jobs complete synchronously and the simulation clock is not advanced.",
-            "Work counters come from an independent count-only trace replay; its instruction count must equal the functional model's step count.",
+            first_assumption,
+            work_assumption,
             "ai_clk is assumed 800 MHz (PLL0/PLL3 divided by 2); the array width and utilization are assumptions calibrated to the datasheet FPS targets.",
             "L2 traffic is operation-level tensor/parameter traffic; instruction fetch bytes are excluded from DMA time.",
             "DDR is the CanMV-K230 LPDDR3 2133 Mbps x 32-bit part (8.532 GB/s), modeled as 8 bytes/ns with 100 ns latency.",
@@ -444,6 +506,8 @@ mod tests {
             label: "ai-full",
             config,
             analysis,
+            source: ReportSource::Functional,
+            failed_jobs: 0,
         }
     }
 
@@ -473,7 +537,8 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&build_json(&sample_inputs(&config, &analysis))).expect("json");
         assert_eq!(value["report"], "rhetsim-k230-perf");
-        assert_eq!(value["schema"], 1);
+        assert_eq!(value["schema"], 2);
+        assert_eq!(value["verification"]["source"], "functional");
         assert_eq!(value["levels"][0], "fast");
         assert_eq!(value["levels"][1], "balanced");
         assert_eq!(value["levels"][2], "accurate");
@@ -503,6 +568,23 @@ mod tests {
             .as_u64()
             .expect("accurate");
         assert!(accurate >= balanced);
+    }
+
+    #[test]
+    fn performance_source_has_no_functional_oracle() {
+        let config = serde_json::Value::Null;
+        let analysis = sample_analysis();
+        let inputs = Inputs {
+            source: ReportSource::Performance,
+            failed_jobs: 3,
+            ..sample_inputs(&config, &analysis)
+        };
+        let value: serde_json::Value = serde_json::from_str(&build_json(&inputs)).expect("json");
+        assert_eq!(value["verification"]["source"], "performance");
+        assert!(value["verification"]["functional_steps"].is_null());
+        assert!(value["verification"]["match"].is_null());
+        assert_eq!(value["verification"]["replay_steps"], 10_000);
+        assert_eq!(value["verification"]["failed_jobs"], 3);
     }
 
     #[test]

@@ -484,6 +484,8 @@ pub(crate) fn run_mttcg_boot(
     console_out: &mut Option<Box<dyn IoWrite>>,
     all_output: &mut Vec<u8>,
     poll_io: Option<&dyn Fn()>,
+    device_poll: Option<&dyn Fn()>,
+    device_next_event: Option<&dyn Fn() -> Option<u64>>,
     timeline: Option<TimelineHandle>,
 ) -> Result<MttcgStats, String> {
     let num_harts = cpus.len();
@@ -583,6 +585,9 @@ pub(crate) fn run_mttcg_boot(
             if let Some(poll) = poll_io {
                 poll();
             }
+            if let Some(poll) = device_poll {
+                poll();
+            }
             if statuses
                 .iter()
                 .all(|status| status.state.load(Ordering::Acquire) == HART_HALTED)
@@ -635,7 +640,11 @@ pub(crate) fn run_mttcg_boot(
                 }
             }
 
-            let (all_parked, min_deadline) = hub.snapshot(&statuses);
+            let (all_parked, hub_deadline) = hub.snapshot(&statuses);
+            let device_deadline = device_next_event
+                .and_then(|next| next())
+                .unwrap_or(u64::MAX);
+            let min_deadline = hub_deadline.min(device_deadline);
             if all_parked {
                 if min_deadline == u64::MAX {
                     if interactive {
@@ -652,6 +661,9 @@ pub(crate) fn run_mttcg_boot(
                                 "mttcg.idle_advance",
                                 format!("advance_ticks={advance} clock={now}"),
                             );
+                        }
+                        if let Some(poll) = device_poll {
+                            poll();
                         }
                     } else {
                         hub.force_resume_all();
@@ -692,6 +704,9 @@ pub(crate) fn run_mttcg_boot(
                                 "mttcg.idle_advance",
                                 format!("advance_ticks={advance} clock={now}"),
                             );
+                        }
+                        if let Some(poll) = device_poll {
+                            poll();
                         }
                     }
                 }
