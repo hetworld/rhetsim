@@ -170,6 +170,11 @@ fn print_usage() {
         "  --k230-perf-report <dir>  Write the KPU L1 performance report at the end of the boot"
     );
     eprintln!("  --k230-perf-label <name>  Workload label for the K230 perf report");
+    eprintln!("  --k230-ai2d-model <model>  AI2D implementation: functional or performance");
+    eprintln!(
+        "  --k230-ai2d-perf-report <dir>  Write the AI2D L1 performance report at the end of the boot"
+    );
+    eprintln!("  --k230-ai2d-perf-label <name>  Workload label for the K230 AI2D perf report");
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
     eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
     eprintln!("  --aux-uart-input <path>  Bytes fed to the second UART as guest input");
@@ -398,6 +403,26 @@ fn main() {
         }
         for unit in &mut manifest.units {
             if unit.kind == "rhetsim-accel-kpu" {
+                if !unit.config.is_object() {
+                    unit.config = serde_json::json!({});
+                }
+                unit.config["model"] = serde_json::Value::String(model.clone());
+            }
+        }
+    }
+
+    // The AI2D has the same two-implementation contract as the KPU; the flag
+    // rewrites the unit config before the flat manifest is built.
+    if let Some(model) = parse_str_opt(&args, "--k230-ai2d-model") {
+        if model != "functional" && model != "performance" {
+            error!(
+                target: "cli",
+                "unknown --k230-ai2d-model '{model}' (expected functional or performance)"
+            );
+            std::process::exit(2);
+        }
+        for unit in &mut manifest.units {
+            if unit.kind == "rhetsim-accel-ai2d" {
                 if !unit.config.is_object() {
                     unit.config = serde_json::json!({});
                 }
@@ -1201,6 +1226,102 @@ impl KpuUnit {
     }
 }
 
+/// The selected AI2D implementation. Both variants own the same MMIO window
+/// and register contract; only the performance device defers completion.
+enum Ai2dUnit {
+    Functional(Arc<rhetsim_accel_ai2d::Ai2d>),
+    Performance(Arc<rhetsim_perf_ai2d::Ai2dPerf>),
+}
+
+impl Ai2dUnit {
+    fn jobs(&self) -> u64 {
+        match self {
+            Ai2dUnit::Functional(ai2d) => ai2d.jobs(),
+            Ai2dUnit::Performance(ai2d) => ai2d.jobs(),
+        }
+    }
+
+    fn failed_jobs(&self) -> u64 {
+        match self {
+            Ai2dUnit::Functional(ai2d) => ai2d.failed_jobs(),
+            Ai2dUnit::Performance(ai2d) => ai2d.failed_jobs(),
+        }
+    }
+
+    fn work(&self) -> rhetsim_accel_ai2d::Ai2dWork {
+        match self {
+            Ai2dUnit::Functional(ai2d) => ai2d.work(),
+            Ai2dUnit::Performance(ai2d) => ai2d.work(),
+        }
+    }
+
+    fn model_name(&self) -> &'static str {
+        match self {
+            Ai2dUnit::Functional(_) => "functional",
+            Ai2dUnit::Performance(_) => "performance",
+        }
+    }
+
+    fn poll(&self, now_tick: u64) -> bool {
+        match self {
+            Ai2dUnit::Functional(_) => false,
+            Ai2dUnit::Performance(ai2d) => ai2d.poll(now_tick),
+        }
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        match self {
+            Ai2dUnit::Functional(_) => None,
+            Ai2dUnit::Performance(ai2d) => ai2d.next_event_tick(),
+        }
+    }
+
+    fn set_bus(&self, bus: Arc<MemBus>) {
+        match self {
+            Ai2dUnit::Functional(ai2d) => ai2d.set_bus(bus),
+            Ai2dUnit::Performance(ai2d) => ai2d.set_bus(bus),
+        }
+    }
+
+    fn snapshot(&self) -> Option<rhetsim_perf_ai2d::PerfSnapshot> {
+        match self {
+            Ai2dUnit::Functional(_) => None,
+            Ai2dUnit::Performance(ai2d) => Some(ai2d.snapshot()),
+        }
+    }
+
+    fn last_duration_ns(&self) -> u64 {
+        self.snapshot()
+            .map(|snapshot| snapshot.last_duration_ns)
+            .unwrap_or(0)
+    }
+}
+
+/// Poll every performance device at `now_tick`; returns whether any raised
+/// its completion IRQ (the caller then wakes parked harts).
+fn poll_devices(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>, now_tick: u64) -> bool {
+    let mut raised = false;
+    if let Some(kpu) = kpu {
+        raised |= kpu.poll(now_tick);
+    }
+    if let Some(ai2d) = ai2d {
+        raised |= ai2d.poll(now_tick);
+    }
+    raised
+}
+
+/// Earliest pending performance-device deadline in CLINT ticks.
+fn next_device_deadline(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>) -> Option<u64> {
+    let kpu = kpu.and_then(|device| device.next_event_tick());
+    let ai2d = ai2d.and_then(|device| device.next_event_tick());
+    match (kpu, ai2d) {
+        (Some(kpu), Some(ai2d)) => Some(kpu.min(ai2d)),
+        (Some(kpu), None) => Some(kpu),
+        (None, Some(ai2d)) => Some(ai2d),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn boot_riscv_linux(
     manifest: &Manifest,
     manifest_dir: &Path,
@@ -1430,6 +1551,9 @@ pub(crate) fn boot_riscv_linux(
     let k230_perf_report = parse_str_opt(args, "--k230-perf-report");
     let k230_perf_label =
         parse_str_opt(args, "--k230-perf-label").unwrap_or_else(|| "k230".to_string());
+    let k230_ai2d_perf_report = parse_str_opt(args, "--k230-ai2d-perf-report");
+    let k230_ai2d_perf_label =
+        parse_str_opt(args, "--k230-ai2d-perf-label").unwrap_or_else(|| "k230-ai2d".to_string());
     if big_core_data.is_some() && num_harts < 2 {
         error!(target: "boot", "--big-core-firmware requires at least two harts");
         std::process::exit(1);
@@ -2111,29 +2235,95 @@ pub(crate) fn boot_riscv_linux(
             );
         }
 
-        let mut ai2d_unit = None;
+        let mut ai2d_unit: Option<Ai2dUnit> = None;
+        let mut ai2d_config = serde_json::Value::Null;
         if let Some(desc) = manifest
             .units
             .iter()
             .find(|unit| unit.kind == "rhetsim-accel-ai2d")
         {
+            ai2d_config = desc.config.clone();
             let base = find_target_base(manifest, &desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x8040_0C00);
             let irq = find_irq_number(manifest, &desc.id).unwrap_or(191);
-            let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
-            ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
-            ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
-            let ai2d = Arc::new(ai2d);
-            bus.map(
-                ai2d.clone() as Arc<dyn MemTarget>,
+            let model = desc
+                .config
+                .get("model")
+                .and_then(|value| value.as_str())
+                .unwrap_or("functional");
+            match model {
+                "functional" => {
+                    let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
+                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+                    ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let ai2d = Arc::new(ai2d);
+                    bus.map(
+                        ai2d.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    ai2d_unit = Some(Ai2dUnit::Functional(ai2d));
+                }
+                "performance" => {
+                    let profile = desc
+                        .config
+                        .get("timing_profile")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("balanced");
+                    let level = match profile {
+                        "balanced" | "loose" | "analytical" => FidelityLevel::Loose,
+                        "accurate" | "approximate" => FidelityLevel::Approximate,
+                        other => {
+                            error!(
+                                target: "boot",
+                                "unknown AI2D timing_profile '{other}' (expected balanced or accurate)"
+                            );
+                            std::process::exit(2);
+                        }
+                    };
+                    let timing = rhetsim_perf_ai2d::Ai2dTiming::for_fidelity(level)
+                        .expect("timed fidelity level")
+                        .with_config(&desc.config);
+                    let mut ai2d = rhetsim_perf_ai2d::Ai2dPerf::new(
+                        &desc.id,
+                        base,
+                        timing,
+                        clint.shared_clock(),
+                        1_000_000_000 / TIMEBASE_HZ,
+                    );
+                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+                    ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let ai2d = Arc::new(ai2d);
+                    bus.map(
+                        ai2d.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    ai2d_unit = Some(Ai2dUnit::Performance(ai2d));
+                }
+                other => {
+                    error!(
+                        target: "boot",
+                        "unknown AI2D model '{other}' (expected functional or performance)"
+                    );
+                    std::process::exit(2);
+                }
+            }
+            info!(
+                target: "boot",
+                "  AI2D    @ 0x{:08X}  (IRQ {}, model={})",
                 base,
-                MemAttrs::rw(),
-                None,
-            )
-            .unwrap();
-            info!(target: "boot", "  AI2D    @ 0x{:08X}  (IRQ {})", base, irq);
-            ai2d_unit = Some(ai2d);
+                irq,
+                ai2d_unit
+                    .as_ref()
+                    .map(|ai2d| ai2d.model_name())
+                    .unwrap_or("none")
+            );
         }
 
         // Media pipeline: CSI/VI and ISP register files plus the DeWarp/VSE
@@ -2576,11 +2766,9 @@ pub(crate) fn boot_riscv_linux(
                 Some(&poll_net)
             };
             let device_poll = || {
-                if let Some(kpu) = kpu_unit.as_ref() {
-                    let _ = kpu.poll(clint.mtime());
-                }
+                let _ = poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), clint.mtime());
             };
-            let device_next = || kpu_unit.as_ref().and_then(|kpu| kpu.next_event_tick());
+            let device_next = || next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref());
             let stats = match mttcg::run_mttcg_boot(
                 &mut cpus,
                 clint.clone(),
@@ -2626,14 +2814,12 @@ pub(crate) fn boot_riscv_linux(
                 && boot_steps < max_steps
                 && !boot_stop.load(Ordering::Relaxed)
             {
-                // Complete any modeled KPU job whose deadline has arrived
-                // before the stop hook reads jobs().
-                if let Some(kpu) = kpu_unit.as_ref() {
-                    if kpu.poll(clint.mtime()) {
-                        for cpu in cpus.iter_mut() {
-                            if !cpu.is_halted() {
-                                let _ = cpu.wake_from_wfi();
-                            }
+                // Complete any modeled acceleration job whose deadline has
+                // arrived before the stop hook reads jobs().
+                if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), clint.mtime()) {
+                    for cpu in cpus.iter_mut() {
+                        if !cpu.is_halted() {
+                            let _ = cpu.wake_from_wfi();
                         }
                     }
                 }
@@ -2743,15 +2929,13 @@ pub(crate) fn boot_riscv_linux(
                         &clint,
                         &mut cpus,
                         interactive,
-                        kpu_unit.as_ref().and_then(|kpu| kpu.next_event_tick()),
+                        next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref()),
                     );
                     let mtime_after = clint.mtime();
-                    if let Some(kpu) = kpu_unit.as_ref() {
-                        if kpu.poll(mtime_after) {
-                            for cpu in cpus.iter_mut() {
-                                if !cpu.is_halted() {
-                                    let _ = cpu.wake_from_wfi();
-                                }
+                    if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), mtime_after) {
+                        for cpu in cpus.iter_mut() {
+                            if !cpu.is_halted() {
+                                let _ = cpu.wake_from_wfi();
                             }
                         }
                     }
@@ -2799,18 +2983,17 @@ pub(crate) fn boot_riscv_linux(
 
                 let mut step = batch;
                 if tick_time {
-                    if let Some(deadline) = kpu_unit.as_ref().and_then(|kpu| kpu.next_event_tick())
+                    if let Some(deadline) =
+                        next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref())
                     {
                         let now = clint.mtime();
                         step = step.min(deadline.saturating_sub(now).max(1));
                     }
                     clint.tick(step);
-                    if let Some(kpu) = kpu_unit.as_ref() {
-                        if kpu.poll(clint.mtime()) {
-                            for cpu in cpus.iter_mut() {
-                                if !cpu.is_halted() {
-                                    let _ = cpu.wake_from_wfi();
-                                }
+                    if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), clint.mtime()) {
+                        for cpu in cpus.iter_mut() {
+                            if !cpu.is_halted() {
+                                let _ = cpu.wake_from_wfi();
                             }
                         }
                     }
@@ -2982,6 +3165,47 @@ pub(crate) fn boot_riscv_linux(
                 None => error!(
                     target: "boot",
                     "--k230-perf-report requires the performance KPU model"
+                ),
+            }
+        }
+        if let Some(ai2d) = ai2d_unit.as_ref() {
+            let work = ai2d.work();
+            info!(
+                target: "boot",
+                "k230-ai2d: model={} jobs={} failed_jobs={} output_pixels={} pad_pixels={} taps={} src_bytes={} dst_bytes={} dma_reads={} dma_writes={} last_duration_ns={}",
+                ai2d.model_name(),
+                ai2d.jobs(),
+                ai2d.failed_jobs(),
+                work.output_pixels,
+                work.pad_pixels,
+                work.taps,
+                work.src_bytes,
+                work.dst_bytes,
+                work.dma_reads,
+                work.dma_writes,
+                ai2d.last_duration_ns()
+            );
+        }
+        if let Some(report_dir) = k230_ai2d_perf_report.as_deref() {
+            match ai2d_unit.as_ref().and_then(|ai2d| ai2d.snapshot()) {
+                Some(snapshot) => {
+                    let inputs = rhetsim_perf_ai2d::report::Inputs {
+                        label: &k230_ai2d_perf_label,
+                        config: &ai2d_config,
+                        snapshot: &snapshot,
+                    };
+                    if let Err(error) =
+                        rhetsim_perf_ai2d::report::write_report(Path::new(report_dir), &inputs)
+                    {
+                        error!(
+                            target: "boot",
+                            "failed to write the K230 AI2D perf report: {error}"
+                        );
+                    }
+                }
+                None => error!(
+                    target: "boot",
+                    "--k230-ai2d-perf-report requires the performance AI2D model"
                 ),
             }
         }
@@ -3778,9 +4002,33 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         }
         "rhetsim-accel-ai2d" => {
             let base = cfg_u64(&desc.config, "base", 0x8040_0C00);
-            let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
-            ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
-            Ok(Box::new(ai2d))
+            match cfg_str(&desc.config, "model", "functional") {
+                "functional" => {
+                    let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
+                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+                    Ok(Box::new(ai2d))
+                }
+                "performance" => {
+                    // The generic Realizer path has no boot loop polling the
+                    // device, so this dummy clock never advances; the K230
+                    // acceptance path uses the manual boot loop.
+                    let timing = rhetsim_perf_ai2d::Ai2dTiming::for_fidelity(FidelityLevel::Loose)
+                        .expect("timed fidelity level")
+                        .with_config(&desc.config);
+                    let mut ai2d = rhetsim_perf_ai2d::Ai2dPerf::new(
+                        &desc.id,
+                        base,
+                        timing,
+                        Arc::new(AtomicU64::new(0)),
+                        100,
+                    );
+                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+                    Ok(Box::new(ai2d))
+                }
+                other => Err(OmniError::InvalidConfig(format!(
+                    "unknown AI2D model '{other}'"
+                ))),
+            }
         }
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);

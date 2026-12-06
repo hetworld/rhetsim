@@ -75,9 +75,12 @@ model        = "functional"
 [[units]]
 id   = "ai2d0"
 kind = "rhetsim-accel-ai2d"
+# `model = "performance"` selects the pure-performance AI2D device: same
+# MMIO/IRQ 191 contract, delayed completion, no output writes.
 [units.config]
 base         = 0x80400C00
 initiator_id = 3
+model        = "functional"
 
 # Media pipeline: CSI/VI, ISP and the DeWarp/VSE frame writer. The VSE writes
 # synthetic frames into the VB buffers the kernel programs and raises the
