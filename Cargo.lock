@@ -665,6 +665,7 @@ dependencies = [
  "rhetsim-mem-sram",
  "rhetsim-misc-k230",
  "rhetsim-misc-sifive-test",
+ "rhetsim-perf-ai2d",
  "rhetsim-perf-kpu",
  "rhetsim-runtime",
  "rhetsim-virtio",
@@ -903,6 +904,16 @@ name = "rhetsim-misc-sifive-test"
 version = "0.1.0"
 dependencies = [
  "rhetsim-core",
+]
+
+[[package]]
+name = "rhetsim-perf-ai2d"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-accel-ai2d",
+ "rhetsim-core",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

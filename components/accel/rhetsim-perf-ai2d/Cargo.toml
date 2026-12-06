@@ -1,0 +1,10 @@
+[package]
+name = "rhetsim-perf-ai2d"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rhetsim-core = { workspace = true }
+rhetsim-accel-ai2d = { path = "../rhetsim-accel-ai2d" }
+serde_json = { workspace = true }
+tracing = { workspace = true }

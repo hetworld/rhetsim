@@ -42,6 +42,7 @@ rhetsim-accel-npu = { path = "../../components/accel/rhetsim-accel-npu" }
 rhetsim-accel-kpu = { path = "../../components/accel/rhetsim-accel-kpu" }
 rhetsim-accel-ai2d = { path = "../../components/accel/rhetsim-accel-ai2d" }
 rhetsim-perf-kpu = { workspace = true }
+rhetsim-perf-ai2d = { workspace = true }
 serde_json         = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = "0.3"
