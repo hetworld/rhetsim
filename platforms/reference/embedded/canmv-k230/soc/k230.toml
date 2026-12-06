@@ -61,13 +61,16 @@ base = 0x80200000
 
 # K230 KPU ("gnne") configuration window and AI2D engine. The vendor kernel
 # drivers are IRQ/poll shims; user space programs the registers through
-# /dev/mem MMIO.
+# /dev/mem MMIO. `model = "performance"` selects the pure-performance device
+# behind the same MMIO contract (delayed completion, no functional outputs);
+# the default remains the functional golden model.
 [[units]]
 id   = "kpu0"
 kind = "rhetsim-accel-kpu"
 [units.config]
 base         = 0x80400000
 initiator_id = 2
+model        = "functional"
 
 [[units]]
 id   = "ai2d0"

@@ -91,6 +91,34 @@ impl Default for KpuTiming {
 }
 
 impl KpuTiming {
+    /// Apply manifest config overrides to this model.
+    ///
+    /// The keys match the NPU/benchmark convention so the device's guest
+    /// latency and the report's analytical levels cannot drift.
+    pub fn with_config(mut self, config: &serde_json::Value) -> Self {
+        let cfg = |key: &str, default: u64| {
+            config
+                .get(key)
+                .and_then(|value| value.as_u64())
+                .unwrap_or(default)
+        };
+        self.clock_hz = cfg("clock_hz", self.clock_hz);
+        self.macs_per_cycle = cfg("macs_per_cycle", u64::from(self.macs_per_cycle)) as u32;
+        self.array_utilization_permille = cfg(
+            "array_utilization_permille",
+            u64::from(self.array_utilization_permille),
+        ) as u32;
+        self.sram_bytes_per_ns = cfg("sram_bytes_per_ns", self.sram_bytes_per_ns);
+        self.ddr_bytes_per_ns = cfg(
+            "ddr_bytes_per_ns",
+            cfg("bandwidth_gbps", self.ddr_bytes_per_ns),
+        );
+        self.dma_latency_ns = cfg("dma_latency_ns", self.dma_latency_ns);
+        self.queue_overhead_ns = cfg("queue_overhead_ns", self.queue_overhead_ns);
+        self.queue_depth = cfg("queue_depth", u64::from(self.queue_depth)) as u32;
+        self
+    }
+
     /// Timing preset for a fidelity level.
     ///
     /// `Functional` (L0) has no timing model. `Analytical`/`Loose` overlap

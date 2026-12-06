@@ -33,7 +33,7 @@ use rhetsim_virtio_blk::VirtioBlk;
 use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -165,6 +165,11 @@ fn print_usage() {
     eprintln!("  --aux-uart-log <path>  Write a second UART's output to a file (batch mode)");
     eprintln!("  --k230-media-frames <N>  Stop after N synthetic media frames (ISP/VSE)");
     eprintln!("  --k230-media-jobs <N>    Stop once N KPU jobs completed after the frame limit");
+    eprintln!("  --k230-kpu-model <model>  KPU implementation: functional or performance");
+    eprintln!(
+        "  --k230-perf-report <dir>  Write the KPU L1 performance report at the end of the boot"
+    );
+    eprintln!("  --k230-perf-label <name>  Workload label for the K230 perf report");
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
     eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
     eprintln!("  --aux-uart-input <path>  Bytes fed to the second UART as guest input");
@@ -377,6 +382,27 @@ fn main() {
         }
         for template in &mut manifest.templates {
             template.fidelity = Some(request);
+        }
+    }
+
+    // The KPU has two implementations behind the same MMIO contract. A build
+    // or instance can pin one in the manifest; the flag is the test/experiment
+    // override and has the same rewrite semantics as --fidelity.
+    if let Some(model) = parse_str_opt(&args, "--k230-kpu-model") {
+        if model != "functional" && model != "performance" {
+            error!(
+                target: "cli",
+                "unknown --k230-kpu-model '{model}' (expected functional or performance)"
+            );
+            std::process::exit(2);
+        }
+        for unit in &mut manifest.units {
+            if unit.kind == "rhetsim-accel-kpu" {
+                if !unit.config.is_object() {
+                    unit.config = serde_json::json!({});
+                }
+                unit.config["model"] = serde_json::Value::String(model.clone());
+            }
         }
     }
 
@@ -1095,6 +1121,73 @@ impl GuestMem for DramGuestMem {
     fn write_guest(&self, addr: u64, data: &[u8]) -> OmniResult<()> {
         self.check(addr, data.len())?;
         self.dram.write_bytes(addr - self.base, data)
+    }
+}
+
+/// The selected KPU implementation. Both variants own the same MMIO window
+/// and register contract; only the performance device defers completion.
+enum KpuUnit {
+    Functional(Arc<rhetsim_accel_kpu::Kpu>),
+    Performance(Arc<rhetsim_perf_kpu::KpuPerf>),
+}
+
+// The boot-loop/report integration uses the remaining accessors.
+#[allow(dead_code)]
+impl KpuUnit {
+    fn jobs(&self) -> u64 {
+        match self {
+            KpuUnit::Functional(kpu) => kpu.jobs(),
+            KpuUnit::Performance(kpu) => kpu.jobs(),
+        }
+    }
+
+    fn failed_jobs(&self) -> u64 {
+        match self {
+            KpuUnit::Functional(_) => 0,
+            KpuUnit::Performance(kpu) => kpu.failed_jobs(),
+        }
+    }
+
+    fn kpu_steps(&self) -> u64 {
+        match self {
+            KpuUnit::Functional(kpu) => kpu.kpu_steps(),
+            KpuUnit::Performance(kpu) => kpu.replay_steps(),
+        }
+    }
+
+    fn model_name(&self) -> &'static str {
+        match self {
+            KpuUnit::Functional(_) => "functional",
+            KpuUnit::Performance(_) => "performance",
+        }
+    }
+
+    fn poll(&self, now_tick: u64) -> bool {
+        match self {
+            KpuUnit::Functional(_) => false,
+            KpuUnit::Performance(kpu) => kpu.poll(now_tick),
+        }
+    }
+
+    fn next_event_tick(&self) -> Option<u64> {
+        match self {
+            KpuUnit::Functional(_) => None,
+            KpuUnit::Performance(kpu) => kpu.next_event_tick(),
+        }
+    }
+
+    fn set_bus(&self, bus: Arc<MemBus>) {
+        match self {
+            KpuUnit::Functional(kpu) => kpu.set_bus(bus),
+            KpuUnit::Performance(kpu) => kpu.set_bus(bus),
+        }
+    }
+
+    fn snapshot(&self) -> Option<rhetsim_perf_kpu::PerfSnapshot> {
+        match self {
+            KpuUnit::Functional(_) => None,
+            KpuUnit::Performance(kpu) => Some(kpu.snapshot()),
+        }
     }
 }
 
@@ -1917,7 +2010,7 @@ pub(crate) fn boot_riscv_linux(
 
         // K230 KPU and AI2D. Both are programmed through /dev/mem MMIO; the
         // vendor kernel drivers only poll and acknowledge interrupts.
-        let mut kpu_unit = None;
+        let mut kpu_unit: Option<KpuUnit> = None;
         if let Some(desc) = manifest
             .units
             .iter()
@@ -1927,19 +2020,80 @@ pub(crate) fn boot_riscv_linux(
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x8040_0000);
             let irq = find_irq_number(manifest, &desc.id).unwrap_or(189);
-            let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
-            kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
-            kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
-            let kpu = Arc::new(kpu);
-            bus.map(
-                kpu.clone() as Arc<dyn MemTarget>,
+            let model = desc
+                .config
+                .get("model")
+                .and_then(|value| value.as_str())
+                .unwrap_or("functional");
+            match model {
+                "functional" => {
+                    let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
+                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+                    kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let kpu = Arc::new(kpu);
+                    bus.map(
+                        kpu.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    kpu_unit = Some(KpuUnit::Functional(kpu));
+                }
+                "performance" => {
+                    let profile = desc
+                        .config
+                        .get("timing_profile")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("balanced");
+                    let level = match profile {
+                        "balanced" | "loose" | "analytical" => FidelityLevel::Loose,
+                        "accurate" | "approximate" => FidelityLevel::Approximate,
+                        other => {
+                            error!(
+                                target: "boot",
+                                "unknown KPU timing_profile '{other}' (expected balanced or accurate)"
+                            );
+                            std::process::exit(2);
+                        }
+                    };
+                    let timing = rhetsim_perf_kpu::timing::KpuTiming::for_fidelity(level)
+                        .expect("timed fidelity level")
+                        .with_config(&desc.config);
+                    let mut kpu = rhetsim_perf_kpu::KpuPerf::new(
+                        &desc.id,
+                        base,
+                        timing,
+                        clint.shared_clock(),
+                        1_000_000_000 / TIMEBASE_HZ,
+                    );
+                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+                    kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let kpu = Arc::new(kpu);
+                    bus.map(
+                        kpu.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    kpu_unit = Some(KpuUnit::Performance(kpu));
+                }
+                other => {
+                    error!(
+                        target: "boot",
+                        "unknown KPU model '{other}' (expected functional or performance)"
+                    );
+                    std::process::exit(2);
+                }
+            }
+            info!(
+                target: "boot",
+                "  KPU     @ 0x{:08X}  (IRQ {}, model={})",
                 base,
-                MemAttrs::rw(),
-                None,
-            )
-            .unwrap();
-            info!(target: "boot", "  KPU     @ 0x{:08X}  (IRQ {})", base, irq);
-            kpu_unit = Some(kpu);
+                irq,
+                kpu_unit.as_ref().map(|kpu| kpu.model_name()).unwrap_or("none")
+            );
         }
 
         let mut ai2d_unit = None;
@@ -3486,9 +3640,34 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         }
         "rhetsim-accel-kpu" => {
             let base = cfg_u64(&desc.config, "base", 0x8040_0000);
-            let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
-            kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
-            Ok(Box::new(kpu))
+            match cfg_str(&desc.config, "model", "functional") {
+                "functional" => {
+                    let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
+                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+                    Ok(Box::new(kpu))
+                }
+                "performance" => {
+                    let level = match cfg_str(&desc.config, "timing_profile", "balanced") {
+                        "accurate" | "approximate" => FidelityLevel::Approximate,
+                        _ => FidelityLevel::Loose,
+                    };
+                    let timing = rhetsim_perf_kpu::timing::KpuTiming::for_fidelity(level)
+                        .expect("timed fidelity level")
+                        .with_config(&desc.config);
+                    let mut kpu = rhetsim_perf_kpu::KpuPerf::new(
+                        &desc.id,
+                        base,
+                        timing,
+                        Arc::new(AtomicU64::new(0)),
+                        100,
+                    );
+                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+                    Ok(Box::new(kpu))
+                }
+                other => Err(OmniError::InvalidConfig(format!(
+                    "unknown KPU model '{other}'"
+                ))),
+            }
         }
         "rhetsim-accel-ai2d" => {
             let base = cfg_u64(&desc.config, "base", 0x8040_0C00);
@@ -3641,6 +3820,10 @@ fn cfg_u64(config: &serde_json::Value, key: &str, default: u64) -> u64 {
 
 fn cfg_bool(config: &serde_json::Value, key: &str, default: bool) -> bool {
     config.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn cfg_str<'a>(config: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
+    config.get(key).and_then(|v| v.as_str()).unwrap_or(default)
 }
 
 fn cfg_usize(config: &serde_json::Value, key: &str, default: usize) -> usize {
