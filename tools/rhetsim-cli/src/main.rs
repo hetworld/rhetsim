@@ -185,6 +185,9 @@ fn print_usage() {
         "  --k230-pipeline-perf-label <name>  Workload label for the K230 pipeline perf report"
     );
     eprintln!(
+        "  --k230-pipeline-frames <n>  Inferences completed per boot for the pipeline report (default: 1)"
+    );
+    eprintln!(
         "  --k230-ai-stop-at-done  Stop once the AI harness prints AI_DONE and Linux reaches init"
     );
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
@@ -1569,6 +1572,21 @@ pub(crate) fn boot_riscv_linux(
     let k230_pipeline_perf_report = parse_str_opt(args, "--k230-pipeline-perf-report");
     let k230_pipeline_perf_label = parse_str_opt(args, "--k230-pipeline-perf-label")
         .unwrap_or_else(|| "k230-pipeline".to_string());
+    let k230_pipeline_frames = parse_str_opt(args, "--k230-pipeline-frames")
+        .map(|value| {
+            value.parse::<u64>().unwrap_or_else(|_| {
+                error!(
+                    target: "boot",
+                    "--k230-pipeline-frames expects a positive integer, got '{value}'"
+                );
+                std::process::exit(1);
+            })
+        })
+        .unwrap_or(1);
+    if k230_pipeline_frames == 0 {
+        error!(target: "boot", "--k230-pipeline-frames must be positive");
+        std::process::exit(1);
+    }
     let k230_ai_stop_at_done = args.iter().any(|arg| arg == "--k230-ai-stop-at-done");
     if k230_ai_stop_at_done && parse_str_opt(args, "--aux-uart-log").is_none() {
         error!(target: "boot", "--k230-ai-stop-at-done requires --aux-uart-log");
@@ -3267,6 +3285,7 @@ pub(crate) fn boot_riscv_linux(
                 (Some(kpu), Some(ai2d)) => {
                     let inputs = pipeline_report::Inputs {
                         label: &k230_pipeline_perf_label,
+                        frames: k230_pipeline_frames,
                         kpu_config: &kpu_config,
                         ai2d_config: &ai2d_config,
                         kpu: &kpu,
@@ -3275,13 +3294,16 @@ pub(crate) fn boot_riscv_linux(
                     match pipeline_report::write_report(Path::new(report_dir), &inputs) {
                         Ok(summary) => info!(
                             target: "boot",
-                            "k230-pipeline: model=performance ai2d_jobs={} kpu_jobs={} balanced_ns={} accurate_ns={} balanced_fps_milli={} accurate_fps_milli={}",
+                            "k230-pipeline: model=performance frames={} ai2d_jobs={} kpu_jobs={} balanced_ns={} accurate_ns={} balanced_fps_milli={} accurate_fps_milli={} balanced_overlapped_ns={} accurate_overlapped_ns={}",
+                            summary.frames,
                             summary.ai2d_jobs,
                             summary.kpu_jobs,
                             summary.balanced_ns,
                             summary.accurate_ns,
                             summary.balanced_fps_milli,
-                            summary.accurate_fps_milli
+                            summary.accurate_fps_milli,
+                            summary.balanced_overlapped_ns,
+                            summary.accurate_overlapped_ns
                         ),
                         Err(error) => error!(
                             target: "boot",
