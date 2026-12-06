@@ -2,17 +2,23 @@
 //!
 //! The device implements the same MMIO/IRQ contract as the functional AI2D
 //! but never executes the bilinear resize and never touches guest memory. On
-//! the `calc_enable` trigger it decodes the 36-word register window, derives
+//! each `calc_enable` trigger it decodes the 36-word register window, derives
 //! the tile work, turns it into a modeled duration with [`Ai2dTiming`], and
-//! arms a CLINT-tick deadline. The boot loop polls the device; at the
-//! deadline the device writes `intr_num` and raises the level IRQ 191. The
+//! queues the tile behind the ones already in flight. The boot loop polls the
+//! device; jobs complete serially at their modeled deadlines, and the level
+//! IRQ 191 is raised on the batch's unmasked tile (`intr_mask == 0`). The
 //! guest therefore sees modeled latency and wakes from its blocking
 //! `poll(fd, POLLIN, -1)` exactly as with the functional model.
+//!
+//! The vendor builder submits a whole batch of tile windows (here fifteen)
+//! before its single poll, so a trigger may not be dropped while a tile is
+//! in flight: every trigger is a job, and completion advances with modeled
+//! time, not with guest polls.
 //!
 //! Pure performance means the resized output is not written; the AI golden
 //! comparison uses the functional device. A configuration the functional
 //! decoder rejects fails immediately with `intr_num = 2` and an IRQ (the
-//! probe's empty window), without arming a deadline.
+//! probe's empty window), without touching the queue.
 
 use crate::timing::Ai2dTiming;
 use crate::work::{prepare, Ai2dWork};
@@ -24,6 +30,7 @@ use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::warn;
@@ -38,6 +45,15 @@ pub struct PerfSnapshot {
     pub pending: bool,
 }
 
+/// One tile in the serialized AI2D pipeline.
+#[derive(Debug, Clone, Copy)]
+struct QueuedJob {
+    work: Ai2dWork,
+    duration_ns: u64,
+    cmd_id: bool,
+    intr_mask: bool,
+}
+
 #[derive(Debug, Clone)]
 struct PerfState {
     regs: Vec<u8>,
@@ -49,8 +65,10 @@ struct PerfState {
     failed_jobs: u64,
     /// Accumulated work of completed tiles (`work.jobs == jobs`).
     work: Ai2dWork,
-    pending_work: Option<Ai2dWork>,
-    pending_cmd_id: bool,
+    /// The tile currently executing, if any.
+    active: Option<QueuedJob>,
+    /// Tiles submitted after the active one, in trigger order.
+    pending: VecDeque<QueuedJob>,
     deadline_tick: Option<u64>,
     last_duration_ns: u64,
 }
@@ -64,8 +82,8 @@ impl Default for PerfState {
             jobs: 0,
             failed_jobs: 0,
             work: Ai2dWork::default(),
-            pending_work: None,
-            pending_cmd_id: false,
+            active: None,
+            pending: VecDeque::new(),
             deadline_tick: None,
             last_duration_ns: 0,
         }
@@ -211,7 +229,7 @@ impl Ai2dPerf {
             jobs: state.jobs,
             failed_jobs: state.failed_jobs,
             last_duration_ns: state.last_duration_ns,
-            pending: state.deadline_tick.is_some(),
+            pending: state.deadline_tick.is_some() || !state.pending.is_empty(),
         }
     }
 
@@ -220,57 +238,70 @@ impl Ai2dPerf {
         self.state.read().expect("ai2d perf state").deadline_tick
     }
 
-    /// Complete the pending tile when `now_tick` reaches its deadline.
+    /// Complete every tile whose modeled deadline has arrived.
     ///
+    /// Jobs execute serially: completing one starts the next queued tile at
+    /// `previous_deadline + duration`. The level IRQ is raised on the batch's
+    /// unmasked tile (`intr_mask == 0`), matching the runtime's batch
+    /// submit/one-poll pattern; masked intermediate tiles complete silently.
     /// Returns `true` when the completion interrupt was raised (the caller
-    /// should wake parked harts). A `cmd_id` tile completes without a CPU
-    /// interrupt, matching the functional model. Safe to call at any time; a
-    /// completed job is not completed twice.
+    /// should wake parked harts). A `cmd_id` tile also completes without a
+    /// CPU interrupt. Safe to call at any time; a completed job is not
+    /// completed twice.
     pub fn poll(&self, now_tick: u64) -> bool {
-        let raise;
-        let lower;
+        let mut raised = false;
+        let mut lower = false;
         {
             let mut state = self.state.write().expect("ai2d perf state");
-            let Some(deadline) = state.deadline_tick else {
-                return false;
-            };
-            if now_tick < deadline {
-                return false;
-            }
-            let work = state.pending_work.take().unwrap_or_default();
-            let cmd_id = state.pending_cmd_id;
-            state.pending_cmd_id = false;
-            state.deadline_tick = None;
-            state.work.accumulate(&work);
-            state.jobs = state.jobs.saturating_add(1);
-            state.intr_num = INTR_OK;
-            state.refresh_intr();
-            if cmd_id {
-                state.irq_raised = false;
-                raise = false;
-                lower = true;
-            } else {
-                state.irq_raised = true;
-                raise = true;
-                lower = false;
+            while let Some(deadline) = state.deadline_tick {
+                if now_tick < deadline {
+                    break;
+                }
+                let Some(job) = state.active.take() else {
+                    state.deadline_tick = None;
+                    break;
+                };
+                state.work.accumulate(&job.work);
+                state.jobs = state.jobs.saturating_add(1);
+                state.last_duration_ns = job.duration_ns;
+                if !job.cmd_id && !job.intr_mask {
+                    state.intr_num = INTR_OK;
+                    state.refresh_intr();
+                    state.irq_raised = true;
+                    raised = true;
+                } else {
+                    // Masked intermediate tile or cmd_id: complete silently.
+                    state.irq_raised = false;
+                    lower = true;
+                }
+                match state.pending.pop_front() {
+                    Some(next) => {
+                        let ticks = next.duration_ns.div_ceil(self.ns_per_tick).max(1);
+                        state.deadline_tick = Some(deadline.saturating_add(ticks));
+                        state.active = Some(next);
+                    }
+                    None => {
+                        state.deadline_tick = None;
+                    }
+                }
             }
         }
         if let Some(line) = &self.irq_line {
-            if raise {
+            if raised {
                 let _ = line.raise();
             } else if lower {
                 let _ = line.lower();
             }
         }
-        raise
+        raised
     }
 
     fn fail_job(&self, state: &mut PerfState, reason: &str) {
         state.intr_num = INTR_EXCEPTION;
         state.irq_raised = true;
         state.failed_jobs = state.failed_jobs.saturating_add(1);
-        state.pending_work = None;
-        state.pending_cmd_id = false;
+        state.active = None;
+        state.pending.clear();
         state.deadline_tick = None;
         state.refresh_intr();
         warn!(target: "ai2d.perf", reason, "ai2d perf: job rejected");
@@ -288,13 +319,20 @@ impl Ai2dPerf {
                 return;
             }
         };
-        let duration_ns = self.timing.account(&job.work).duration_ns;
-        let ticks = duration_ns.div_ceil(self.ns_per_tick).max(1);
-        let now = self.clock.load(Ordering::Relaxed);
-        state.pending_work = Some(job.work);
-        state.pending_cmd_id = job.cmd_id;
-        state.deadline_tick = Some(now.saturating_add(ticks));
-        state.last_duration_ns = duration_ns;
+        let queued = QueuedJob {
+            work: job.work,
+            duration_ns: self.timing.account(&job.work).duration_ns,
+            cmd_id: job.cmd_id,
+            intr_mask: job.intr_mask,
+        };
+        if state.active.is_none() {
+            let ticks = queued.duration_ns.div_ceil(self.ns_per_tick).max(1);
+            let now = self.clock.load(Ordering::Relaxed);
+            state.deadline_tick = Some(now.saturating_add(ticks));
+            state.active = Some(queued);
+        } else {
+            state.pending.push_back(queued);
+        }
         state.intr_num = INTR_OK;
         state.irq_raised = false;
         state.refresh_intr();
@@ -395,11 +433,9 @@ impl MemTarget for Ai2dPerf {
             if overlaps(start, end, REG_CALC_ENABLE_WORD, 4)
                 && state.read_u32(REG_CALC_ENABLE_WORD) & 0x8000_0000 != 0
             {
-                if state.deadline_tick.is_some() {
-                    warn!(target: "ai2d.perf", "ai2d perf: trigger while a tile is pending");
-                } else {
-                    self.start_job(&mut state);
-                }
+                // The vendor builder submits a whole batch of tile windows
+                // before its single poll, so every trigger is a queued job.
+                self.start_job(&mut state);
             }
             if overlaps(start, end, REG_INTR_CLEAR, 4) && state.read_u32(REG_INTR_CLEAR) & 1 != 0 {
                 state.irq_raised = false;
@@ -655,15 +691,40 @@ mod tests {
     }
 
     #[test]
-    fn trigger_while_pending_is_ignored() {
-        let (perf, _sink, _clock) = build(None);
+    fn batch_triggers_queue_and_complete_serially() {
+        let (perf, sink, _clock) = build(None);
         write_words(&perf, &valid_words());
-        let deadline = perf.next_event_tick().expect("deadline");
+        let first_deadline = perf.next_event_tick().expect("first deadline");
+        // The vendor builder submits the whole batch before its single poll.
         write_words(&perf, &valid_words());
-        assert_eq!(perf.next_event_tick(), Some(deadline));
-        assert!(perf.poll(deadline));
+        assert_eq!(perf.next_event_tick(), Some(first_deadline));
+        assert!(perf.poll(first_deadline));
         assert_eq!(perf.jobs(), 1);
+        assert_eq!(sink.raises.load(Ordering::SeqCst), 1);
+        let second_deadline = perf.next_event_tick().expect("second deadline");
+        assert!(second_deadline > first_deadline);
+        assert!(perf.poll(second_deadline));
+        assert_eq!(perf.jobs(), 2);
         assert_eq!(perf.failed_jobs(), 0);
+        assert_eq!(perf.work().output_pixels, 16);
+        assert_eq!(perf.work().jobs, 2);
+    }
+
+    #[test]
+    fn masked_intermediate_tiles_defer_the_completion_irq() {
+        let (perf, sink, _clock) = build(None);
+        let mut masked = valid_words();
+        masked[31] |= 1 << 30;
+        write_words(&perf, &masked);
+        let first_deadline = perf.next_event_tick().expect("first deadline");
+        write_words(&perf, &valid_words());
+        assert!(!perf.poll(first_deadline));
+        assert_eq!(perf.jobs(), 1);
+        assert_eq!(sink.raises.load(Ordering::SeqCst), 0);
+        let second_deadline = perf.next_event_tick().expect("second deadline");
+        assert!(perf.poll(second_deadline));
+        assert_eq!(perf.jobs(), 2);
+        assert_eq!(sink.raises.load(Ordering::SeqCst), 1);
     }
 
     #[test]

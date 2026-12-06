@@ -111,7 +111,7 @@ impl<'a> Report<'a> {
                 "Jobs complete at the modeled deadline; the boot loop advances CLINT time and raises the AI2D level IRQ 191, and the device does not write the resized output.",
                 "Work counters come from the shared decoded register window and equal the functional model's executed row/pixel/byte counts.",
                 "The AI2D model processes two output pixels per cycle at an assumed 800 MHz and is bound by the internal line-buffer bandwidth.",
-                "Each tile pays a fixed 100 ns DMA latency and 200 ns trigger/decode overhead; one tile is outstanding at a time.",
+                "Each tile pays a fixed 100 ns DMA latency and 200 ns trigger/decode overhead; queued tiles execute serially, one at a time.",
                 "DDR is the CanMV-K230 LPDDR3 part, modeled as 8 bytes/ns.",
             ],
             "verification": {

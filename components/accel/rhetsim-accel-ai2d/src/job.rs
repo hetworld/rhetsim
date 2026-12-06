@@ -58,6 +58,8 @@ pub struct Config {
     pub src_x: u32,
     pub src_y: u32,
     pub cmd_id: bool,
+    /// Word 31 bit 30: intermediate tiles of a batch mask the completion IRQ.
+    pub intr_mask: bool,
 }
 
 pub fn decode(words: &[u32; 36]) -> Result<Config, &'static str> {
@@ -148,6 +150,9 @@ pub fn decode(words: &[u32; 36]) -> Result<Config, &'static str> {
         ((words[25] >> 16) & 0xff) as u8,
     ];
     let cmd_id = (words[25] >> 26) & 1 != 0;
+    // The runtime masks completion IRQs for intermediate tiles of a batch
+    // and clears the mask on the batch's last tile.
+    let intr_mask = (words[31] >> 30) & 1 != 0;
     Ok(Config {
         channels: channel,
         src,
@@ -169,6 +174,7 @@ pub fn decode(words: &[u32; 36]) -> Result<Config, &'static str> {
         src_x,
         src_y,
         cmd_id,
+        intr_mask,
     })
 }
 

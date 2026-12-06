@@ -12,6 +12,8 @@ pub struct PreparedJob {
     pub work: Ai2dWork,
     /// `cmd_id` suppresses the completion IRQ (KPU-driver poll path).
     pub cmd_id: bool,
+    /// Intermediate tiles of a runtime batch mask the completion IRQ.
+    pub intr_mask: bool,
 }
 
 /// Decode a register window and derive its work.
@@ -20,6 +22,7 @@ pub fn prepare(words: &[u32; 36]) -> Result<PreparedJob, &'static str> {
     Ok(PreparedJob {
         work: rhetsim_accel_ai2d::measure(&cfg),
         cmd_id: cfg.cmd_id,
+        intr_mask: cfg.intr_mask,
     })
 }
 
@@ -53,11 +56,20 @@ mod tests {
     fn prepare_decodes_a_valid_window() {
         let job = prepare(&valid_words()).expect("job");
         assert!(!job.cmd_id);
+        assert!(!job.intr_mask);
         assert_eq!(job.work.jobs, 1);
         assert_eq!(job.work.output_pixels, 8);
         assert_eq!(job.work.taps, 32);
         assert_eq!(job.work.src_bytes, 32);
         assert_eq!(job.work.dst_bytes, 8);
+    }
+
+    #[test]
+    fn prepare_reads_the_batch_interrupt_mask() {
+        let mut words = valid_words();
+        words[31] |= 1 << 30;
+        let job = prepare(&words).expect("job");
+        assert!(job.intr_mask);
     }
 
     #[test]

@@ -8,8 +8,8 @@
 //!   time for the source and destination bytes;
 //! - compute and memory overlap (`Analytical`/`Loose`) or serialize
 //!   (`Approximate`/`CycleAccurate`);
-//! - every tile pays a fixed trigger/decode overhead; one tile is outstanding
-//!   at a time, so there is no queue backpressure.
+//! - every tile pays a fixed trigger/decode overhead; the device serializes
+//!   queued tiles in modeled time, so the breakdown has no backpressure term.
 //!
 //! The model is accounting only: it never advances the simulation clock.
 //! Times are integer nanoseconds and the breakdown always adds up:
@@ -52,7 +52,8 @@ pub struct Ai2dTimingBreakdown {
     pub core_ns: u64,
     /// Per-tile trigger/decode overhead in nanoseconds.
     pub overhead_ns: u64,
-    /// Queue backpressure (always zero: one tile outstanding).
+    /// Queue backpressure (always zero; the device serializes queued tiles
+    /// in modeled time).
     pub stall_ns: u64,
     /// Total modeled duration in nanoseconds.
     pub duration_ns: u64,
