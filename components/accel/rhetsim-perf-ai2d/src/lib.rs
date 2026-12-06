@@ -11,6 +11,7 @@
 //! and the deterministic report build on these modules.
 
 pub mod device;
+pub mod report;
 pub mod timing;
 pub mod work;
 
