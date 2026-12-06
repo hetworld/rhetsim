@@ -1325,6 +1325,51 @@ impl RiscvCpu {
         self.csr.mstatus |= csr::MSTATUS_FS_DIRTY;
     }
 
+    /// Current vector fixed-point rounding mode (VCSR.vxrm).
+    fn vxrm(&self) -> u8 {
+        ((self.csr.vcsr >> 1) & 3) as u8
+    }
+
+    /// Sticky fixed-point saturation flag (VCSR.vxsat).
+    fn set_vxsat(&mut self) {
+        self.csr.vcsr |= 1;
+    }
+
+    /// Apply the VXRM rounding increment before an unsigned right shift.
+    fn round_u128(value: u128, shift: u32, vxrm: u8) -> u128 {
+        if shift == 0 {
+            return value;
+        }
+        let lsb = 1u128 << shift;
+        let half = lsb >> 1;
+        match vxrm {
+            0 => value.wrapping_add(half), // RNU
+            1 => {
+                // RNE: round up on a tie only when the kept LSB is odd.
+                if value & half != 0 && (value & (half - 1) != 0 || value & lsb != 0) {
+                    value.wrapping_add(lsb)
+                } else {
+                    value
+                }
+            }
+            2 => value, // RDN
+            _ => {
+                // ROD: jam the shifted-out bits into the kept LSB.
+                if value & (lsb - 1) != 0 {
+                    value | lsb
+                } else {
+                    value
+                }
+            }
+        }
+    }
+
+    /// Signed variant of [`Self::round_u128`], operating on the two's
+    /// complement bit pattern like Spike's `INT_ROUNDING`.
+    fn round_i128(value: i128, shift: u32, vxrm: u8) -> i128 {
+        Self::round_u128(value as u128, shift, vxrm) as i128
+    }
+
     fn execute_fp_load(&mut self, width: u8, rd: u8, rs1: u8, offset: i64) {
         let va = self.regs[rs1 as usize].wrapping_add(offset as u64);
         let pa = match self.translate(va, mmu::AccessType::Load, width as u64) {
@@ -2411,8 +2456,10 @@ impl RiscvCpu {
             0x02 => matches!(funct3, 0 | 2 | 4),
             0x03 => matches!(funct3, 2..=4),
             0x04..=0x07 => matches!(funct3, 0 | 2 | 3 | 4),
-            // vand/vor/vxor; funct3 2/6 are the fixed-point forms.
-            0x09..=0x0B => matches!(funct3, 0 | 3 | 4),
+            // vaaddu shares the vand/vor/vxor group but has no logic form;
+            // funct3 2/6 select the fixed-point average forms.
+            0x08 => matches!(funct3, 2 | 6),
+            0x09..=0x0B => matches!(funct3, 0 | 2 | 3 | 4 | 6),
             // vmv.x.s/vcpop/vfirst (vs1 selector) and vmv.s.x.
             0x10 => match funct3 {
                 2 => vm == 1 && matches!(rs1, 0 | 16 | 17),
@@ -2439,8 +2486,11 @@ impl RiscvCpu {
             0x25 => matches!(funct3, 2 | 6),
             0x27 => funct3 == 3 && vm == 1 && matches!(rs1, 0 | 1 | 3 | 7),
             0x28 | 0x29 => matches!(funct3, 0 | 3 | 4),
-            // vncvt.x.x.w is OPIVX with vs1=0; vnsrl.wv/wx are not modelled.
-            0x2C => funct3 == 4 && vm == 1 && rs1 == 0,
+            // vssrl/vssra (vv/vx/vi).
+            0x2A | 0x2B => matches!(funct3, 0 | 3 | 4),
+            // vnsrl/vnsra/vnclipu/vnclip (.wv/.wx/.wi). vncvt.x.x.w is the
+            // vnsrl.wx alias with vs1=0 and needs no special case.
+            0x2C..=0x2F => matches!(funct3, 0 | 3 | 4),
             // Widening integer add/sub/mul/macc (vv/vx and .wv/.wx).
             // vwmaccus has only the .vx form (0x3E funct3=6); 0x39 is
             // reserved and 0x3A (vwmulsu) is handled separately.
@@ -2937,18 +2987,149 @@ impl RiscvCpu {
             return true;
         }
 
-        // vncvt.x.x.w: narrow each 2*SEW-bit source element to SEW bits
-        // (truncating); used with fractional LMUL by libstdc++ locale code.
-        if funct6 == 0x2C && (funct3 == 0 || funct3 == 4) {
-            if sew >= 8 {
+        // Fixed-point averaging (vaaddu/vaadd/vasubu/vasub): the operands
+        // are widened to 128 bits, rounded by VXRM at shift 1 and shifted
+        // back; the low SEW bits of the 128-bit result are written, exactly
+        // as Spike's INT_ROUNDING implementation does.
+        if (0x08..=0x0B).contains(&funct6) && matches!(funct3, 2 | 6) {
+            let unsigned = matches!(funct6, 0x08 | 0x0A);
+            let subtract = matches!(funct6, 0x0A | 0x0B);
+            let vxrm = self.vxrm();
+            let to_bits = |value: u64| -> u128 {
+                if unsigned {
+                    u128::from(value & mask)
+                } else {
+                    sext(value) as i128 as u128
+                }
+            };
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let a = to_bits(self.vreg_read_elem(vs2, i, sew));
+                let b = if funct3 == 6 {
+                    to_bits(self.regs[rs1 as usize])
+                } else {
+                    to_bits(self.vreg_read_elem(rs1, i, sew))
+                };
+                let sum = if subtract {
+                    a.wrapping_sub(b)
+                } else {
+                    a.wrapping_add(b)
+                };
+                let result = (Self::round_u128(sum, 1, vxrm) >> 1) as u64;
+                self.vreg_write_elem(vd, i, sew, result & mask);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // Fixed-point scaling shifts (vssrl/vssra): right shift with VXRM
+        // rounding. The shift amount is masked to log2(SEW) bits for
+        // vv/vx/vi forms, and the immediate is the zero-extended 5-bit field.
+        if matches!(funct6, 0x2A | 0x2B) && matches!(funct3, 0 | 3 | 4) {
+            let signed = funct6 == 0x2B;
+            let vxrm = self.vxrm();
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let shift_raw = if funct3 == 0 {
+                    self.vreg_read_elem(rs1, i, sew)
+                } else if funct3 == 4 {
+                    self.regs[rs1 as usize]
+                } else {
+                    u64::from((raw >> 15) & 0x1F)
+                };
+                let shift = (shift_raw & shamt_mask) as u32;
+                let value = self.vreg_read_elem(vs2, i, sew);
+                let result = if signed {
+                    (Self::round_i128(sext(value) as i128, shift, vxrm) >> shift) as u64
+                } else {
+                    (Self::round_u128((value & mask) as u128, shift, vxrm) >> shift) as u64
+                };
+                self.vreg_write_elem(vd, i, sew, result & mask);
+            }
+            self.csr.vstart = 0;
+            self.mark_vector_dirty();
+            self.pc += self.insn_size;
+            return true;
+        }
+
+        // Narrowing shifts and clips (vnsrl/vnsra/vnclipu/vnclip). The
+        // 2*SEW-bit source is read at EEW=2*SEW; with ELEN=64 that caps SEW
+        // at 32, and the EMUL=2*LMUL group must stay within 8 registers.
+        // vnsrl/vnsra truncate; vnclip/u round by VXRM and saturate, setting
+        // VXSAT. vncvt.x.x.w is the vnsrl.wx alias with vs1=0.
+        if (0x2C..=0x2F).contains(&funct6) && matches!(funct3, 0 | 3 | 4) {
+            let wide = sew * 2;
+            let wide_bits = bits * 2;
+            if wide_bits > 64 || lmul_num * 2 > lmul_den * 8 {
                 self.illegal_insn();
                 return false;
             }
-            for i in start..vl {
-                if vm != 0 || self.vmask_bit(i) {
-                    let wide = self.vreg_read_elem(vs2, i, sew * 2);
-                    self.vreg_write_elem(vd, i, sew, wide & mask);
+            let wide_mask = if wide_bits >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << wide_bits) - 1
+            };
+            let wide_shamt = wide_bits - 1;
+            let vxrm = self.vxrm();
+            let signed_clip = funct6 == 0x2F;
+            let unsigned_clip = funct6 == 0x2E;
+            let arithmetic = funct6 == 0x2D || funct6 == 0x2F;
+            let ext_wide = |value: u64| -> i128 {
+                let value = value & wide_mask;
+                if wide_bits >= 64 {
+                    i128::from(value as i64)
+                } else if value & (1u64 << (wide_bits - 1)) != 0 {
+                    i128::from((value | !wide_mask) as i64)
+                } else {
+                    i128::from(value)
                 }
+            };
+            let signed_max = (1i128 << (bits - 1)) - 1;
+            let signed_min = -(1i128 << (bits - 1));
+            for i in start..vl {
+                if vm == 0 && !self.vmask_bit(i) {
+                    continue;
+                }
+                let shift_raw = if funct3 == 0 {
+                    self.vreg_read_elem(rs1, i, sew)
+                } else if funct3 == 4 {
+                    self.regs[rs1 as usize]
+                } else {
+                    u64::from((raw >> 15) & 0x1F)
+                };
+                let shift = (shift_raw & wide_shamt) as u32;
+                let src = self.vreg_read_elem(vs2, i, wide) & wide_mask;
+                let result = if signed_clip {
+                    let rounded = Self::round_i128(ext_wide(src), shift, vxrm) >> shift;
+                    if rounded > signed_max {
+                        self.set_vxsat();
+                        signed_max as u64
+                    } else if rounded < signed_min {
+                        self.set_vxsat();
+                        signed_min as u64
+                    } else {
+                        rounded as u64
+                    }
+                } else if unsigned_clip {
+                    let rounded = Self::round_u128(u128::from(src), shift, vxrm) >> shift;
+                    if rounded > u128::from(mask) {
+                        self.set_vxsat();
+                        mask
+                    } else {
+                        rounded as u64
+                    }
+                } else if arithmetic {
+                    (ext_wide(src) >> shift) as u64
+                } else {
+                    src >> shift
+                };
+                self.vreg_write_elem(vd, i, sew, result & mask);
             }
             self.csr.vstart = 0;
             self.mark_vector_dirty();
@@ -6803,33 +6984,6 @@ mod tests {
     }
 
     #[test]
-    fn test_vector_rejects_float_encodings() {
-        for raw in [
-            0x022190d7, // vfadd.vv v1, v3, v2
-            0x0221d0d7, // vfadd.vf v1, v3, f2
-            0x122190d7, // vfmin.vv v1, v3, v2
-            0x262190d7, // vfsgnjn.vv v1, v3, v2
-            0x62219057, // vmfeq.vv v1, v3, v2
-            0x5c21d0d7, // vfmerge.vfm v1, v3, f2, v0
-            0x5e01d0d7, // vfmv.v.f v1, f2
-        ] {
-            expect_vector_trap(&[raw]);
-        }
-    }
-
-    #[test]
-    fn test_vector_rejects_fixed_point_encodings() {
-        for raw in [
-            0x2221a0d7, // vaaddu.vv v1, v3, v2
-            0x2621a0d7, // vaadd.vv v1, v3, v2
-            0x2a21a0d7, // vasubu.vv v1, v3, v2
-            0x2e21a0d7, // vasub.vv v1, v3, v2
-        ] {
-            expect_vector_trap(&[raw]);
-        }
-    }
-
-    #[test]
     fn test_vector_rejects_reserved_operand_classes() {
         for raw in [
             vector_alu_word(0x02, 3, 1, 2, 3), // vsub.vi (does not exist)
@@ -6850,10 +7004,6 @@ mod tests {
         expect_vector_trap(&[vector_alu_word(0x14, 2, 1, 8, 15)]);
         // vid.v must be unmasked.
         expect_vector_trap(&[vector_alu_word(0x14, 2, 0, 8, 17)]);
-        // vncvt.x.x.w is OPIVX with vs1=0: vnsrl.wx (rs1=3) traps.
-        expect_vector_trap(&[vector_alu_word(0x2C, 4, 1, 8, 3)]);
-        // vnsrl.wv is OPIVV (funct3=0).
-        expect_vector_trap(&[vector_alu_word(0x2C, 0, 1, 8, 3)]);
         // vmvNr.v requires vm=1.
         expect_vector_trap(&[vector_alu_word(0x27, 3, 0, 1, 0)]);
         // Gather and slide forms are unmasked.
@@ -8042,6 +8192,229 @@ mod tests {
         let raw = vector_alu_word(0x31, 1, 1, 2, 3);
         let mut cpu = fp32_cpu(raw);
         cpu.csr_mut().vstart = 1;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+    }
+
+    // ── Fixed-point averaging, scaling and narrowing ─────────
+
+    #[test]
+    fn test_vector_fixed_point_averaging() {
+        let run = |raw: u32, vxrm: u64, a: [u64; 2], b: [u64; 2]| -> [u64; 2] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8, m1
+            cpu.csr_mut().vl = 2;
+            cpu.csr_mut().vcsr = vxrm << 1;
+            for (i, (left, right)) in a.iter().zip(b.iter()).enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 1, *left);
+                cpu.vreg_write_elem(3, i as u64, 1, *right);
+            }
+            cpu.regs[1] = b[0];
+            cpu.exec(1).unwrap();
+            [cpu.vreg_read_elem(11, 0, 1), cpu.vreg_read_elem(11, 1, 1)]
+        };
+        // vaaddu.vv: 0xFF + 0 and 0x01 + 0.
+        let vaaddu = vector_alu_word(0x08, 2, 1, 2, 3);
+        assert_eq!(run(vaaddu, 0, [0xFF, 1], [0, 0]), [0x80, 1]); // RNU
+        assert_eq!(run(vaaddu, 1, [0xFF, 1], [0, 0]), [0x80, 0]); // RNE
+        assert_eq!(run(vaaddu, 2, [0xFF, 1], [0, 0]), [0x7F, 0]); // RDN
+        assert_eq!(run(vaaddu, 3, [0xFF, 1], [0, 0]), [0x7F, 1]); // ROD
+                                                                  // .vx form reads the scalar at SEW width.
+        assert_eq!(
+            run(vector_alu_word(0x08, 6, 1, 2, 1), 0, [0xFF, 0xFF], [0, 0]),
+            [0x80, 0x80]
+        );
+
+        // vaadd.vv: -1 + 0 and 1 + 0.
+        let vaadd = vector_alu_word(0x09, 2, 1, 2, 3);
+        assert_eq!(run(vaadd, 0, [0xFF, 1], [0, 0]), [0, 1]);
+        assert_eq!(run(vaadd, 1, [0xFF, 1], [0, 0]), [0, 0]);
+        assert_eq!(run(vaadd, 2, [0xFF, 1], [0, 0]), [0xFF, 0]);
+        assert_eq!(run(vaadd, 3, [0xFF, 1], [0, 0]), [0xFF, 1]);
+
+        // vasubu.vv: 0 - 1 and 1 - 0.
+        let vasubu = vector_alu_word(0x0A, 2, 1, 2, 3);
+        assert_eq!(run(vasubu, 0, [0, 1], [1, 0]), [0, 1]);
+        assert_eq!(run(vasubu, 1, [0, 1], [1, 0]), [0, 0]);
+        assert_eq!(run(vasubu, 2, [0, 1], [1, 0]), [0xFF, 0]);
+        assert_eq!(run(vasubu, 3, [0, 1], [1, 0]), [0xFF, 1]);
+
+        // vasub.vv: -128 - 0 averages to -64 under every mode.
+        let vasub = vector_alu_word(0x0B, 2, 1, 2, 3);
+        assert_eq!(run(vasub, 0, [0x80, 1], [0, 0]), [0xC0, 1]);
+        assert_eq!(run(vasub, 1, [0x80, 1], [0, 0]), [0xC0, 0]);
+        assert_eq!(run(vasub, 2, [0x80, 1], [0, 0]), [0xC0, 0]);
+        assert_eq!(run(vasub, 3, [0x80, 1], [0, 0]), [0xC0, 1]);
+    }
+
+    #[test]
+    fn test_vector_fixed_point_scaling_shifts() {
+        let run = |raw: u32, vxrm: u64, values: [u64; 2], scalar_shift: u64| -> [u64; 2] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8, m1
+            cpu.csr_mut().vl = 2;
+            cpu.csr_mut().vcsr = vxrm << 1;
+            for (i, value) in values.iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 1, *value);
+                cpu.vreg_write_elem(3, i as u64, 1, scalar_shift);
+            }
+            cpu.regs[1] = scalar_shift;
+            cpu.exec(1).unwrap();
+            [cpu.vreg_read_elem(11, 0, 1), cpu.vreg_read_elem(11, 1, 1)]
+        };
+        let vssrl_vx = vector_alu_word(0x2A, 4, 1, 2, 1);
+        assert_eq!(run(vssrl_vx, 0, [3, 0xFB], 1), [2, 126]); // RNU
+        assert_eq!(run(vssrl_vx, 1, [3, 0xFB], 1), [2, 126]); // RNE
+        assert_eq!(run(vssrl_vx, 2, [3, 0xFB], 1), [1, 125]); // RDN
+        assert_eq!(run(vssrl_vx, 3, [3, 0xFB], 1), [1, 125]); // ROD
+                                                              // The shift is masked to log2(SEW): 9 acts as 1.
+        assert_eq!(run(vssrl_vx, 0, [3, 0xFB], 9), [2, 126]);
+
+        let vssra_vx = vector_alu_word(0x2B, 4, 1, 2, 1);
+        assert_eq!(run(vssra_vx, 0, [3, 0xFB], 1), [2, 0xFE]); // RNU
+        assert_eq!(run(vssra_vx, 1, [3, 0xFB], 1), [2, 0xFE]); // RNE
+        assert_eq!(run(vssra_vx, 2, [3, 0xFB], 1), [1, 0xFD]); // RDN
+        assert_eq!(run(vssra_vx, 3, [3, 0xFB], 1), [1, 0xFD]); // ROD
+
+        // vv reads the shift from vs1; vi uses the zero-extended 5-bit field.
+        let vssrl_vv = vector_alu_word(0x2A, 0, 1, 2, 3);
+        assert_eq!(run(vssrl_vv, 0, [3, 0xFB], 1), [2, 126]);
+        let vssrl_vi = vector_alu_word(0x2A, 3, 1, 2, 31);
+        assert_eq!(run(vssrl_vi, 0, [0xFF, 0xFF], 0), [2, 2]); // shift 31 & 7
+        assert_eq!(run(vssrl_vi, 2, [0xFF, 0xFF], 0), [1, 1]);
+    }
+
+    #[test]
+    fn test_vector_narrowing_shifts() {
+        let run = |raw: u32, values: [u64; 2]| -> [u64; 2] {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8 destination
+            cpu.csr_mut().vl = 2;
+            for (i, value) in values.iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 2, *value);
+            }
+            cpu.exec(1).unwrap();
+            [cpu.vreg_read_elem(11, 0, 1), cpu.vreg_read_elem(11, 1, 1)]
+        };
+        // vnsrl/vnsra.vi shift 15: the logical/arithmetic difference only
+        // shows once the shift exceeds the destination width.
+        let vnsrl_vi = vector_alu_word(0x2C, 3, 1, 2, 15);
+        assert_eq!(run(vnsrl_vi, [0x8000, 0x1234]), [1, 0]);
+        let vnsra_vi = vector_alu_word(0x2D, 3, 1, 2, 15);
+        assert_eq!(run(vnsra_vi, [0x8000, 0x1234]), [0xFF, 0]);
+
+        // .vv and .vx shift sources.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x2C, 0, 1, 2, 3)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(2, 0, 2, 0x8000);
+        cpu.vreg_write_elem(2, 1, 2, 0x1234);
+        cpu.vreg_write_elem(3, 0, 1, 15);
+        cpu.vreg_write_elem(3, 1, 1, 15);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 1);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0);
+
+        let mut cpu = vector_cpu(&[vector_alu_word(0x2D, 4, 1, 2, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 2;
+        cpu.regs[1] = 15;
+        cpu.vreg_write_elem(2, 0, 2, 0x8000);
+        cpu.vreg_write_elem(2, 1, 2, 0x1234);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 1), 0xFF);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 1), 0);
+
+        // vncvt.x.x.w is vnsrl.wx with vs1=0 (shift 0) at SEW=32.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x2C, 4, 1, 2, 0)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x10; // e32
+        cpu.csr_mut().vl = 2;
+        cpu.vreg_write_elem(2, 0, 8, 0xFFFF_FFFF_0000_0007);
+        cpu.vreg_write_elem(2, 1, 8, 0x0000_0001_0000_0002);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 4), 7);
+        assert_eq!(cpu.vreg_read_elem(11, 1, 4), 2);
+    }
+
+    #[test]
+    fn test_vector_narrowing_clip() {
+        let run = |raw: u32, vxrm: u64, values: [u64; 2]| -> ([u64; 2], bool) {
+            let mut cpu = vector_cpu(&[raw]);
+            enable_vector(&mut cpu);
+            cpu.csr_mut().vtype = 0; // e8 destination
+            cpu.csr_mut().vl = 2;
+            cpu.csr_mut().vcsr = vxrm << 1;
+            for (i, value) in values.iter().enumerate() {
+                cpu.vreg_write_elem(2, i as u64, 2, *value);
+            }
+            cpu.exec(1).unwrap();
+            (
+                [cpu.vreg_read_elem(11, 0, 1), cpu.vreg_read_elem(11, 1, 1)],
+                cpu.csr().vcsr & 1 != 0,
+            )
+        };
+        // vnclip.vi shift 0 saturates both directions and sets VXSAT.
+        let vnclip_vi0 = vector_alu_word(0x2F, 3, 1, 2, 0);
+        let (result, sat) = run(vnclip_vi0, 0, [0x1234, 0xEDCC]);
+        assert_eq!(result, [0x7F, 0x80]);
+        assert!(sat);
+        let (result, sat) = run(vnclip_vi0, 0, [0x0010, 0x00F0]);
+        assert_eq!(result, [0x10, 0x7F]);
+        assert!(sat);
+
+        // vnclip.vi shift 1: 255 rounds to 128 under RNU/RNE and saturates;
+        // RDN/ROD stay at 127 without setting VXSAT.
+        let vnclip_vi1 = vector_alu_word(0x2F, 3, 1, 2, 1);
+        for (vxrm, expect, expect_sat) in [
+            (0, [0x7F, 0x01], true),
+            (1, [0x7F, 0x00], true),
+            (2, [0x7F, 0x00], false),
+            (3, [0x7F, 0x01], false),
+        ] {
+            let (result, sat) = run(vnclip_vi1, vxrm, [0x00FF, 0x0001]);
+            assert_eq!(result, expect, "vxrm={vxrm}");
+            assert_eq!(sat, expect_sat, "vxrm={vxrm}");
+        }
+
+        // vnclipu.vi shift 1: 511 rounds to 256 under RNU and saturates.
+        let vnclipu_vi1 = vector_alu_word(0x2E, 3, 1, 2, 1);
+        for (vxrm, want) in [(0, [0xFF, 0x01]), (2, [0xFF, 0x01])] {
+            let (result, _) = run(vnclipu_vi1, vxrm, [0x01FF, 0x0002]);
+            assert_eq!(result, want, "vxrm={vxrm}");
+        }
+        let (_, sat) = run(vnclipu_vi1, 0, [0x01FF, 0x0002]);
+        assert!(sat);
+        let (_, sat) = run(vnclipu_vi1, 2, [0x01FF, 0x0002]);
+        assert!(!sat);
+        let (result, sat) = run(vnclipu_vi1, 0, [0x1234, 0x0000]);
+        assert_eq!(result, [0xFF, 0]);
+        assert!(sat);
+    }
+
+    #[test]
+    fn test_vector_narrowing_reserved_forms() {
+        // SEW=64 would read 128-bit sources; ELEN=64 forbids it.
+        let raw = vector_alu_word(0x2C, 3, 1, 2, 0);
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18; // e64
+        cpu.csr_mut().vl = 0;
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.csr().mcause, 2);
+        assert_eq!(cpu.csr().mtval, u64::from(raw));
+
+        // e32/m8 would need EMUL=16 for the narrow source group.
+        let mut cpu = vector_cpu(&[raw]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x13; // e32, m8
+        cpu.csr_mut().vl = 0;
         cpu.exec(1).unwrap();
         assert_eq!(cpu.csr().mcause, 2);
         assert_eq!(cpu.csr().mtval, u64::from(raw));
