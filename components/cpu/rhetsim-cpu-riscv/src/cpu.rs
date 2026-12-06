@@ -1874,6 +1874,14 @@ impl RiscvCpu {
                 let shamt = (raw >> 20) & 0x3F;
                 self.set_rd(rd, src1.rotate_right(shamt));
             }
+            // th.srriw: 32-bit rotate right, sign-extended (the XTheadBb
+            // alternate encoding of roriw). bit25 is part of its funct7 and
+            // must be clear; a set bit is not a valid instruction.
+            0b000101 if (raw >> 25) & 1 == 0 => {
+                let shamt = (raw >> 20) & 0x1F;
+                let value = (src1 as u32).rotate_right(shamt) as i32 as i64 as u64;
+                self.set_rd(rd, value);
+            }
             0b100010 => {
                 let shamt = (raw >> 20) & 0x3F;
                 self.set_rd(rd, (src1 >> shamt) & 1);
@@ -2599,9 +2607,12 @@ impl RiscvCpu {
             },
             // Integer division/remainder (vv/vx).
             0x20..=0x23 => matches!(funct3, 2 | 6),
-            // vmulhu/vmul/vmulhsu/vmulh (vv/vx); funct6 0x27 also holds
-            // vmvNr.v with funct3 3 and the N-1 selector in vs1.
-            0x24..=0x26 => matches!(funct3, 2 | 6),
+            // vmulhu/vmulhsu are OPMVV/OPMVX only. vsll shares funct6 0x25
+            // with vmul, and supports vv/vi/vx in addition to the multiply
+            // forms. funct6 0x27 also holds vmvNr.v with funct3 3 and the
+            // N-1 selector in vs1.
+            0x24 | 0x26 => matches!(funct3, 2 | 6),
+            0x25 => matches!(funct3, 0 | 2 | 3 | 4 | 6),
             0x27 => {
                 matches!(funct3, 2 | 6) || (funct3 == 3 && vm == 1 && matches!(rs1, 0 | 1 | 3 | 7))
             }
@@ -3860,6 +3871,13 @@ impl RiscvCpu {
             if !active {
                 continue;
             }
+            // Shift-immediate forms use a zero-extended 5-bit amount
+            // (zimm5), unlike the sign-extended simm5 of other VI ops.
+            let shift_b = if scalar_imm {
+                u64::from((raw >> 15) & 0x1F)
+            } else {
+                b
+            };
             let result = match funct6 {
                 0x00 => a.wrapping_add(b),
                 0x02 => a.wrapping_sub(b),
@@ -3895,9 +3913,9 @@ impl RiscvCpu {
                 0x09 => a & b,
                 0x0A => a | b,
                 0x0B => a ^ b,
-                0x25 => a.wrapping_shl((b & shamt_mask) as u32),
-                0x28 => (a & mask).wrapping_shr((b & shamt_mask) as u32),
-                0x29 => sext(a).wrapping_shr((b & shamt_mask) as u32) as u64,
+                0x25 => a.wrapping_shl((shift_b & shamt_mask) as u32),
+                0x28 => (a & mask).wrapping_shr((shift_b & shamt_mask) as u32),
+                0x29 => sext(a).wrapping_shr((shift_b & shamt_mask) as u32) as u64,
                 _ => {
                     self.illegal_insn();
                     return false;
@@ -6187,6 +6205,28 @@ mod tests {
     }
 
     #[test]
+    fn test_thead_srriw() {
+        let cpu = run_thead(
+            &[
+                0x800000B7,          // LUI x1, 0x80000
+                addi(1, 1, 1),       // x1 = 0x8000_0001
+                th_r(0x0A, 1, 1, 1), // th.srriw x1, x1, 1
+                0x12345137,          // LUI x2, 0x12345
+                addi(2, 2, 0x678),   // x2 = 0x1234_5678
+                th_r(0x0A, 2, 2, 8), // th.srriw x2, x2, 8
+                0x1503130B,          // the official rootfs th.srriw x6, x6, 16
+                0x00000073,          // ecall
+            ],
+            |cpu| {
+                cpu.regs[6] = 0x1234_5678;
+            },
+        );
+        assert_eq!(cpu.reg(1), 0xFFFF_FFFF_C000_0000);
+        assert_eq!(cpu.reg(2), 0x7812_3456);
+        assert_eq!(cpu.reg(6), 0x5678_1234);
+    }
+
+    #[test]
     fn test_thead_extract() {
         let cpu = run_thead(
             &[
@@ -7355,7 +7395,7 @@ mod tests {
         for raw in [
             vector_alu_word(0x02, 3, 1, 2, 3), // vsub.vi (does not exist)
             vector_alu_word(0x03, 0, 1, 2, 3), // vrsub.vv (does not exist)
-            vector_alu_word(0x25, 3, 1, 2, 3), // vmul.vi (does not exist)
+            vector_alu_word(0x24, 3, 1, 2, 3), // vmulhu.vi (does not exist)
             vector_alu_word(0x28, 2, 1, 2, 3), // vsrl with an OPMVV funct3
             vector_alu_word(0x17, 6, 1, 2, 3), // vmerge with an OPMVX funct3
             vector_alu_word(0x21, 3, 1, 3, 4), // vdiv.vi (does not exist)
@@ -9825,5 +9865,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_vector_shift_left_and_zimm5() {
+        // vsll.vv/vx/vi share funct6 0x25 with vmul.
+        let mut cpu = vector_cpu(&[vector_alu_word(0x25, 0, 1, 2, 3)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0; // e8, m1
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 1, *value);
+        }
+        for (i, value) in [1u64, 1, 2, 2].iter().enumerate() {
+            cpu.vreg_write_elem(3, i as u64, 1, *value);
+        }
+        cpu.exec(1).unwrap();
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| cpu.vreg_read_elem(11, i, 1)),
+            [2, 4, 12, 16]
+        );
+
+        let mut cpu = vector_cpu(&[vector_alu_word(0x25, 4, 1, 2, 1)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0;
+        cpu.csr_mut().vl = 4;
+        for (i, value) in [1u64, 2, 3, 4].iter().enumerate() {
+            cpu.vreg_write_elem(2, i as u64, 1, *value);
+        }
+        cpu.regs[1] = 3;
+        cpu.exec(1).unwrap();
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| cpu.vreg_read_elem(11, i, 1)),
+            [8, 16, 24, 32]
+        );
+
+        // Shift-immediate amounts are zimm5 (zero-extended); with SEW=64 a
+        // sign-extended 23 would shift by 55. This is the exact word the
+        // official rootfs executes.
+        let mut cpu = vector_cpu(&[0x968BB457]); // vsll.vi v8, v8, 23
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18; // e64, m1
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(8, 0, 8, 1);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(8, 0, 8), 1 << 23);
+
+        let mut cpu = vector_cpu(&[vector_alu_word(0x28, 3, 1, 2, 23)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18;
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, 1 << 40);
+        cpu.exec(1).unwrap();
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), 1 << 17);
+
+        let mut cpu = vector_cpu(&[vector_alu_word(0x29, 3, 1, 2, 23)]);
+        enable_vector(&mut cpu);
+        cpu.csr_mut().vtype = 0x18;
+        cpu.csr_mut().vl = 1;
+        cpu.vreg_write_elem(2, 0, 8, 0x8000_0000_0000_0000);
+        cpu.exec(1).unwrap();
+        let expected = ((0x8000_0000_0000_0000u64 as i64) >> 23) as u64;
+        assert_eq!(cpu.vreg_read_elem(11, 0, 8), expected);
     }
 }
