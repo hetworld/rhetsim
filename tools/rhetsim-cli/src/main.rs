@@ -2,6 +2,7 @@
 
 mod logging;
 mod mttcg;
+mod pipeline_report;
 mod quick;
 mod timeline;
 #[cfg(target_arch = "x86_64")]
@@ -175,6 +176,12 @@ fn print_usage() {
         "  --k230-ai2d-perf-report <dir>  Write the AI2D L1 performance report at the end of the boot"
     );
     eprintln!("  --k230-ai2d-perf-label <name>  Workload label for the K230 AI2D perf report");
+    eprintln!(
+        "  --k230-pipeline-perf-report <dir>  Write the AI2D+KPU pipeline performance report at the end of the boot"
+    );
+    eprintln!(
+        "  --k230-pipeline-perf-label <name>  Workload label for the K230 pipeline perf report"
+    );
     eprintln!("  --aux-uart <id>  UART unit used by --aux-uart-log (default: uart3)");
     eprintln!("  --uart-input <path>  Bytes fed to the console UART as guest input");
     eprintln!("  --aux-uart-input <path>  Bytes fed to the second UART as guest input");
@@ -1554,6 +1561,9 @@ pub(crate) fn boot_riscv_linux(
     let k230_ai2d_perf_report = parse_str_opt(args, "--k230-ai2d-perf-report");
     let k230_ai2d_perf_label =
         parse_str_opt(args, "--k230-ai2d-perf-label").unwrap_or_else(|| "k230-ai2d".to_string());
+    let k230_pipeline_perf_report = parse_str_opt(args, "--k230-pipeline-perf-report");
+    let k230_pipeline_perf_label = parse_str_opt(args, "--k230-pipeline-perf-label")
+        .unwrap_or_else(|| "k230-pipeline".to_string());
     if big_core_data.is_some() && num_harts < 2 {
         error!(target: "boot", "--big-core-firmware requires at least two harts");
         std::process::exit(1);
@@ -3206,6 +3216,44 @@ pub(crate) fn boot_riscv_linux(
                 None => error!(
                     target: "boot",
                     "--k230-ai2d-perf-report requires the performance AI2D model"
+                ),
+            }
+        }
+        if let Some(report_dir) = k230_pipeline_perf_report.as_deref() {
+            match (
+                kpu_unit.as_ref().and_then(|kpu| kpu.snapshot()),
+                ai2d_unit.as_ref().and_then(|ai2d| ai2d.snapshot()),
+            ) {
+                (Some(kpu), Some(ai2d)) => {
+                    let inputs = pipeline_report::Inputs {
+                        label: &k230_pipeline_perf_label,
+                        kpu_config: &kpu_config,
+                        ai2d_config: &ai2d_config,
+                        kpu: &kpu,
+                        ai2d: &ai2d,
+                    };
+                    match pipeline_report::write_report(Path::new(report_dir), &inputs) {
+                        Ok(summary) => info!(
+                            target: "boot",
+                            "k230-pipeline: model=performance ai2d_jobs={} kpu_jobs={} balanced_ns={} accurate_ns={} balanced_fps_milli={} accurate_fps_milli={}",
+                            summary.ai2d_jobs,
+                            summary.kpu_jobs,
+                            summary.balanced_ns,
+                            summary.accurate_ns,
+                            summary.balanced_fps_milli,
+                            summary.accurate_fps_milli
+                        ),
+                        Err(error) => error!(
+                            target: "boot",
+                            "failed to write the K230 pipeline perf report: {error}"
+                        ),
+                    }
+                }
+                (kpu, ai2d) => error!(
+                    target: "boot",
+                    "--k230-pipeline-perf-report requires both performance devices (kpu={}, ai2d={})",
+                    if kpu.is_some() { "performance" } else { "functional/missing" },
+                    if ai2d.is_some() { "performance" } else { "functional/missing" }
                 ),
             }
         }
