@@ -8,15 +8,20 @@
 //! `dts_isa`.
 
 use crate::dtb;
+use crate::expanded::{ExpandedManifest, ExpandedUnit, EXPANDED_SCHEMA_VERSION};
 use crate::expander::Expander;
 use crate::layers::ResolvedLayers;
 use crate::manifest::{BusDesc, Manifest, UnitDesc};
+use rhetsim_component::catalog::ComponentCatalog;
+use rhetsim_component::registry::DomainPath;
+use rhetsim_component::ExecutionBinding;
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::unit::UnitCaps;
 use rhetsim_riscv_isa::RiscvCpuType;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ValidationReport {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
@@ -70,6 +75,251 @@ impl Validator {
         let mut report = self.validate(&resolved.manifest)?;
         self.check_layer_consistency(resolved, &mut report);
         Ok(report)
+    }
+
+    /// Validate an expanded v2 manifest: domain tree, per-domain namespaces,
+    /// local references and cross-domain isolation.
+    pub fn validate_expanded(&self, manifest: &ExpandedManifest) -> OmniResult<ValidationReport> {
+        let mut report = ValidationReport::default();
+        if manifest.schema_version != EXPANDED_SCHEMA_VERSION {
+            report.errors.push(format!(
+                "expanded manifest schema_version must be {EXPANDED_SCHEMA_VERSION}, found {}",
+                manifest.schema_version
+            ));
+        }
+        if manifest.name.is_empty() {
+            report.errors.push("expanded manifest name is empty".into());
+        }
+
+        let plans = match manifest.domain_plan() {
+            Ok(plans) => plans,
+            Err(error) => {
+                report.errors.push(error.to_string());
+                return Ok(report);
+            }
+        };
+
+        let domain_ids: Vec<(DomainPath, HashSet<String>)> = plans
+            .iter()
+            .map(|plan| {
+                (
+                    plan.path.clone(),
+                    plan.domain
+                        .units
+                        .iter()
+                        .map(|unit| unit.id.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        for plan in &plans {
+            let path = &plan.path;
+            let mut local_units = HashSet::new();
+            for unit in &plan.domain.units {
+                if !local_units.insert(unit.id.clone()) {
+                    report.errors.push(format!(
+                        "domain '{}' has duplicate unit id '{}'",
+                        path.as_str(),
+                        unit.id
+                    ));
+                }
+            }
+            let mut local_buses = HashSet::new();
+            for bus in &plan.domain.buses {
+                if !local_buses.insert(bus.id().to_string()) {
+                    report.errors.push(format!(
+                        "domain '{}' has duplicate bus id '{}'",
+                        path.as_str(),
+                        bus.id()
+                    ));
+                }
+            }
+
+            for unit in &plan.domain.units {
+                for dependency in &unit.depends_on {
+                    if local_units.contains(dependency) {
+                        continue;
+                    }
+                    let other = cross_domain_match(dependency, path, &domain_ids);
+                    match other {
+                        Some(other) => report.errors.push(format!(
+                            "domain '{}': unit '{}' depends on '{dependency}' (matches a unit in domain '{}'); cross-domain references must go through a Boundary (not supported yet)",
+                            path.as_str(),
+                            unit.id,
+                            other.as_str()
+                        )),
+                        None => report.errors.push(format!(
+                            "domain '{}': unit '{}' depends on unknown unit '{dependency}'",
+                            path.as_str(),
+                            unit.id
+                        )),
+                    }
+                }
+            }
+
+            for bus in &plan.domain.buses {
+                let bus_id = bus.id().to_string();
+                visit_bus_refs(bus, |field, reference, signal| {
+                    let exists = if signal {
+                        reference_exists(reference, &local_units)
+                    } else {
+                        local_units.contains(reference)
+                    };
+                    if exists {
+                        return;
+                    }
+                    let other = cross_domain_match(reference, path, &domain_ids);
+                    match other {
+                        Some(other) => report.errors.push(format!(
+                            "domain '{}': bus '{bus_id}' references '{reference}' in {field} (matches a unit in domain '{}'); cross-domain references must go through a Boundary (not supported yet)",
+                            path.as_str(),
+                            other.as_str()
+                        )),
+                        None => report.errors.push(format!(
+                            "domain '{}': bus '{bus_id}' references unknown unit '{reference}' in {field}",
+                            path.as_str()
+                        )),
+                    }
+                });
+            }
+
+            self.check_expanded_addresses(
+                plan.domain.units.as_slice(),
+                path,
+                &plan.domain.buses,
+                &mut report,
+            );
+        }
+
+        Ok(report)
+    }
+
+    /// Catalog-dependent expanded checks: execution binding, Passive domains
+    /// and singleton policy. Unknown kinds remain warnings at realize time.
+    pub fn validate_expanded_with_catalog(
+        &self,
+        manifest: &ExpandedManifest,
+        catalog: &ComponentCatalog,
+    ) -> OmniResult<ValidationReport> {
+        let mut report = self.validate_expanded(manifest)?;
+        if !report.is_ok() {
+            return Ok(report);
+        }
+        let plans = match manifest.domain_plan() {
+            Ok(plans) => plans,
+            Err(error) => {
+                report.errors.push(error.to_string());
+                return Ok(report);
+            }
+        };
+
+        for plan in &plans {
+            let path = &plan.path;
+            let mut singletons: HashMap<&str, &str> = HashMap::new();
+            for unit in &plan.domain.units {
+                let Some(class) = catalog.get(&unit.kind) else {
+                    continue;
+                };
+                let resolved = ExecutionBinding::resolve(
+                    plan.execution,
+                    unit.execution,
+                    class.default_execution,
+                );
+                let qualified = path.qualify(&unit.id);
+                if plan.execution == ExecutionBinding::Passive
+                    && class.caps.contains(UnitCaps::EXECUTABLE)
+                {
+                    report.errors.push(format!(
+                        "domain '{}' is Passive but contains executable unit '{}'",
+                        path.as_str(),
+                        qualified
+                    ));
+                } else if resolved == ExecutionBinding::Passive
+                    && class.caps.contains(UnitCaps::EXECUTABLE)
+                {
+                    report.errors.push(format!(
+                        "unit '{}' is executable but its execution binding is Passive",
+                        qualified
+                    ));
+                }
+                if class.singleton {
+                    if let Some(previous) = singletons.insert(class.kind.as_str(), unit.id.as_str())
+                    {
+                        report.errors.push(format!(
+                            "singleton component '{}' is instantiated more than once in domain '{}' ('{}' and '{}')",
+                            class.kind,
+                            path.as_str(),
+                            previous,
+                            unit.id
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn check_expanded_addresses(
+        &self,
+        units: &[ExpandedUnit],
+        path: &DomainPath,
+        buses: &[BusDesc],
+        report: &mut ValidationReport,
+    ) {
+        let units: HashMap<&str, &ExpandedUnit> =
+            units.iter().map(|unit| (unit.id.as_str(), unit)).collect();
+        for bus in buses {
+            let BusDesc::Mem {
+                id,
+                overlap,
+                targets,
+                ..
+            } = bus
+            else {
+                continue;
+            };
+            if *overlap {
+                continue;
+            }
+            let mut ranges: Vec<(u64, u64, &str)> = Vec::new();
+            for target in targets {
+                let size = target.size.or_else(|| {
+                    units
+                        .get(target.unit.as_str())
+                        .and_then(|unit| expanded_unit_size(unit))
+                });
+                let Some(size) = size else {
+                    report.warnings.push(format!(
+                        "domain '{}': bus '{id}': address range for target '{}' is unknown; overlap not checked",
+                        path.as_str(),
+                        target.unit
+                    ));
+                    continue;
+                };
+                let Some(end) = target.base.checked_add(size) else {
+                    report.errors.push(format!(
+                        "domain '{}': bus '{id}': target '{}' address overflows u64",
+                        path.as_str(),
+                        target.unit
+                    ));
+                    continue;
+                };
+                ranges.push((target.base, end, target.unit.as_str()));
+            }
+            ranges.sort_by_key(|range| range.0);
+            for pair in ranges.windows(2) {
+                let (start_a, end_a, unit_a) = pair[0];
+                let (start_b, _, unit_b) = pair[1];
+                if end_a > start_b {
+                    report.errors.push(format!(
+                        "domain '{}': bus '{id}': targets '{unit_a}' [0x{start_a:x}..0x{end_a:x}) and '{unit_b}' [0x{start_b:x}..) overlap",
+                        path.as_str()
+                    ));
+                }
+            }
+        }
     }
 
     fn check_duplicates(
@@ -430,6 +680,107 @@ fn check_unit_references(
     }
     for child in &unit.sub_units {
         check_unit_references(child, ids, templates, report);
+    }
+}
+
+/// Visit every unit reference in a bus descriptor.
+///
+/// `signal` is true for fields that name a unit port/signal (IRQ, reset,
+/// power), where dotted suffixes such as `uart.tx` are allowed.
+fn visit_bus_refs(bus: &BusDesc, mut visit: impl FnMut(&str, &str, bool)) {
+    match bus {
+        BusDesc::Mem {
+            initiators,
+            targets,
+            ..
+        } => {
+            for initiator in initiators {
+                visit("initiator", initiator, false);
+            }
+            for target in targets {
+                visit("target unit", &target.unit, false);
+                for visible in target.visible_to.as_deref().unwrap_or_default() {
+                    visit("visible-to unit", visible, false);
+                }
+            }
+        }
+        BusDesc::Irq { connections, .. } => {
+            for connection in connections {
+                visit("from", &connection.from, true);
+                visit("to", &connection.to, true);
+            }
+        }
+        BusDesc::Data {
+            producers,
+            consumers,
+            ..
+        } => {
+            for producer in producers {
+                visit("producer", producer, false);
+            }
+            for consumer in consumers {
+                visit("consumer", consumer, false);
+            }
+        }
+        BusDesc::Sync { participants, .. } => {
+            for participant in participants {
+                visit("participant", participant, false);
+            }
+        }
+        BusDesc::Pcie {
+            root_complex,
+            endpoints,
+            ..
+        } => {
+            visit("root complex", root_complex, false);
+            for endpoint in endpoints {
+                visit("endpoint unit", &endpoint.unit, false);
+            }
+        }
+        BusDesc::Reset { connections, .. } => {
+            for connection in connections {
+                visit("from", &connection.from, true);
+                visit("to", &connection.to, true);
+            }
+        }
+        BusDesc::Power { connections, .. } => {
+            for connection in connections {
+                visit("controller", &connection.controller, true);
+                visit("target", &connection.target, true);
+            }
+        }
+        BusDesc::Interconnect { nodes, .. } => {
+            for node in nodes {
+                visit("node", node, false);
+            }
+        }
+    }
+}
+
+fn cross_domain_match<'a>(
+    reference: &str,
+    local: &DomainPath,
+    domains: &'a [(DomainPath, HashSet<String>)],
+) -> Option<&'a DomainPath> {
+    domains
+        .iter()
+        .find(|(path, ids)| path != local && reference_exists(reference, ids))
+        .map(|(path, _)| path)
+}
+
+fn expanded_unit_size(unit: &ExpandedUnit) -> Option<u64> {
+    match unit.kind.as_str() {
+        "rhetsim-mem-dram" | "rhetsim-mem-sram" | "rhetsim-mem-gddr" => {
+            if let Some(size) = unit.config.get("size").and_then(|value| value.as_u64()) {
+                Some(size)
+            } else {
+                unit.config
+                    .get("size_mb")
+                    .and_then(|value| value.as_u64())
+                    .and_then(|mb| mb.checked_mul(1024 * 1024))
+            }
+        }
+        _ => None,
     }
 }
 

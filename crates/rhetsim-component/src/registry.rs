@@ -29,6 +29,16 @@ impl DomainPath {
         self.0 == "root"
     }
 
+    /// Child domain path. Root children live directly under the platform
+    /// namespace (no `root.` prefix); nested children append a segment.
+    pub fn child(&self, segment: &str) -> Self {
+        if self.is_root() {
+            Self(segment.to_string())
+        } else {
+            Self(format!("{}.{}", self.0, segment))
+        }
+    }
+
     /// Qualify a domain-local unit id; root domains keep the original id.
     pub fn qualify(&self, local: &str) -> UnitId {
         if self.is_root() {
@@ -105,5 +115,26 @@ impl ScopedUnitRegistry {
     /// All ids in deterministic order.
     pub fn all_ids(&self) -> Vec<UnitId> {
         self.inner.all_ids()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_path_skips_root_segment() {
+        let root = DomainPath::root();
+        let dpu = root.child("dpu0");
+        assert_eq!(dpu.as_str(), "dpu0");
+        assert!(!dpu.is_root());
+        assert_eq!(dpu.qualify("uart0").as_str(), "dpu0.uart0");
+    }
+
+    #[test]
+    fn nested_child_path_concatenates_segments() {
+        let sub = DomainPath::root().child("dpu0").child("soc0");
+        assert_eq!(sub.as_str(), "dpu0.soc0");
+        assert_eq!(sub.qualify("uart0").as_str(), "dpu0.soc0.uart0");
     }
 }

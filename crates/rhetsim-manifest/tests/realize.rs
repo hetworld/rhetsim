@@ -690,3 +690,70 @@ fidelity = "balanced"
         Some(FidelityLevel::Loose)
     );
 }
+
+#[test]
+fn author_realize_matches_expanded_realize_for_single_root() {
+    let manifest = load_from_str(
+        r#"
+name = "equivalent"
+
+[[units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+
+[[buses]]
+kind = "irq"
+id = "irq0"
+
+[[buses.connections]]
+from = "uart0"
+to = "uart0"
+irq = 10
+"#,
+    )
+    .expect("manifest");
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(rhetsim_io_uart::uart_class().expect("UART class"))
+        .expect("catalog insert");
+    let realizer = Realizer::with_catalog(Arc::new(catalog));
+
+    let from_author = realizer.realize(&manifest).expect("author realize");
+    let expanded = rhetsim_manifest::Expander::new()
+        .expand(&manifest)
+        .expect("expand");
+    let from_expanded = realizer
+        .realize_expanded(&expanded, std::path::Path::new(""))
+        .expect("expanded realize");
+
+    let ids = |platform: &rhetsim_manifest::Platform| {
+        platform
+            .all_units()
+            .into_iter()
+            .map(|unit| unit.lock().expect("unit lock").id().clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&from_author), ids(&from_expanded));
+    assert_eq!(from_author.domains.len(), 1);
+    assert_eq!(from_expanded.domains.len(), 1);
+    assert_eq!(from_author.root().components.len(), 1);
+    assert_eq!(
+        from_author.root().components[0].id,
+        from_expanded.root().components[0].id
+    );
+    assert_eq!(from_author.fidelity, from_expanded.fidelity);
+    assert_eq!(
+        from_author
+            .root()
+            .buses
+            .irq_buses
+            .keys()
+            .collect::<Vec<_>>(),
+        from_expanded
+            .root()
+            .buses
+            .irq_buses
+            .keys()
+            .collect::<Vec<_>>()
+    );
+}

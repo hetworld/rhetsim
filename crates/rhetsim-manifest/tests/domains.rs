@@ -1,12 +1,15 @@
 //! A1 domain-scoped registry, execution metadata and singleton conformance.
 
 use rhetsim_component::{
-    ComponentCatalog, ComponentCategory, ComponentClass, ExecutionBinding, ExecutionScopeKind,
+    ComponentCatalog, ComponentCategory, ComponentClass, DomainPath, ExecutionBinding,
+    ExecutionScopeKind,
 };
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::TimingKind;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
-use rhetsim_manifest::{DomainDesc, ExpandedManifest, ExpandedUnit, Realizer};
+use rhetsim_manifest::{
+    load_document_from_str, DomainDesc, ExpandedManifest, ExpandedUnit, ManifestDocument, Realizer,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -277,4 +280,154 @@ fn execution_resolution_prefers_unit_then_class() {
         ExecutionBinding::Local(ExecutionScopeKind::HostDriven)
     );
     assert_eq!(components[1].execution.binding, ExecutionBinding::Passive);
+}
+
+#[test]
+fn two_domain_manifest_realizes_from_toml() {
+    let text = r#"
+schema_version = 2
+name = "two-domain"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+"#;
+    let loaded = load_document_from_str(text).expect("v2 document");
+    let ManifestDocument::Expanded(expanded) = loaded.document else {
+        panic!("expected expanded document");
+    };
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(rhetsim_io_uart::uart_class().expect("UART class"))
+        .expect("insert UART");
+    let realizer = Realizer::with_catalog(Arc::new(catalog));
+    let platform = realizer
+        .realize_expanded(&expanded, Path::new(""))
+        .expect("realize");
+
+    assert_eq!(platform.domains.len(), 2);
+    assert!(platform.unit(&UnitId::new("uart0")).is_some());
+    assert!(platform.unit(&UnitId::new("dpu0.uart0")).is_some());
+    let dpu = platform
+        .domain(&DomainPath::new("dpu0"))
+        .expect("dpu0 runtime");
+    assert_eq!(dpu.parent.as_ref().map(|path| path.as_str()), Some("root"));
+    assert_eq!(platform.children_of(&DomainPath::root()).count(), 1);
+}
+
+#[test]
+fn nested_domains_get_paths_and_inherited_execution() {
+    let text = r#"
+schema_version = 2
+name = "nested"
+
+[[domains]]
+id = "root"
+execution = { local = "host_driven" }
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+
+[[domains]]
+id = "sub0"
+parent = "dpu0"
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+"#;
+    let loaded = load_document_from_str(text).expect("v2 document");
+    let ManifestDocument::Expanded(expanded) = loaded.document else {
+        panic!("expected expanded document");
+    };
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(rhetsim_io_uart::uart_class().expect("UART class"))
+        .expect("insert UART");
+    let realizer = Realizer::with_catalog(Arc::new(catalog));
+    let platform = realizer
+        .realize_expanded(&expanded, Path::new(""))
+        .expect("realize");
+
+    let paths: Vec<&str> = platform
+        .domains
+        .iter()
+        .map(|domain| domain.path.as_str())
+        .collect();
+    assert_eq!(paths, ["root", "dpu0", "dpu0.sub0"]);
+    let sub = platform
+        .domain(&DomainPath::new("dpu0.sub0"))
+        .expect("nested domain");
+    assert_eq!(sub.parent.as_ref().map(|path| path.as_str()), Some("dpu0"));
+    let component = sub
+        .components
+        .iter()
+        .find(|component| component.id.as_str() == "dpu0.sub0.uart0")
+        .expect("nested UART component");
+    assert_eq!(
+        component.execution.binding,
+        ExecutionBinding::Local(ExecutionScopeKind::HostDriven)
+    );
+}
+
+#[test]
+fn declaration_order_is_canonicalized_parent_first() {
+    let manifest = expanded(vec![
+        domain("sub0", Some("dpu0"), ExecutionBinding::Inherit, Vec::new()),
+        domain("dpu0", Some("root"), ExecutionBinding::Inherit, Vec::new()),
+        root(Vec::new(), ExecutionBinding::Inherit),
+    ]);
+    let realizer = Realizer::with_catalog(Arc::new(ComponentCatalog::new()));
+    let platform = realizer
+        .realize_expanded(&manifest, Path::new(""))
+        .expect("realize");
+    let paths: Vec<&str> = platform
+        .domains
+        .iter()
+        .map(|domain| domain.path.as_str())
+        .collect();
+    assert_eq!(paths, ["root", "dpu0", "dpu0.sub0"]);
+}
+
+#[test]
+fn singleton_is_per_domain() {
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(dummy_class(
+            "test-single",
+            UnitCaps::ADDRESSABLE,
+            true,
+            ExecutionBinding::Inherit,
+        ))
+        .expect("insert class");
+    let realizer = Realizer::with_catalog(Arc::new(catalog));
+    let manifest = expanded(vec![
+        root(
+            vec![expanded_unit("one", "test-single", None)],
+            ExecutionBinding::Inherit,
+        ),
+        domain(
+            "dpu0",
+            Some("root"),
+            ExecutionBinding::Inherit,
+            vec![expanded_unit("one", "test-single", None)],
+        ),
+    ]);
+    let platform = realizer
+        .realize_expanded(&manifest, Path::new(""))
+        .expect("realize");
+    assert_eq!(platform.domains.len(), 2);
+    assert_eq!(platform.root().components.len(), 1);
 }

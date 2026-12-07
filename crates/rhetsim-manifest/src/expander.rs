@@ -57,7 +57,7 @@ impl Expander {
             .collect::<OmniResult<Vec<_>>>()?;
 
         Ok(ExpandedManifest {
-            schema_version: 2,
+            schema_version: crate::expanded::EXPANDED_SCHEMA_VERSION,
             name: manifest.name.clone(),
             boot: manifest.boot.clone(),
             domains: vec![DomainDesc {

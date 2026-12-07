@@ -40,3 +40,88 @@ pub enum ExecutionScopeKind {
     /// Local work clock; best-effort in v1.
     FreeRunning,
 }
+
+impl ExecutionScopeKind {
+    /// Stable name used by CLI listings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Deterministic => "deterministic",
+            Self::HostDriven => "host_driven",
+            Self::FreeRunning => "free_running",
+        }
+    }
+}
+
+impl ExecutionBinding {
+    /// Resolve `Inherit` against the effective parent binding.
+    pub fn inherit_from(self, parent: Self) -> Self {
+        match self {
+            Self::Inherit => parent,
+            binding => binding,
+        }
+    }
+
+    /// Resolve a unit binding: explicit unit value, then class default, then
+    /// the domain's effective binding.
+    pub fn resolve(domain: Self, unit: Option<Self>, class: Self) -> Self {
+        match unit {
+            Some(binding) => binding.inherit_from(domain),
+            None if class != Self::Inherit => class.inherit_from(domain),
+            None => domain,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherit_resolves_to_parent() {
+        let local = ExecutionBinding::Local(ExecutionScopeKind::HostDriven);
+        assert_eq!(ExecutionBinding::Inherit.inherit_from(local), local);
+        assert_eq!(local.inherit_from(ExecutionBinding::Passive), local);
+        assert_eq!(
+            ExecutionBinding::Passive.inherit_from(local),
+            ExecutionBinding::Passive
+        );
+    }
+
+    #[test]
+    fn resolve_prefers_unit_then_class() {
+        let domain = ExecutionBinding::Local(ExecutionScopeKind::Deterministic);
+        let class = ExecutionBinding::Local(ExecutionScopeKind::HostDriven);
+        assert_eq!(
+            ExecutionBinding::resolve(domain, Some(ExecutionBinding::Passive), class),
+            ExecutionBinding::Passive
+        );
+        assert_eq!(
+            ExecutionBinding::resolve(domain, None, class),
+            ExecutionBinding::Local(ExecutionScopeKind::HostDriven)
+        );
+        assert_eq!(
+            ExecutionBinding::resolve(domain, None, ExecutionBinding::Inherit),
+            domain
+        );
+    }
+
+    #[test]
+    fn explicit_unit_inherit_uses_domain_binding() {
+        let domain = ExecutionBinding::Local(ExecutionScopeKind::FreeRunning);
+        assert_eq!(
+            ExecutionBinding::resolve(
+                domain,
+                Some(ExecutionBinding::Inherit),
+                ExecutionBinding::Inherit
+            ),
+            domain
+        );
+    }
+
+    #[test]
+    fn scope_kind_names_match_manifest_spelling() {
+        assert_eq!(ExecutionScopeKind::Deterministic.name(), "deterministic");
+        assert_eq!(ExecutionScopeKind::HostDriven.name(), "host_driven");
+        assert_eq!(ExecutionScopeKind::FreeRunning.name(), "free_running");
+    }
+}

@@ -92,12 +92,17 @@ help_section = "Manifest options"
 
 [[option]]
 name = "--print-expanded"
-help = "Print the expanded v2 manifest (root Domain) and exit"
+help = "Print the canonical expanded v2 manifest and exit"
+help_section = "Manifest options"
+
+[[option]]
+name = "--list-domains"
+help = "List the expanded domain tree (id, parent, execution, unit/bus counts) and exit"
 help_section = "Manifest options"
 
 [[option]]
 name = "--flatten"
-help = "Print the resolved flat manifest and exit"
+help = "Print the resolved flat manifest (single-domain only) and exit"
 help_section = "Manifest options"
 
 [[option]]

@@ -1,0 +1,185 @@
+//! F1.1 — CLI domain document handling.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rhetsim-cli-domains-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn fixture(name: &str, contents: &str) -> PathBuf {
+    let path = temp_dir().join(format!("{name}.toml"));
+    std::fs::write(&path, contents).expect("write fixture");
+    path
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+        .args(args)
+        .output()
+        .expect("run rhetsim-cli")
+}
+
+const TWO_DOMAINS: &str = r#"
+schema_version = 2
+name = "two-domains"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = { local = "host_driven" }
+
+[[domains]]
+id = "dpu1"
+parent = "root"
+execution = "passive"
+"#;
+
+const UNORDERED: &str = r#"
+schema_version = 2
+name = "unordered"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+
+[[domains]]
+id = "root"
+"#;
+
+const SINGLE_ROOT: &str = r#"
+schema_version = 2
+name = "single-root"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+"#;
+
+const MULTI_BOOT: &str = r#"
+schema_version = 2
+name = "multi-boot"
+
+[boot]
+firmware = "missing.bin"
+
+[[domains]]
+id = "root"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+"#;
+
+#[test]
+fn list_domains_prints_v2_tree() {
+    let path = fixture("two-domains", TWO_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--list-domains"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Domains (3) for 'two-domains'"), "{stdout}");
+    assert!(stdout.contains("root  parent=-"), "{stdout}");
+    assert!(
+        stdout.contains("dpu0  parent=root  execution=local(host_driven)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("dpu1  parent=root  execution=passive"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn list_domains_expands_author_machine() {
+    let machine = repo_root().join("platforms/reference/embedded/riscv-virt/machine.toml");
+    let output = run(&[machine.to_str().expect("machine"), "--list-domains"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Domains (1) for 'riscv-virt'"), "{stdout}");
+    assert!(stdout.contains("root  parent=-"), "{stdout}");
+}
+
+#[test]
+fn print_expanded_canonicalizes_v2_order() {
+    let path = fixture("unordered", UNORDERED);
+    let output = run(&[path.to_str().expect("path"), "--print-expanded"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = stdout.find("id = \"root\"").expect("root domain");
+    let child = stdout.find("id = \"dpu0\"").expect("child domain");
+    assert!(root < child, "root must print before child:\n{stdout}");
+}
+
+#[test]
+fn flatten_rejects_multi_domain_v2() {
+    let path = fixture("two-domains", TWO_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--flatten"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("single-domain"), "{stderr}");
+}
+
+#[test]
+fn flatten_single_domain_v2() {
+    let path = fixture("single-root", SINGLE_ROOT);
+    let output = run(&[path.to_str().expect("path"), "--flatten"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("name = \"single-root\""), "{stdout}");
+    assert!(!stdout.contains("[[domains]]"), "{stdout}");
+}
+
+#[test]
+fn multi_domain_boot_reports_deferred() {
+    let path = fixture("multi-boot", MULTI_BOOT);
+    let output = run(&[path.to_str().expect("path"), "--batch"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("multi-domain boot is not supported"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn list_domains_rejects_conflicting_output_flags() {
+    let path = fixture("two-domains", TWO_DOMAINS);
+    let output = run(&[
+        path.to_str().expect("path"),
+        "--list-domains",
+        "--print-expanded",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+}

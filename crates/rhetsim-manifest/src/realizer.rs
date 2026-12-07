@@ -7,7 +7,7 @@
 //! component dependencies.
 
 use crate::compat::catalog_from_registry;
-use crate::expanded::{DomainDesc, ExpandedManifest, ExpandedUnit};
+use crate::expanded::{DomainPlan, ExpandedManifest, ExpandedUnit};
 use crate::expander::Expander;
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, PcieEndpointDesc, UnitDesc};
 use crate::validator::Validator;
@@ -278,6 +278,8 @@ impl Default for BusSet {
 pub struct DomainRuntime {
     /// Domain path.
     pub path: DomainPath,
+    /// Parent domain path; `None` for the root domain.
+    pub parent: Option<DomainPath>,
     /// Domain-scoped unit registry.
     pub units: ScopedUnitRegistry,
     /// Domain-local buses.
@@ -297,7 +299,10 @@ pub struct Platform {
     pub name: String,
     pub domains: Vec<DomainRuntime>,
     pub boot: BootDesc,
+    /// Flat author input, or the root-domain projection of a v2 document.
     pub manifest: Manifest,
+    /// Full expanded document, including child domains.
+    pub expanded: ExpandedManifest,
     /// Unit id -> resolved model fidelity.
     pub fidelity: BTreeMap<String, FidelityLevel>,
     /// Unit id -> raw requested fidelity (preset or level; None = default).
@@ -321,6 +326,26 @@ impl Platform {
             .iter_mut()
             .find(|domain| domain.path.is_root())
             .expect("platform has no root domain")
+    }
+
+    /// Find a domain by path.
+    pub fn domain(&self, path: &DomainPath) -> Option<&DomainRuntime> {
+        self.domains.iter().find(|domain| &domain.path == path)
+    }
+
+    /// Find a domain by path, mutably.
+    pub fn domain_mut(&mut self, path: &DomainPath) -> Option<&mut DomainRuntime> {
+        self.domains.iter_mut().find(|domain| &domain.path == path)
+    }
+
+    /// Direct children of a domain, in canonical domain order.
+    pub fn children_of<'a>(
+        &'a self,
+        path: &'a DomainPath,
+    ) -> impl Iterator<Item = &'a DomainRuntime> + 'a {
+        self.domains
+            .iter()
+            .filter(move |domain| domain.parent.as_ref() == Some(path))
     }
 
     /// Root unit registry (compatibility accessor).
@@ -447,31 +472,89 @@ impl Realizer {
             ));
         }
 
-        let expander = Expander::new();
-        let expanded = expander.expand(manifest)?;
-        if expanded.domains.len() != 1 {
-            return Err(rhetsim_core::error::OmniError::NotSupported(
-                "multi-domain manifests are not realized in A1",
+        let expanded = Expander::new().expand(manifest)?;
+        self.realize_expanded_domains(&expanded, manifest_dir, Some(manifest))
+    }
+
+    fn realize_expanded_domains(
+        &self,
+        expanded: &ExpandedManifest,
+        manifest_dir: &Path,
+        author: Option<&Manifest>,
+    ) -> OmniResult<Platform> {
+        let validator = Validator::new();
+        let report = validator.validate_expanded_with_catalog(expanded, &self.catalog)?;
+        if !report.is_ok() {
+            return Err(rhetsim_core::error::OmniError::RealizeFailed(
+                report.errors.join("; "),
             ));
         }
-        let root = expanded.domains.first().ok_or_else(|| {
-            rhetsim_core::error::OmniError::RealizeFailed(
-                "expanded manifest has no root domain".to_string(),
-            )
-        })?;
-        let domain = DomainPath::root();
+        let plans = expanded.domain_plan()?;
+        let mut fidelity = BTreeMap::new();
+        let mut requested_fidelity = BTreeMap::new();
         let mut warnings = Vec::new();
+        let mut domains = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            domains.push(self.realize_domain(
+                plan,
+                manifest_dir,
+                &mut fidelity,
+                &mut requested_fidelity,
+                &mut warnings,
+            )?);
+        }
+
+        let manifest = match author {
+            Some(manifest) => manifest.clone(),
+            None => expanded.root_manifest().ok_or_else(|| {
+                rhetsim_core::error::OmniError::RealizeFailed(
+                    "expanded manifest has no root domain".to_string(),
+                )
+            })?,
+        };
+        Ok(Platform {
+            name: expanded.name.clone(),
+            domains,
+            boot: expanded.boot.clone(),
+            manifest,
+            expanded: expanded.clone(),
+            fidelity,
+            requested_fidelity,
+            warnings,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn realize_domain(
+        &self,
+        plan: &DomainPlan<'_>,
+        manifest_dir: &Path,
+        fidelity: &mut BTreeMap<String, FidelityLevel>,
+        requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
+        warnings: &mut Vec<String>,
+    ) -> OmniResult<DomainRuntime> {
+        let domain = plan.domain;
+        let path = &plan.path;
+        let buses_desc = domain
+            .buses
+            .iter()
+            .map(|bus| qualify_bus(bus, path))
+            .collect::<Vec<_>>();
 
         // Resolve the requested fidelity for every declared unit. Unknown kinds
         // are reported by the assembly phase below.
-        let mut fidelity = BTreeMap::new();
-        let mut requested_fidelity = BTreeMap::new();
-        for desc in &root.units {
-            requested_fidelity.insert(desc.id.clone(), desc.fidelity);
+        for desc in &domain.units {
+            let id = path.qualify(&desc.id);
+            requested_fidelity.insert(id.to_string(), desc.fidelity);
             if let Some(class) = self.class(&desc.kind) {
                 fidelity.insert(
-                    desc.id.clone(),
-                    resolve_fidelity(&desc.id, &desc.kind, desc.fidelity, &class.fidelities)?,
+                    id.to_string(),
+                    resolve_fidelity(
+                        &id.to_string(),
+                        &desc.kind,
+                        desc.fidelity,
+                        &class.fidelities,
+                    )?,
                 );
             }
         }
@@ -479,45 +562,44 @@ impl Realizer {
         // 1. 内存目标。
         let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
         let mut host_memory: BTreeMap<String, Arc<dyn HostMemory>> = BTreeMap::new();
-        for desc in &root.units {
+        for desc in &domain.units {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
             };
             let ComponentFactory::Memory(factory) = &class.factory else {
                 continue;
             };
-            let id = UnitId::new(desc.id.clone());
+            let id = path.qualify(&desc.id);
             let ctx = ComponentBuildCtx {
                 id: &id,
-                domain: &domain,
+                domain: path,
                 kind: &desc.kind,
                 config: &desc.config,
                 backend: desc.backend,
                 timing: desc.timing,
-                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
+                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus: None,
             };
             let built = factory(&ctx)?;
             if let Some(host) = built.host.clone() {
-                host_memory.insert(desc.id.clone(), host);
+                host_memory.insert(id.to_string(), host);
             }
-            mem_targets.insert(desc.id.clone(), built.target);
+            mem_targets.insert(id.to_string(), built.target);
         }
 
         // 2. 非可执行（addressable）单元。它们不依赖 MemBus，先建出来，
         //    以便把 MemTarget 句柄映射进总线。
         let mut unit_reg = UnitRegistry::new();
-        for desc in &root.units {
+        for desc in &domain.units {
+            let id = path.qualify(&desc.id);
             let Some(class) = self.class(&desc.kind) else {
                 // Endpoint-only components are not executable units.
-                if self.registry.pcie_endpoint(&desc.kind).is_none()
-                    && self.registry.pcie_root_complex(&desc.kind).is_none()
-                {
-                    warnings.push(format!(
-                        "unknown unit kind '{}' for '{}'",
-                        desc.kind, desc.id
-                    ));
+                let pcie_sidecar = path.is_root()
+                    && (self.registry.pcie_endpoint(&desc.kind).is_some()
+                        || self.registry.pcie_root_complex(&desc.kind).is_some());
+                if !pcie_sidecar {
+                    warnings.push(format!("unknown unit kind '{}' for '{}'", desc.kind, id));
                 }
                 continue;
             };
@@ -527,15 +609,14 @@ impl Realizer {
             if class.caps.contains(UnitCaps::EXECUTABLE) {
                 continue;
             }
-            let id = UnitId::new(desc.id.clone());
             let ctx = ComponentBuildCtx {
                 id: &id,
-                domain: &domain,
+                domain: path,
                 kind: &desc.kind,
                 config: &desc.config,
                 backend: desc.backend,
                 timing: desc.timing,
-                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
+                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus: None,
             };
@@ -545,7 +626,7 @@ impl Realizer {
 
         // 3. Mem 总线：内存目标和 addressable 单元句柄。
         let mut buses = BusSet::new();
-        for bus_desc in &root.buses {
+        for bus_desc in &buses_desc {
             if let BusDesc::Mem { id, targets, .. } = bus_desc {
                 let mut bus = MemBus::new(id.clone());
                 for target_desc in targets {
@@ -582,7 +663,7 @@ impl Realizer {
 
         // 4. 其余总线。IRQ 总线在单元创建后接线；PCIe 端点通过注册表挂载。
         let mut irq_router = IrqRouter::new();
-        for bus_desc in &root.buses {
+        for bus_desc in &buses_desc {
             match bus_desc {
                 BusDesc::Mem { .. } => {}
                 // IRQ buses are wired after the units exist (sinks/sources).
@@ -626,39 +707,41 @@ impl Realizer {
                     endpoints,
                 } => {
                     let mut bus = PcieBus::new(id.clone());
-                    let rc_unit = root
-                        .units
-                        .iter()
-                        .find(|unit| unit.id.as_str() == root_complex.as_str());
-                    match rc_unit.and_then(|unit| {
-                        let desc = expanded_to_unit_desc(unit);
-                        self.registry
-                            .pcie_root_complex(&unit.kind)
-                            .map(|provider| (desc, provider))
-                    }) {
-                        Some((desc, provider)) => {
-                            bus.root_complex = Some((provider.factory)(&desc)?);
-                        }
-                        None => warnings.push(format!(
-                            "pcie bus '{id}': no root complex provider for '{root_complex}'"
-                        )),
-                    }
-                    for endpoint in endpoints {
-                        let unit = root.units.iter().find(|unit| unit.id == endpoint.unit);
-                        match unit.and_then(|unit| {
-                            let desc = expanded_to_unit_desc(unit);
+                    if path.is_root() {
+                        let rc_unit = domain
+                            .units
+                            .iter()
+                            .find(|unit| unit.id.as_str() == root_complex.as_str());
+                        match rc_unit.and_then(|unit| {
+                            let desc = unit.to_unit_desc();
                             self.registry
-                                .pcie_endpoint(&unit.kind)
+                                .pcie_root_complex(&unit.kind)
                                 .map(|provider| (desc, provider))
                         }) {
                             Some((desc, provider)) => {
-                                let ep = (provider.factory)(&desc, endpoint)?;
-                                bus.add_endpoint(ep);
+                                bus.root_complex = Some((provider.factory)(&desc)?);
                             }
                             None => warnings.push(format!(
-                                "pcie bus '{id}': no endpoint provider for '{}'",
-                                endpoint.unit
+                                "pcie bus '{id}': no root complex provider for '{root_complex}'"
                             )),
+                        }
+                        for endpoint in endpoints {
+                            let unit = domain.units.iter().find(|unit| unit.id == endpoint.unit);
+                            match unit.and_then(|unit| {
+                                let desc = unit.to_unit_desc();
+                                self.registry
+                                    .pcie_endpoint(&unit.kind)
+                                    .map(|provider| (desc, provider))
+                            }) {
+                                Some((desc, provider)) => {
+                                    let ep = (provider.factory)(&desc, endpoint)?;
+                                    bus.add_endpoint(ep);
+                                }
+                                None => warnings.push(format!(
+                                    "pcie bus '{id}': no endpoint provider for '{}'",
+                                    endpoint.unit
+                                )),
+                            }
                         }
                     }
                     buses.pcie_buses.insert(id.clone(), bus);
@@ -667,319 +750,6 @@ impl Realizer {
         }
 
         // 5. 可执行单元（需要 MemBus 注入）。
-        for desc in &root.units {
-            let Some(class) = self.class(&desc.kind) else {
-                continue;
-            };
-            let ComponentFactory::Unit(factory) = &class.factory else {
-                continue;
-            };
-            if !class.caps.contains(UnitCaps::EXECUTABLE) {
-                continue;
-            }
-            let mem_bus = find_bus_for_initiator(&desc.id, &buses.mem_buses, &root.buses);
-            let id = UnitId::new(desc.id.clone());
-            let ctx = ComponentBuildCtx {
-                id: &id,
-                domain: &domain,
-                kind: &desc.kind,
-                config: &desc.config,
-                backend: desc.backend,
-                timing: desc.timing,
-                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
-                manifest_dir,
-                mem_bus,
-            };
-            let unit = factory(&ctx)?;
-            unit_reg.register(unit);
-        }
-
-        // 6. IRQ 接线（需要单元存在后取得 sink/source）。
-        wire_irq_buses(
-            &root.buses,
-            &unit_reg,
-            &mut buses,
-            &mut irq_router,
-            &mut warnings,
-        );
-
-        // 7. 让根域的每个单元完成 realize。
-        let ids = unit_reg.all_ids();
-        for id in ids {
-            if let Some(unit) = unit_reg.get(&id) {
-                let mem_bus = find_bus_for_initiator(id.as_str(), &buses.mem_buses, &root.buses);
-                let mut guard = unit.lock().map_err(|_| {
-                    rhetsim_core::error::OmniError::RealizeFailed(format!(
-                        "unit registry mutex poisoned while realizing '{id}'"
-                    ))
-                })?;
-                let mut ctx = RealizeCtx {
-                    mem_space: None,
-                    mem_bus,
-                    irq_router: &mut irq_router,
-                    registry: &unit_reg,
-                };
-                guard.realize(&mut ctx)?;
-            }
-        }
-
-        let components = collect_components(
-            &root.units,
-            &root.execution,
-            &self.catalog,
-            &DomainPath::root(),
-        )?;
-        let domain_execution = resolve_domain_execution(root.execution);
-        let root_domain = DomainRuntime {
-            path: DomainPath::root(),
-            units: ScopedUnitRegistry::from_registry(DomainPath::root(), unit_reg),
-            buses,
-            host_memory,
-            irq_router,
-            execution: domain_execution,
-            components,
-        };
-        let platform = Platform {
-            name: manifest.name.clone(),
-            domains: vec![root_domain],
-            boot: manifest.boot.clone(),
-            manifest: manifest.clone(),
-            fidelity,
-            requested_fidelity,
-            warnings,
-        };
-
-        Ok(platform)
-    }
-
-    /// Realize a manually built expanded manifest, including child domains.
-    ///
-    /// A1 keeps the boot path root-only; this entry point exists for domain
-    /// conformance tests and the future multi-domain boot (A2).
-    pub fn realize_expanded(
-        &self,
-        expanded: &ExpandedManifest,
-        manifest_dir: &Path,
-    ) -> OmniResult<Platform> {
-        let root = expanded
-            .domains
-            .iter()
-            .find(|domain| domain.id == "root")
-            .ok_or_else(|| {
-                rhetsim_core::error::OmniError::RealizeFailed(
-                    "expanded manifest has no root domain".to_string(),
-                )
-            })?;
-        let root_manifest = Manifest {
-            name: expanded.name.clone(),
-            templates: Vec::new(),
-            units: root.units.iter().map(expanded_to_unit_desc).collect(),
-            buses: root.buses.clone(),
-            boot: expanded.boot.clone(),
-        };
-        let mut platform = self.realize_with_dir(&root_manifest, manifest_dir)?;
-        let root_components = collect_components(
-            &root.units,
-            &root.execution,
-            &self.catalog,
-            &DomainPath::root(),
-        )?;
-        let root_runtime = platform.root_mut();
-        root_runtime.components = root_components;
-        root_runtime.execution = resolve_domain_execution(root.execution);
-        for domain in expanded.domains.iter().filter(|domain| domain.id != "root") {
-            let binding = if domain.execution == ExecutionBinding::Inherit {
-                root.execution
-            } else {
-                domain.execution
-            };
-            let runtime = self.realize_child_domain(
-                domain,
-                binding,
-                manifest_dir,
-                &mut platform.fidelity,
-                &mut platform.requested_fidelity,
-                &mut platform.warnings,
-            )?;
-            platform.domains.push(runtime);
-        }
-        Ok(platform)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn realize_child_domain(
-        &self,
-        domain: &DomainDesc,
-        binding: ExecutionBinding,
-        manifest_dir: &Path,
-        fidelity: &mut BTreeMap<String, FidelityLevel>,
-        requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
-        warnings: &mut Vec<String>,
-    ) -> OmniResult<DomainRuntime> {
-        let path = DomainPath::new(domain.id.clone());
-        let buses_desc = domain
-            .buses
-            .iter()
-            .map(|bus| qualify_bus(bus, &path))
-            .collect::<Vec<_>>();
-
-        for desc in &domain.units {
-            let id = path.qualify(&desc.id);
-            requested_fidelity.insert(id.to_string(), desc.fidelity);
-            if let Some(class) = self.class(&desc.kind) {
-                fidelity.insert(
-                    id.to_string(),
-                    resolve_fidelity(
-                        &id.to_string(),
-                        &desc.kind,
-                        desc.fidelity,
-                        &class.fidelities,
-                    )?,
-                );
-            }
-        }
-
-        let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
-        let mut host_memory: BTreeMap<String, Arc<dyn HostMemory>> = BTreeMap::new();
-        for desc in &domain.units {
-            let Some(class) = self.class(&desc.kind) else {
-                continue;
-            };
-            let ComponentFactory::Memory(factory) = &class.factory else {
-                continue;
-            };
-            let id = path.qualify(&desc.id);
-            let ctx = ComponentBuildCtx {
-                id: &id,
-                domain: &path,
-                kind: &desc.kind,
-                config: &desc.config,
-                backend: desc.backend,
-                timing: desc.timing,
-                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
-                manifest_dir,
-                mem_bus: None,
-            };
-            let built = factory(&ctx)?;
-            if let Some(host) = built.host.clone() {
-                host_memory.insert(id.to_string(), host);
-            }
-            mem_targets.insert(id.to_string(), built.target);
-        }
-
-        let mut unit_reg = UnitRegistry::new();
-        for desc in &domain.units {
-            let Some(class) = self.class(&desc.kind) else {
-                warnings.push(format!(
-                    "unknown unit kind '{}' for '{}'",
-                    desc.kind, desc.id
-                ));
-                continue;
-            };
-            let ComponentFactory::Unit(factory) = &class.factory else {
-                continue;
-            };
-            if class.caps.contains(UnitCaps::EXECUTABLE) {
-                continue;
-            }
-            let id = path.qualify(&desc.id);
-            let ctx = ComponentBuildCtx {
-                id: &id,
-                domain: &path,
-                kind: &desc.kind,
-                config: &desc.config,
-                backend: desc.backend,
-                timing: desc.timing,
-                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
-                manifest_dir,
-                mem_bus: None,
-            };
-            let unit = factory(&ctx)?;
-            unit_reg.register(unit);
-        }
-
-        let mut buses = BusSet::new();
-        for bus_desc in &buses_desc {
-            match bus_desc {
-                BusDesc::Mem { id, targets, .. } => {
-                    let mut bus = MemBus::new(id.clone());
-                    for target_desc in targets {
-                        let target = mem_targets.get(&target_desc.unit).cloned().or_else(|| {
-                            let unit = unit_reg.get(&UnitId::new(target_desc.unit.clone()))?;
-                            let addressable = unit
-                                .lock()
-                                .map(|guard| guard.as_mem_target().is_some())
-                                .unwrap_or(false);
-                            addressable.then(|| {
-                                Arc::new(UnitMemTarget::new(Arc::clone(&unit)))
-                                    as Arc<dyn MemTarget>
-                            })
-                        });
-                        match target {
-                            Some(target) => {
-                                if let Err(error) = bus.map(
-                                    Arc::clone(&target),
-                                    target_desc.base,
-                                    MemAttrs::rw(),
-                                    None,
-                                ) {
-                                    warnings.push(format!(
-                                        "mem bus '{id}': map '{}' at 0x{:x}: {error}",
-                                        target_desc.unit, target_desc.base
-                                    ));
-                                }
-                            }
-                            None => warnings.push(format!(
-                                "mem bus '{id}': target '{}' is not a registered memory or addressable unit",
-                                target_desc.unit
-                            )),
-                        }
-                    }
-                    buses.mem_buses.insert(id.clone(), Arc::new(bus));
-                }
-                BusDesc::Irq { .. } => {}
-                BusDesc::Sync {
-                    id,
-                    participants,
-                    time_quantum_ns,
-                } => {
-                    let mut bus = SyncBus::new(id.clone(), *time_quantum_ns);
-                    for participant in participants {
-                        bus.add_participant(UnitId::new(participant.clone()));
-                    }
-                    buses.sync_buses.insert(id.clone(), bus);
-                }
-                BusDesc::Reset { id, .. } => {
-                    buses
-                        .reset_buses
-                        .insert(id.clone(), ResetBus::new(id.clone()));
-                }
-                BusDesc::Power { id, .. } => {
-                    buses
-                        .power_buses
-                        .insert(id.clone(), PowerBus::new(id.clone()));
-                }
-                BusDesc::Data { id, .. } => {
-                    buses
-                        .data_buses
-                        .insert(id.clone(), DataBus::new(id.clone()));
-                }
-                BusDesc::Interconnect { id, addr_mode, .. } => {
-                    let bus = match addr_mode.as_str() {
-                        "windowed" => InterconnectBus::new_windowed(id.clone()),
-                        _ => InterconnectBus::new_unified(id.clone()),
-                    };
-                    buses.interconnect_buses.insert(id.clone(), bus);
-                }
-                BusDesc::Pcie { id, .. } => {
-                    buses
-                        .pcie_buses
-                        .insert(id.clone(), PcieBus::new(id.clone()));
-                }
-            }
-        }
-
-        let mut irq_router = IrqRouter::new();
         for desc in &domain.units {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
@@ -994,7 +764,7 @@ impl Realizer {
             let mem_bus = find_bus_for_initiator(id.as_str(), &buses.mem_buses, &buses_desc);
             let ctx = ComponentBuildCtx {
                 id: &id,
-                domain: &path,
+                domain: path,
                 kind: &desc.kind,
                 config: &desc.config,
                 backend: desc.backend,
@@ -1007,6 +777,7 @@ impl Realizer {
             unit_reg.register(unit);
         }
 
+        // 6. IRQ 接线（需要单元存在后取得 sink/source）。
         wire_irq_buses(
             &buses_desc,
             &unit_reg,
@@ -1014,7 +785,10 @@ impl Realizer {
             &mut irq_router,
             warnings,
         );
-        for id in unit_reg.all_ids() {
+
+        // 7. 让本域的每个单元完成 realize。
+        let ids = unit_reg.all_ids();
+        for id in ids {
             if let Some(unit) = unit_reg.get(&id) {
                 let mem_bus = find_bus_for_initiator(id.as_str(), &buses.mem_buses, &buses_desc);
                 let mut guard = unit.lock().map_err(|_| {
@@ -1032,16 +806,26 @@ impl Realizer {
             }
         }
 
-        let components = collect_components(&domain.units, &binding, &self.catalog, &path)?;
+        let components = collect_components(&domain.units, &plan.execution, &self.catalog, path)?;
         Ok(DomainRuntime {
             path: path.clone(),
-            units: ScopedUnitRegistry::from_registry(path, unit_reg),
+            parent: plan.parent.clone(),
+            units: ScopedUnitRegistry::from_registry(path.clone(), unit_reg),
             buses,
             host_memory,
             irq_router,
-            execution: resolve_domain_execution(binding),
+            execution: resolve_domain_execution(plan.execution),
             components,
         })
+    }
+
+    /// Realize an expanded manifest, including child domains.
+    pub fn realize_expanded(
+        &self,
+        expanded: &ExpandedManifest,
+        manifest_dir: &Path,
+    ) -> OmniResult<Platform> {
+        self.realize_expanded_domains(expanded, manifest_dir, None)
     }
 }
 
@@ -1134,10 +918,7 @@ fn resolve_unit_execution(
     unit: Option<ExecutionBinding>,
     class: ExecutionBinding,
 ) -> ResolvedExecution {
-    let binding = unit
-        .or_else(|| (class != ExecutionBinding::Inherit).then_some(class))
-        .unwrap_or(domain);
-    resolve_domain_execution(binding)
+    resolve_domain_execution(ExecutionBinding::resolve(domain, unit, class))
 }
 
 fn collect_components(
@@ -1180,24 +961,6 @@ fn collect_components(
         });
     }
     Ok(components)
-}
-
-/// Convert an expanded unit back to the legacy descriptor shape used by the
-/// PCIe endpoint/root-complex sidecar until A3 class factories cover them.
-fn expanded_to_unit_desc(unit: &ExpandedUnit) -> UnitDesc {
-    UnitDesc {
-        id: unit.id.clone(),
-        kind: unit.kind.clone(),
-        template: None,
-        backend: unit.backend,
-        timing: unit.timing,
-        fidelity: unit.fidelity,
-        config: unit.config.clone(),
-        sub_units: Vec::new(),
-        count: None,
-        execution: unit.execution,
-        depends_on: unit.depends_on.clone(),
-    }
 }
 
 /// Resolve a unit's requested fidelity against the component's supported set.

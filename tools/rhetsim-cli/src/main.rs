@@ -16,6 +16,7 @@ mod x86_manifest;
 
 use args::ParsedArgs;
 use rhetsim_bus_pci::PciHost;
+use rhetsim_component::ExecutionBinding;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::irq_bus::IrqRouter;
@@ -34,7 +35,9 @@ use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
 use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
-use rhetsim_manifest::{ComponentDesc, ComponentRegistry, FidelityRequest, Realizer, UnitBuildCtx};
+use rhetsim_manifest::{
+    ComponentDesc, ComponentRegistry, FidelityRequest, ManifestDocument, Realizer, UnitBuildCtx,
+};
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE};
 use rhetsim_runtime::scheduler::Scheduler;
 use rhetsim_virtio::{NullKicker, VirtioBackend, VirtioMmio, VirtioPci, VIRTIO_MMIO_SIZE};
@@ -238,8 +241,8 @@ fn main() {
     let manifest_path = Path::new(manifest_path);
     let manifest_dir = manifest_path.parent().unwrap_or(Path::new("."));
 
-    let manifest = match rhetsim_manifest::loader::load_from_file(manifest_path) {
-        Ok(m) => m,
+    let mut loaded = match rhetsim_manifest::loader::load_document_from_file(manifest_path) {
+        Ok(document) => document,
         Err(e) => {
             error!(target: "cli", "Error loading manifest: {e}");
             std::process::exit(1);
@@ -259,7 +262,6 @@ fn main() {
         None => CheckerMode::Off,
     };
 
-    let mut manifest = manifest;
     if let Some(raw) = parsed.str("--fidelity") {
         let Some(request) = parse_fidelity(&raw) else {
             error!(
@@ -268,12 +270,7 @@ fn main() {
             );
             std::process::exit(2);
         };
-        for unit in &mut manifest.units {
-            unit.fidelity = Some(request);
-        }
-        for template in &mut manifest.templates {
-            template.fidelity = Some(request);
-        }
+        apply_fidelity_override(&mut loaded.document, request);
     }
 
     // The KPU has two implementations behind the same MMIO contract. A build
@@ -287,14 +284,7 @@ fn main() {
             );
             std::process::exit(2);
         }
-        for unit in &mut manifest.units {
-            if unit.kind == "rhetsim-accel-kpu" {
-                if !unit.config.is_object() {
-                    unit.config = serde_json::json!({});
-                }
-                unit.config["model"] = serde_json::Value::String(model.clone());
-            }
-        }
+        apply_kind_config_override(&mut loaded.document, "rhetsim-accel-kpu", "model", &model);
     }
 
     // The AI2D has the same two-implementation contract as the KPU; the flag
@@ -307,20 +297,45 @@ fn main() {
             );
             std::process::exit(2);
         }
-        for unit in &mut manifest.units {
-            if unit.kind == "rhetsim-accel-ai2d" {
-                if !unit.config.is_object() {
-                    unit.config = serde_json::json!({});
-                }
-                unit.config["model"] = serde_json::Value::String(model.clone());
-            }
+        apply_kind_config_override(&mut loaded.document, "rhetsim-accel-ai2d", "model", &model);
+    }
+
+    if parsed.flag("--list-domains") {
+        if parsed.flag("--flatten")
+            || parsed.flag("--manifest-out")
+            || parsed.flag("--print-expanded")
+        {
+            eprintln!(
+                "rhetsim-cli: --list-domains cannot be combined with \
+                 --print-expanded/--flatten/--manifest-out"
+            );
+            std::process::exit(2);
         }
+        let expanded = match loaded.document.to_expanded() {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let plans = match expanded.domain_plan() {
+            Ok(plans) => plans,
+            Err(error) => {
+                error!(target: "cli", "Invalid domain tree: {error}");
+                std::process::exit(1);
+            }
+        };
+        print_domains(&expanded, &plans);
+        return;
     }
 
     // A layered machine resolves to the flat manifest the rest of the
     // simulator consumes. `--flatten` exposes that result for tooling and
     // for instances that stage a single flat file.
     if parsed.flag("--flatten") || parsed.flag("--manifest-out") {
+        let Some(manifest) = flat_manifest(&loaded.document) else {
+            std::process::exit(1);
+        };
         let text = match rhetsim_manifest::loader::to_toml(&manifest) {
             Ok(text) => text,
             Err(e) => {
@@ -341,10 +356,17 @@ fn main() {
     }
 
     if parsed.flag("--print-expanded") {
-        let expanded = match rhetsim_manifest::Expander::new().expand(&manifest) {
+        let expanded = match loaded.document.to_expanded() {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let expanded = match expanded.canonicalized() {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Invalid domain tree: {error}");
                 std::process::exit(1);
             }
         };
@@ -359,14 +381,55 @@ fn main() {
         return;
     }
 
-    info!(target: "platform", "Platform: {}", manifest.name);
-    info!(target: "platform", "Units:    {}", manifest.units.len());
-    info!(target: "platform", "Buses:    {}", manifest.buses.len());
+    info!(target: "platform", "Platform: {}", loaded.document.name());
+    match &loaded.document {
+        ManifestDocument::Author(manifest) => {
+            info!(target: "platform", "Units:    {}", manifest.units.len());
+            info!(target: "platform", "Buses:    {}", manifest.buses.len());
+        }
+        ManifestDocument::Expanded(expanded) => {
+            let units: usize = expanded
+                .domains
+                .iter()
+                .map(|domain| domain.units.len())
+                .sum();
+            let buses: usize = expanded
+                .domains
+                .iter()
+                .map(|domain| domain.buses.len())
+                .sum();
+            info!(target: "platform", "Domains:  {}", expanded.domains.len());
+            info!(target: "platform", "Units:    {units}");
+            info!(target: "platform", "Buses:    {buses}");
+        }
+    }
 
     let timeline_output = timeline::from_args(&parsed);
 
-    let has_boot = manifest.boot.firmware.is_some() || parsed.str("--firmware").is_some();
+    let has_boot = loaded.document.boot().firmware.is_some() || parsed.str("--firmware").is_some();
     if has_boot {
+        let boot_manifest = match &loaded.document {
+            ManifestDocument::Author(manifest) => manifest.clone(),
+            ManifestDocument::Expanded(expanded) => {
+                if expanded.domains.len() != 1 {
+                    error!(
+                        target: "cli",
+                        "multi-domain boot is not supported yet: '{}' has {} domains; \
+                         single-domain boot lands in F1.2, multi-domain in F1.3",
+                        expanded.name,
+                        expanded.domains.len()
+                    );
+                    std::process::exit(1);
+                }
+                match expanded.root_manifest() {
+                    Some(manifest) => manifest,
+                    None => {
+                        error!(target: "cli", "expanded manifest has no root domain");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        };
         let interactive = !parsed.flag("--batch");
         let max_steps = if interactive {
             u64::MAX
@@ -374,7 +437,7 @@ fn main() {
             parsed.num("--steps", 100_000_000u64)
         };
         boot_riscv_linux(
-            &manifest,
+            &boot_manifest,
             manifest_dir,
             &parsed,
             max_steps,
@@ -387,7 +450,14 @@ fn main() {
 
     // A bzImage boot needs seconds of guest time, unlike flat payloads.
     #[cfg(target_arch = "x86_64")]
-    let bzimage_manifest = crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir);
+    let bzimage_manifest = match &loaded.document {
+        ManifestDocument::Author(manifest) => {
+            crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir)
+        }
+        ManifestDocument::Expanded(expanded) => expanded.root_manifest().is_some_and(|manifest| {
+            crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir)
+        }),
+    };
     #[cfg(not(target_arch = "x86_64"))]
     let bzimage_manifest = false;
     let run_time = parsed.num(
@@ -411,7 +481,7 @@ fn main() {
     let mut reboots = 0u64;
     let mut sim_now = 0u64;
     loop {
-        let built = match build_platform(&manifest, manifest_dir, checker_mode) {
+        let built = match build_platform(&loaded.document, manifest_dir, checker_mode) {
             Ok(r) => r,
             Err(e) => {
                 error!(target: "cli", "Error building platform: {e}");
@@ -3985,16 +4055,134 @@ fn catalog_and_registry(
     Ok((catalog, registry))
 }
 
+fn binding_label(binding: ExecutionBinding) -> String {
+    match binding {
+        ExecutionBinding::Inherit => "inherit".to_string(),
+        ExecutionBinding::Passive => "passive".to_string(),
+        ExecutionBinding::Local(kind) => format!("local({})", kind.name()),
+    }
+}
+
+fn print_domains(
+    expanded: &rhetsim_manifest::ExpandedManifest,
+    plans: &[rhetsim_manifest::DomainPlan<'_>],
+) {
+    println!("Domains ({}) for '{}':", plans.len(), expanded.name);
+    for plan in plans {
+        let depth = if plan.path.is_root() {
+            0
+        } else {
+            plan.path.as_str().split('.').count()
+        };
+        let parent = plan
+            .parent
+            .as_ref()
+            .map(|path| path.as_str())
+            .unwrap_or("-");
+        let declared = binding_label(plan.domain.execution);
+        let effective = binding_label(plan.execution);
+        let execution = if declared == effective {
+            declared
+        } else {
+            format!("{declared} (effective {effective})")
+        };
+        println!(
+            "{}{}  parent={}  execution={}  units={}  buses={}",
+            "  ".repeat(depth),
+            plan.path.as_str(),
+            parent,
+            execution,
+            plan.domain.units.len(),
+            plan.domain.buses.len()
+        );
+    }
+}
+
+fn flat_manifest(document: &ManifestDocument) -> Option<Manifest> {
+    match document {
+        ManifestDocument::Author(manifest) => Some(manifest.clone()),
+        ManifestDocument::Expanded(expanded) => {
+            if expanded.domains.len() != 1 {
+                error!(
+                    target: "cli",
+                    "--flatten requires a single-domain manifest; '{}' has {} domains; \
+                     use --print-expanded or --list-domains",
+                    expanded.name,
+                    expanded.domains.len()
+                );
+                return None;
+            }
+            if expanded
+                .root()
+                .is_some_and(|root| root.execution != ExecutionBinding::Inherit)
+            {
+                eprintln!(
+                    "rhetsim-cli: warning: --flatten drops the root domain execution binding"
+                );
+            }
+            expanded.root_manifest()
+        }
+    }
+}
+
+fn apply_fidelity_override(document: &mut ManifestDocument, request: FidelityRequest) {
+    match document {
+        ManifestDocument::Author(manifest) => {
+            for unit in &mut manifest.units {
+                unit.fidelity = Some(request);
+            }
+            for template in &mut manifest.templates {
+                template.fidelity = Some(request);
+            }
+        }
+        ManifestDocument::Expanded(expanded) => {
+            for domain in &mut expanded.domains {
+                for unit in &mut domain.units {
+                    unit.fidelity = Some(request);
+                }
+            }
+        }
+    }
+}
+
+fn apply_kind_config_override(document: &mut ManifestDocument, kind: &str, key: &str, value: &str) {
+    let apply = |unit_kind: &str, config: &mut serde_json::Value| {
+        if unit_kind != kind {
+            return;
+        }
+        if !config.is_object() {
+            *config = serde_json::json!({});
+        }
+        config[key] = serde_json::Value::String(value.to_string());
+    };
+    match document {
+        ManifestDocument::Author(manifest) => {
+            for unit in &mut manifest.units {
+                apply(&unit.kind, &mut unit.config);
+            }
+        }
+        ManifestDocument::Expanded(expanded) => {
+            for domain in &mut expanded.domains {
+                for unit in &mut domain.units {
+                    apply(&unit.kind, &mut unit.config);
+                }
+            }
+        }
+    }
+}
+
 fn build_platform(
-    manifest: &Manifest,
+    document: &ManifestDocument,
     manifest_dir: &Path,
     checker_mode: CheckerMode,
 ) -> Result<BuiltPlatform, String> {
     let (catalog, registry) = catalog_and_registry()?;
     let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
-    let mut platform = realizer
-        .realize_with_dir(manifest, manifest_dir)
-        .map_err(|error| error.to_string())?;
+    let mut platform = match document {
+        ManifestDocument::Author(manifest) => realizer.realize_with_dir(manifest, manifest_dir),
+        ManifestDocument::Expanded(expanded) => realizer.realize_expanded(expanded, manifest_dir),
+    }
+    .map_err(|error| error.to_string())?;
 
     let checker = if checker_mode == CheckerMode::Off {
         None
@@ -4002,8 +4190,10 @@ fn build_platform(
         Some(Arc::new(MemChecker::new(checker_mode)))
     };
     if let Some(checker) = &checker {
-        for bus in platform.buses().mem_buses.values() {
-            bus.set_checker(Arc::clone(checker) as Arc<dyn Checker>);
+        for domain in &mut platform.domains {
+            for bus in domain.buses.mem_buses.values() {
+                bus.set_checker(Arc::clone(checker) as Arc<dyn Checker>);
+            }
         }
     }
 
@@ -4035,9 +4225,11 @@ fn build_platform(
         drop(guard);
         exec_units.push((id, kind, Arc::clone(&unit)));
     }
-    let sync_buses = std::mem::take(&mut platform.root_mut().buses.sync_buses)
-        .into_values()
-        .collect();
+    let mut sync_buses = Vec::new();
+    for domain in &mut platform.domains {
+        sync_buses.extend(std::mem::take(&mut domain.buses.sync_buses).into_values());
+    }
+    sync_buses.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(BuiltPlatform {
         units,
         exec_units,
@@ -4465,6 +4657,7 @@ mod options_tests {
             "-machine <virt|advanced|k230|visionfive2>",
             "--list-units",
             "--print-expanded",
+            "--list-domains",
         ] {
             assert!(text.contains(needle), "usage is missing {needle:?}");
         }
