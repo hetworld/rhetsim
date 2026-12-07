@@ -390,11 +390,13 @@ kind = "rhetsim-io-uart"
     );
     assert_eq!(component.execution.scope, Some(0));
     assert_eq!(platform.scopes().len(), 1);
-    assert_eq!(platform.scope_for_domain(&DomainPath::new("dpu0.sub0")).map(|scope| scope.id()), Some(0));
     assert_eq!(
-        platform.domains_for_scope(0).count(),
-        3
+        platform
+            .scope_for_domain(&DomainPath::new("dpu0.sub0"))
+            .map(|scope| scope.id()),
+        Some(0)
     );
+    assert_eq!(platform.domains_for_scope(0).count(), 3);
 }
 
 #[test]

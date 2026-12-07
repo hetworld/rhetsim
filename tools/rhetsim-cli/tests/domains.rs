@@ -378,3 +378,92 @@ fn single_domain_boot_reaches_asset_loading_after_preflight() {
     );
     assert!(stderr.contains("Failed to read firmware"), "{stderr}");
 }
+
+#[test]
+fn list_domains_prints_scope_binding() {
+    let path = fixture("two-domains", TWO_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--list-domains"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("scope=0 deterministic"), "{stdout}");
+    assert!(stdout.contains("scope=1 host_driven"), "{stdout}");
+    assert!(stdout.contains("scope=-"), "{stdout}");
+}
+
+#[test]
+fn list_scopes_prints_domain_scopes() {
+    let path = fixture("two-domains", TWO_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--list-scopes"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("Execution scopes (2) for 'two-domains'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "[0] mode=deterministic origin=domain:root state=created domains=root units=1 buses=0"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "[1] mode=host_driven origin=domain:dpu0 state=created domains=dpu0 units=0 buses=0"
+        ),
+        "{stdout}"
+    );
+}
+
+const COMPONENT_SCOPE: &str = r#"
+schema_version = 2
+name = "component-scope"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-mock"
+execution = { local = "deterministic" }
+"#;
+
+#[test]
+fn list_scopes_prints_component_scope() {
+    let path = fixture("component-scope", COMPONENT_SCOPE);
+    let output = run(&[path.to_str().expect("path"), "--list-scopes"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("Execution scopes (2) for 'component-scope'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "[1] mode=deterministic origin=component:cpu0 state=created domains=- units=1 buses=0"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn list_scopes_rejects_conflicting_flags() {
+    let path = fixture("two-domains", TWO_DOMAINS);
+    let output = run(&[
+        path.to_str().expect("path"),
+        "--list-scopes",
+        "--list-domains",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+}

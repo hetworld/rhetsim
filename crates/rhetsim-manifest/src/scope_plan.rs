@@ -87,13 +87,11 @@ pub fn plan_scopes(
             .flatten();
         let scope = match plan.domain.execution {
             ExecutionBinding::Passive => None,
-            ExecutionBinding::Inherit if plan.parent.is_none() => {
-                Some(alloc(
-                    &mut scopes,
-                    DEFAULT_ROOT_SCOPE_MODE,
-                    ScopeOrigin::Domain(plan.path.clone()),
-                )?)
-            }
+            ExecutionBinding::Inherit if plan.parent.is_none() => Some(alloc(
+                &mut scopes,
+                DEFAULT_ROOT_SCOPE_MODE,
+                ScopeOrigin::Domain(plan.path.clone()),
+            )?),
             ExecutionBinding::Inherit => parent_scope,
             ExecutionBinding::Local(kind) => Some(alloc(
                 &mut scopes,
@@ -117,11 +115,8 @@ pub fn plan_scopes(
                 continue;
             };
             let id = plan.path.qualify(&unit.id);
-            let effective = ExecutionBinding::resolve(
-                plan.execution,
-                unit.execution,
-                class.default_execution,
-            );
+            let effective =
+                ExecutionBinding::resolve(plan.execution, unit.execution, class.default_execution);
             let creates_local = match unit.execution {
                 Some(ExecutionBinding::Local(kind)) => Some(kind),
                 Some(_) => None,
@@ -132,11 +127,7 @@ pub fn plan_scopes(
             };
             let scope = match creates_local {
                 Some(kind) => {
-                    let sid = alloc(
-                        &mut scopes,
-                        kind,
-                        ScopeOrigin::Component(id.clone()),
-                    )?;
+                    let sid = alloc(&mut scopes, kind, ScopeOrigin::Component(id.clone()))?;
                     if !class.caps.contains(UnitCaps::EXECUTABLE) {
                         warnings.push(format!(
                             "component '{}' requests a local scope but is not executable",
@@ -169,7 +160,10 @@ pub fn plan_scopes(
     for plan in &plans {
         let domain_scope = domain_scopes.get(&plan.path).copied().flatten();
         for bus in &plan.domain.buses {
-            let BusDesc::Sync { id, participants, .. } = bus else {
+            let BusDesc::Sync {
+                id, participants, ..
+            } = bus
+            else {
                 continue;
             };
             let Some(domain_scope) = domain_scope else {
@@ -216,9 +210,7 @@ pub fn plan_scopes(
     }
 
     for plan in &plans {
-        domain_scopes
-            .entry(plan.path.clone())
-            .or_insert(None);
+        domain_scopes.entry(plan.path.clone()).or_insert(None);
     }
 
     Ok(ScopePlan {

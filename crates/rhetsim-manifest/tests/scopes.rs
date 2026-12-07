@@ -192,11 +192,13 @@ fn nested_local_restarts_lineage() {
 fn unit_local_creates_component_scope() {
     let mut catalog = ComponentCatalog::new();
     catalog
-        .insert(dummy_class("test-exec", UnitCaps::EXECUTABLE, ExecutionBinding::Inherit))
+        .insert(dummy_class(
+            "test-exec",
+            UnitCaps::EXECUTABLE,
+            ExecutionBinding::Inherit,
+        ))
         .expect("insert class");
-    catalog
-        .insert(uart_class())
-        .expect("insert uart");
+    catalog.insert(uart_class()).expect("insert uart");
     let manifest = expanded(vec![root(vec![
         unit_with(
             "cpu0",
@@ -212,10 +214,7 @@ fn unit_local_creates_component_scope() {
     assert_eq!(plan.unit_scope(&UnitId::new("uart0")), Some(0));
     let scope = plan.scope(1).expect("component scope");
     assert_eq!(scope.mode(), ExecutionScopeKind::FreeRunning);
-    assert_eq!(
-        scope.origin(),
-        &ScopeOrigin::Component(UnitId::new("cpu0"))
-    );
+    assert_eq!(scope.origin(), &ScopeOrigin::Component(UnitId::new("cpu0")));
     assert!(plan
         .warnings()
         .iter()
@@ -288,7 +287,11 @@ fn scope_ids_are_stable_across_plans() {
 fn sync_bus_cannot_mix_execution_scopes() {
     let mut catalog = ComponentCatalog::new();
     catalog
-        .insert(dummy_class("test-exec", UnitCaps::EXECUTABLE, ExecutionBinding::Inherit))
+        .insert(dummy_class(
+            "test-exec",
+            UnitCaps::EXECUTABLE,
+            ExecutionBinding::Inherit,
+        ))
         .expect("insert class");
     catalog.insert(uart_class()).expect("insert uart");
     let mut root_domain = root(vec![
@@ -307,10 +310,7 @@ fn sync_bus_cannot_mix_execution_scopes() {
     let manifest = expanded(vec![root_domain]);
 
     let error = plan_scopes(&manifest, &catalog).expect_err("cross-scope bus");
-    assert!(
-        error.to_string().contains("requires a Boundary"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("requires a Boundary"), "{error}");
 }
 
 #[test]
@@ -330,10 +330,7 @@ fn unit_cannot_appear_in_two_sync_buses() {
         domain
     }]);
     let error = plan_scopes(&manifest, &catalog_with(uart_class())).expect_err("duplicate bus");
-    assert!(
-        error.to_string().contains("multiple sync buses"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("multiple sync buses"), "{error}");
 }
 
 #[test]

@@ -97,7 +97,12 @@ help_section = "Manifest options"
 
 [[option]]
 name = "--list-domains"
-help = "List the expanded domain tree (id, parent, execution, boot role, unit/bus counts) and exit"
+help = "List the expanded domain tree (id, parent, execution, boot role, scope, unit/bus counts) and exit"
+help_section = "Manifest options"
+
+[[option]]
+name = "--list-scopes"
+help = "List allocated execution scopes (id, mode, origin, domains, unit/bus counts, state) and exit"
 help_section = "Manifest options"
 
 [[option]]

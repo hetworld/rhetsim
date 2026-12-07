@@ -374,7 +374,9 @@ impl Platform {
 
     /// Look up an execution scope by id.
     pub fn scope(&self, id: ScopeId) -> Option<&ExecutionScope> {
-        self.scopes.get(id as usize).filter(|scope| scope.id() == id)
+        self.scopes
+            .get(id as usize)
+            .filter(|scope| scope.id() == id)
     }
 
     /// Mutable execution scope lookup.
@@ -407,7 +409,11 @@ impl Platform {
             .domains
             .iter()
             .find(|domain| domain.units.get(id).is_some())?;
-        if let Some(component) = domain.components.iter().find(|component| &component.id == id) {
+        if let Some(component) = domain
+            .components
+            .iter()
+            .find(|component| &component.id == id)
+        {
             return component.execution.scope.and_then(|sid| self.scope(sid));
         }
         domain.execution.scope.and_then(|sid| self.scope(sid))
@@ -929,8 +935,13 @@ impl Realizer {
             }
         }
 
-        let components =
-            collect_components(&domain.units, &plan.execution, &self.catalog, path, scope_plan)?;
+        let components = collect_components(
+            &domain.units,
+            &plan.execution,
+            &self.catalog,
+            path,
+            scope_plan,
+        )?;
         let scope = scope_plan.domain_scope(path);
         Ok(DomainRuntime {
             path: path.clone(),
@@ -1089,8 +1100,7 @@ fn collect_components(
         let id = path.qualify(&unit.id);
         let binding =
             ExecutionBinding::resolve(*domain_execution, unit.execution, class.default_execution);
-        if matches!(binding, ExecutionBinding::Passive)
-            && class.caps.contains(UnitCaps::EXECUTABLE)
+        if matches!(binding, ExecutionBinding::Passive) && class.caps.contains(UnitCaps::EXECUTABLE)
         {
             return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
                 "unit '{}' is executable but its execution binding is Passive",

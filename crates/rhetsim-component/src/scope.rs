@@ -132,7 +132,10 @@ impl ExecutionScope {
 
     /// Created -> Running.
     pub fn start(&mut self) -> OmniResult<()> {
-        self.transition(ExecutionScopeState::Running, &[ExecutionScopeState::Created])
+        self.transition(
+            ExecutionScopeState::Running,
+            &[ExecutionScopeState::Created],
+        )
     }
 
     /// Running -> Paused.
@@ -216,10 +219,7 @@ mod tests {
 
     #[test]
     fn clock_follows_mode() {
-        assert_eq!(
-            scope().clock(),
-            Some(ClockDomain::Sim)
-        );
+        assert_eq!(scope().clock(), Some(ClockDomain::Sim));
         let host = ExecutionScope::new(
             0,
             ExecutionScopeKind::HostDriven,

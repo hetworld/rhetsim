@@ -16,7 +16,7 @@ mod x86_manifest;
 
 use args::ParsedArgs;
 use rhetsim_bus_pci::PciHost;
-use rhetsim_component::ExecutionBinding;
+use rhetsim_component::{ExecutionBinding, ExecutionScopeKind, ScopeId};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::irq_bus::IrqRouter;
@@ -302,13 +302,14 @@ fn main() {
     }
 
     if parsed.flag("--list-domains") {
-        if parsed.flag("--flatten")
+        if parsed.flag("--list-scopes")
+            || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
         {
             eprintln!(
                 "rhetsim-cli: --list-domains cannot be combined with \
-                 --print-expanded/--flatten/--manifest-out"
+                 --list-scopes/--print-expanded/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -326,7 +327,65 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        print_domains(&expanded, &plans);
+        let (catalog, _) = match catalog_and_registry() {
+            Ok(value) => value,
+            Err(error) => {
+                error!(target: "cli", "{error}");
+                std::process::exit(1);
+            }
+        };
+        let scope_plan = match rhetsim_manifest::plan_scopes(&expanded, &catalog) {
+            Ok(plan) => plan,
+            Err(error) => {
+                error!(target: "cli", "Invalid execution scopes: {error}");
+                std::process::exit(1);
+            }
+        };
+        print_domains(&expanded, &plans, &scope_plan);
+        return;
+    }
+
+    if parsed.flag("--list-scopes") {
+        if parsed.flag("--list-domains")
+            || parsed.flag("--flatten")
+            || parsed.flag("--manifest-out")
+            || parsed.flag("--print-expanded")
+        {
+            eprintln!(
+                "rhetsim-cli: --list-scopes cannot be combined with \
+                 --list-domains/--print-expanded/--flatten/--manifest-out"
+            );
+            std::process::exit(2);
+        }
+        let expanded = match loaded.document.to_expanded() {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let plans = match expanded.domain_plan() {
+            Ok(plans) => plans,
+            Err(error) => {
+                error!(target: "cli", "Invalid domain tree: {error}");
+                std::process::exit(1);
+            }
+        };
+        let (catalog, _) = match catalog_and_registry() {
+            Ok(value) => value,
+            Err(error) => {
+                error!(target: "cli", "{error}");
+                std::process::exit(1);
+            }
+        };
+        let scope_plan = match rhetsim_manifest::plan_scopes(&expanded, &catalog) {
+            Ok(plan) => plan,
+            Err(error) => {
+                error!(target: "cli", "Invalid execution scopes: {error}");
+                std::process::exit(1);
+            }
+        };
+        print_scopes(&expanded, &plans, &scope_plan);
         return;
     }
 
@@ -474,16 +533,15 @@ fn main() {
     let mut reboots = 0u64;
     let mut sim_now = 0u64;
     loop {
-        let built = match build_platform(&loaded.document, manifest_dir, checker_mode) {
+        let mut built = match build_platform(&loaded.document, manifest_dir, checker_mode) {
             Ok(r) => r,
             Err(e) => {
                 error!(target: "cli", "Error building platform: {e}");
                 std::process::exit(1);
             }
         };
-        let exec_units = built.exec_units;
 
-        if exec_units.is_empty() {
+        if built.exec_units.is_empty() {
             info!(target: "sched", "No executable units found. Nothing to simulate.");
             return;
         }
@@ -492,14 +550,40 @@ fn main() {
         if let Some(output) = &timeline_output {
             scheduler.attach_timeline(Arc::clone(&output.handle));
         }
-        for unit_arc in &built.units {
-            scheduler.add_unit(Arc::clone(unit_arc));
-        }
-        for bus in built.sync_buses {
-            scheduler.attach_sync_bus(bus);
+        for scope in &mut built.scopes {
+            scheduler.add_scope(scope.id);
+            for unit in &scope.units {
+                scheduler.add_unit_in_scope(scope.id, Arc::clone(unit));
+            }
+            for bus in std::mem::take(&mut scope.sync_buses) {
+                scheduler.attach_sync_bus_in_scope(scope.id, bus);
+            }
         }
         scheduler.set_now_ns(sim_now);
-        for (id, kind, _) in &exec_units {
+
+        let scope_ids: Vec<ScopeId> = built.scopes.iter().map(|scope| scope.id).collect();
+        info!(target: "sched", "Execution scopes: {}", built.scopes.len());
+        for scope in &built.scopes {
+            info!(
+                target: "sched",
+                "  [scope {}] mode={} units={} buses={}",
+                scope.id,
+                scope.mode.name(),
+                scope.exec_units,
+                scope.sync_buses.len()
+            );
+        }
+        for id in &scope_ids {
+            if let Err(error) = built.platform.start_scope(*id) {
+                error!(target: "sched", "{error}");
+                std::process::exit(1);
+            }
+            if let Err(error) = scheduler.start_scope(*id) {
+                error!(target: "sched", "{error}");
+                std::process::exit(1);
+            }
+        }
+        for (id, kind, _) in &built.exec_units {
             info!(target: "sched", "  [exec] {id} ({kind})");
         }
 
@@ -508,7 +592,7 @@ fn main() {
             "Running simulation for {} ns (quantum={}ns, {} executable units)",
             run_time,
             quantum,
-            exec_units.len()
+            built.exec_units.len()
         );
 
         let host_bridge = timeline_output
@@ -544,7 +628,11 @@ fn main() {
             }
         }
 
-        let reset = exec_units.iter().any(|(_, _, unit)| {
+        for id in &scope_ids {
+            let _ = built.platform.stop_scope(*id);
+            let _ = scheduler.stop_scope(*id);
+        }
+        let reset = built.exec_units.iter().any(|(_, _, unit)| {
             unit.lock()
                 .map(|unit| unit.reset_requested())
                 .unwrap_or(false)
@@ -4005,10 +4093,18 @@ fn component_registry() -> ComponentRegistry {
 
 type UnitArc = Arc<Mutex<Box<dyn Unit>>>;
 
-struct BuiltPlatform {
+struct BuiltScope {
+    id: ScopeId,
+    mode: ExecutionScopeKind,
     units: Vec<UnitArc>,
-    exec_units: Vec<(String, String, UnitArc)>,
     sync_buses: Vec<SyncBus>,
+    exec_units: usize,
+}
+
+struct BuiltPlatform {
+    platform: rhetsim_manifest::Platform,
+    exec_units: Vec<(String, String, UnitArc)>,
+    scopes: Vec<BuiltScope>,
     checker: Option<Arc<MemChecker>>,
 }
 
@@ -4042,6 +4138,7 @@ fn boot_role(plan: &rhetsim_manifest::DomainPlan<'_>) -> &'static str {
 fn print_domains(
     expanded: &rhetsim_manifest::ExpandedManifest,
     plans: &[rhetsim_manifest::DomainPlan<'_>],
+    scope_plan: &rhetsim_manifest::ScopePlan,
 ) {
     println!("Domains ({}) for '{}':", plans.len(), expanded.name);
     for plan in plans {
@@ -4062,16 +4159,82 @@ fn print_domains(
         } else {
             format!("{declared} (effective {effective})")
         };
+        let scope = match scope_plan.domain_scope(&plan.path) {
+            Some(id) => format!(
+                "{id} {}",
+                scope_plan
+                    .scope(id)
+                    .map(|scope| scope.mode().name())
+                    .unwrap_or("-")
+            ),
+            None => "-".to_string(),
+        };
         println!(
-            "{}{}  parent={}  execution={}  units={}  buses={}  boot={}",
+            "{}{}  parent={}  execution={}  units={}  buses={}  boot={}  scope={}",
             "  ".repeat(depth),
             plan.path.as_str(),
             parent,
             execution,
             plan.domain.units.len(),
             plan.domain.buses.len(),
-            boot_role(plan)
+            boot_role(plan),
+            scope
         );
+    }
+}
+
+fn print_scopes(
+    expanded: &rhetsim_manifest::ExpandedManifest,
+    plans: &[rhetsim_manifest::DomainPlan<'_>],
+    scope_plan: &rhetsim_manifest::ScopePlan,
+) {
+    println!(
+        "Execution scopes ({}) for '{}':",
+        scope_plan.scopes().len(),
+        expanded.name
+    );
+    for scope in scope_plan.scopes() {
+        let domains = if scope.domains().is_empty() {
+            "-".to_string()
+        } else {
+            scope
+                .domains()
+                .iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let mut units = 0usize;
+        let mut buses = 0usize;
+        for plan in plans {
+            for unit in &plan.domain.units {
+                let id = plan.path.qualify(&unit.id);
+                if scope_plan.unit_scope(&id) == Some(scope.id()) {
+                    units += 1;
+                }
+            }
+            if scope_plan.domain_scope(&plan.path) == Some(scope.id()) {
+                buses += plan
+                    .domain
+                    .buses
+                    .iter()
+                    .filter(|bus| matches!(bus, rhetsim_manifest::BusDesc::Sync { .. }))
+                    .count();
+            }
+        }
+        println!(
+            "  [{}] mode={} origin={} state={} domains={} units={} buses={}",
+            scope.id(),
+            scope.mode().name(),
+            scope.origin().label(),
+            scope.state().name(),
+            domains,
+            units,
+            buses
+        );
+    }
+    for warning in scope_plan.warnings() {
+        println!("  warning: {warning}");
     }
 }
 
@@ -4191,7 +4354,6 @@ fn build_platform(
         );
     }
 
-    let units = platform.all_units();
     let mut exec_units = Vec::new();
     for unit in platform.executable_units() {
         let guard = unit
@@ -4202,15 +4364,78 @@ fn build_platform(
         drop(guard);
         exec_units.push((id, kind, Arc::clone(&unit)));
     }
-    let mut sync_buses = Vec::new();
+
+    let component_scopes: std::collections::BTreeMap<rhetsim_core::unit::UnitId, Option<ScopeId>> =
+        platform
+            .domains
+            .iter()
+            .flat_map(|domain| domain.components.iter())
+            .map(|component| (component.id.clone(), component.execution.scope))
+            .collect();
+    let mut scopes: std::collections::BTreeMap<ScopeId, BuiltScope> = platform
+        .scopes
+        .iter()
+        .map(|scope| {
+            (
+                scope.id(),
+                BuiltScope {
+                    id: scope.id(),
+                    mode: scope.mode(),
+                    units: Vec::new(),
+                    sync_buses: Vec::new(),
+                    exec_units: 0,
+                },
+            )
+        })
+        .collect();
+
     for domain in &mut platform.domains {
-        sync_buses.extend(std::mem::take(&mut domain.buses.sync_buses).into_values());
+        let domain_scope = domain.execution.scope;
+        let mut sync_buses: Vec<SyncBus> = std::mem::take(&mut domain.buses.sync_buses)
+            .into_values()
+            .collect();
+        sync_buses.sort_by(|left, right| left.id.cmp(&right.id));
+        if let Some(scope) = domain_scope {
+            if let Some(group) = scopes.get_mut(&scope) {
+                group.sync_buses.extend(sync_buses);
+            }
+        }
+        for unit in domain.units.inner().all_units() {
+            let (id, executable) = {
+                let guard = unit
+                    .lock()
+                    .map_err(|_| "unit registry mutex poisoned".to_string())?;
+                (
+                    guard.id().clone(),
+                    guard.caps().contains(UnitCaps::EXECUTABLE),
+                )
+            };
+            let scope = component_scopes
+                .get(&id)
+                .copied()
+                .flatten()
+                .or(domain_scope);
+            let Some(scope) = scope else {
+                if executable {
+                    return Err(format!("executable unit '{}' has no execution scope", id));
+                }
+                continue;
+            };
+            let group = scopes.get_mut(&scope).ok_or_else(|| {
+                format!("executable unit '{}' references missing scope {scope}", id)
+            })?;
+            group.units.push(unit);
+            if executable {
+                group.exec_units += 1;
+            }
+        }
     }
-    sync_buses.sort_by(|left, right| left.id.cmp(&right.id));
+
+    let scopes: Vec<BuiltScope> = scopes.into_values().collect();
     Ok(BuiltPlatform {
-        units,
+        platform,
         exec_units,
-        sync_buses,
+        scopes,
         checker,
     })
 }
@@ -4632,6 +4857,7 @@ mod options_tests {
             "--list-units",
             "--print-expanded",
             "--list-domains",
+            "--list-scopes",
         ] {
             assert!(text.contains(needle), "usage is missing {needle:?}");
         }
@@ -4931,5 +5157,45 @@ execution = { local = "host_driven" }
             error.contains("boot requires a rhetsim-mem-dram unit"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod built_platform_tests {
+    use super::*;
+
+    #[test]
+    fn groups_executable_units_by_scope() {
+        let text = r#"
+schema_version = 2
+name = "two-scope"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-mock"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = { local = "deterministic" }
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-mock"
+"#;
+        let loaded = rhetsim_manifest::load_document_from_str(text).expect("parse manifest");
+        let built = build_platform(&loaded.document, Path::new(""), CheckerMode::Off)
+            .expect("build platform");
+
+        assert_eq!(built.scopes.len(), 2);
+        assert_eq!(built.scopes[0].id, 0);
+        assert_eq!(built.scopes[0].exec_units, 1);
+        assert_eq!(built.scopes[1].id, 1);
+        assert_eq!(built.scopes[1].exec_units, 1);
+        assert_eq!(built.platform.scopes().len(), 2);
+        assert_eq!(built.exec_units.len(), 2);
     }
 }
