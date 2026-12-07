@@ -84,7 +84,7 @@ fn legacy_memory_class(
                 fidelity: ctx.fidelity,
             };
             let target = (registered.factory)(&legacy_ctx)?;
-            Ok(BuiltMemory { target })
+            Ok(BuiltMemory { target, host: None })
         })
         .build()
 }

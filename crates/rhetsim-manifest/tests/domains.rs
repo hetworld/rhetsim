@@ -60,6 +60,19 @@ fn expanded_unit(id: &str, kind: &str, execution: Option<ExecutionBinding>) -> E
     }
 }
 
+fn memory_unit(id: &str, size: u64, base: u64) -> ExpandedUnit {
+    ExpandedUnit {
+        id: id.to_string(),
+        kind: "rhetsim-mem-dram".to_string(),
+        backend: BackendKind::default(),
+        timing: TimingKind::default(),
+        fidelity: None,
+        config: serde_json::json!({"size": size, "base": base}),
+        execution: None,
+        depends_on: Vec::new(),
+    }
+}
+
 fn domain(
     id: &str,
     parent: Option<&str>,
@@ -194,6 +207,42 @@ fn passive_domain_rejects_executable_unit() {
         Err(error) => error,
     };
     assert!(error.to_string().contains("Passive"), "{error}");
+}
+
+#[test]
+fn two_dram_instances_are_independent() {
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(rhetsim_mem_dram::dram_class().expect("DRAM class"))
+        .expect("insert DRAM");
+    let realizer = Realizer::with_catalog(Arc::new(catalog));
+    let manifest = expanded(vec![root(
+        vec![
+            memory_unit("dram0", 4096, 0),
+            memory_unit("dram1", 8192, 0x1000),
+        ],
+        ExecutionBinding::Inherit,
+    )]);
+    let platform = realizer
+        .realize_expanded(&manifest, Path::new(""))
+        .expect("realize memory");
+
+    let first = platform.host_memory("dram0").expect("dram0 host");
+    let second = platform.host_memory("dram1").expect("dram1 host");
+    assert_eq!(first.base(), 0);
+    assert_eq!(first.size(), 4096);
+    assert_eq!(second.base(), 0x1000);
+    assert_eq!(second.size(), 8192);
+
+    first.write_bytes(0, b"hello").expect("write dram0");
+    let mut buffer = [0u8; 5];
+    first.read_bytes(0, &mut buffer).expect("read dram0");
+    assert_eq!(&buffer, b"hello");
+    second.read_bytes(0, &mut buffer).expect("read dram1");
+    assert_eq!(buffer, [0u8; 5]);
+
+    assert!(first.enable_mttcg_raw().is_some());
+    assert_eq!(platform.root().components.len(), 2);
 }
 
 #[test]

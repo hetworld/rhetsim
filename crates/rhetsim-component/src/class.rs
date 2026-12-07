@@ -6,6 +6,7 @@ use crate::execution::{ExecutionBinding, ResolvedExecution};
 use crate::registry::DomainPath;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::host::HostMemory;
 use rhetsim_core::mem::MemTarget;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::Arc;
@@ -92,6 +93,8 @@ impl ModelDesc {
 pub struct BuiltMemory {
     /// Addressable target mapped into a MemBus.
     pub target: Arc<dyn MemTarget>,
+    /// Host-side view for boot/dumps/MTTCG, when the component provides one.
+    pub host: Option<Arc<dyn HostMemory>>,
 }
 
 /// Factory for a behavior unit.

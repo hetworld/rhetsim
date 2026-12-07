@@ -6,6 +6,7 @@
 
 pub use rhetsim_component;
 pub use rhetsim_io_uart;
+pub use rhetsim_mem_dram;
 
 use rhetsim_component::catalog::ComponentCatalog;
 use rhetsim_component::class::ComponentError;
@@ -25,6 +26,15 @@ mod tests {
         let uart = catalog.get("rhetsim-io-uart").expect("UART class");
         assert_eq!(uart.kind, "rhetsim-io-uart");
         assert!(uart
+            .caps
+            .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::ADDRESSABLE));
+    }
+
+    #[test]
+    fn dram_class_is_registered() {
+        let catalog = builtin_catalog().expect("built-in catalog");
+        let dram = catalog.get("rhetsim-mem-dram").expect("DRAM class");
+        assert!(dram
             .caps
             .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::ADDRESSABLE));
     }

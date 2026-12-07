@@ -729,6 +729,7 @@ version = "0.1.0"
 dependencies = [
  "rhetsim-component",
  "rhetsim-io-uart",
+ "rhetsim-mem-dram",
 ]
 
 [[package]]
@@ -922,7 +923,11 @@ dependencies = [
 name = "rhetsim-mem-dram"
 version = "0.1.0"
 dependencies = [
+ "linkme",
+ "rhetsim-component",
  "rhetsim-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

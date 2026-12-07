@@ -58,6 +58,7 @@ rhetsim-riscv-isa = { path = "crates/rhetsim-riscv-isa" }
 rhetsim-manifest = { path = "crates/rhetsim-manifest" }
 rhetsim-io-i2c-dw = { path = "components/io/rhetsim-io-i2c-dw" }
 rhetsim-io-uart = { path = "components/io/rhetsim-io-uart" }
+rhetsim-mem-dram = { path = "components/memory/rhetsim-mem-dram" }
 rhetsim-io-k230-media = { path = "components/io/rhetsim-io-k230-media" }
 rhetsim-misc-k230 = { path = "components/misc/rhetsim-misc-k230" }
 rhetsim-dtb      = { path = "crates/rhetsim-dtb" }

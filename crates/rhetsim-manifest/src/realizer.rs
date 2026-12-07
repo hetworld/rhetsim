@@ -28,8 +28,10 @@ use rhetsim_core::bus::{
     sync_bus::SyncBus,
 };
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::host::HostMemory;
 use rhetsim_core::irq::IrqLine;
-use rhetsim_core::mem::{AtomicOp, MemAccessSize, MemAttrs, MemTarget};
+use rhetsim_core::mem::{MemAttrs, MemTarget};
+use rhetsim_core::mem_handle::UnitMemTarget;
 use rhetsim_core::registry::UnitRegistry;
 use rhetsim_core::snapshot::PlatformSnapshot;
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
@@ -280,6 +282,8 @@ pub struct DomainRuntime {
     pub units: ScopedUnitRegistry,
     /// Domain-local buses.
     pub buses: BusSet,
+    /// Host-side memory views, keyed by qualified unit id.
+    pub host_memory: BTreeMap<String, Arc<dyn HostMemory>>,
     /// Domain-local IRQ router.
     pub irq_router: IrqRouter,
     /// Resolved domain execution binding.
@@ -337,6 +341,13 @@ impl Platform {
     /// Find a unit in any domain.
     pub fn unit(&self, id: &UnitId) -> Option<Arc<Mutex<Box<dyn Unit>>>> {
         self.domains.iter().find_map(|domain| domain.units.get(id))
+    }
+
+    /// Find a host memory view by qualified id.
+    pub fn host_memory(&self, id: &str) -> Option<Arc<dyn HostMemory>> {
+        self.domains
+            .iter()
+            .find_map(|domain| domain.host_memory.get(id).cloned())
     }
 
     /// All units across domains, in domain order.
@@ -467,6 +478,7 @@ impl Realizer {
 
         // 1. 内存目标。
         let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
+        let mut host_memory: BTreeMap<String, Arc<dyn HostMemory>> = BTreeMap::new();
         for desc in &root.units {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
@@ -487,6 +499,9 @@ impl Realizer {
                 mem_bus: None,
             };
             let built = factory(&ctx)?;
+            if let Some(host) = built.host.clone() {
+                host_memory.insert(desc.id.clone(), host);
+            }
             mem_targets.insert(desc.id.clone(), built.target);
         }
 
@@ -541,9 +556,7 @@ impl Realizer {
                             .map(|guard| guard.as_mem_target().is_some())
                             .unwrap_or(false);
                         addressable.then(|| {
-                            Arc::new(UnitMemHandle {
-                                unit: Arc::clone(&unit),
-                            }) as Arc<dyn MemTarget>
+                            Arc::new(UnitMemTarget::new(Arc::clone(&unit))) as Arc<dyn MemTarget>
                         })
                     });
                     match target {
@@ -721,6 +734,7 @@ impl Realizer {
             path: DomainPath::root(),
             units: ScopedUnitRegistry::from_registry(DomainPath::root(), unit_reg),
             buses,
+            host_memory,
             irq_router,
             execution: domain_execution,
             components,
@@ -826,6 +840,7 @@ impl Realizer {
         }
 
         let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
+        let mut host_memory: BTreeMap<String, Arc<dyn HostMemory>> = BTreeMap::new();
         for desc in &domain.units {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
@@ -846,6 +861,9 @@ impl Realizer {
                 mem_bus: None,
             };
             let built = factory(&ctx)?;
+            if let Some(host) = built.host.clone() {
+                host_memory.insert(id.to_string(), host);
+            }
             mem_targets.insert(id.to_string(), built.target);
         }
 
@@ -893,9 +911,8 @@ impl Realizer {
                                 .map(|guard| guard.as_mem_target().is_some())
                                 .unwrap_or(false);
                             addressable.then(|| {
-                                Arc::new(UnitMemHandle {
-                                    unit: Arc::clone(&unit),
-                                }) as Arc<dyn MemTarget>
+                                Arc::new(UnitMemTarget::new(Arc::clone(&unit)))
+                                    as Arc<dyn MemTarget>
                             })
                         });
                         match target {
@@ -1020,6 +1037,7 @@ impl Realizer {
             path: path.clone(),
             units: ScopedUnitRegistry::from_registry(path, unit_reg),
             buses,
+            host_memory,
             irq_router,
             execution: resolve_domain_execution(binding),
             components,
@@ -1162,83 +1180,6 @@ fn collect_components(
         });
     }
     Ok(components)
-}
-
-/// 把 addressable 单元的 `MemTarget` 视图包装成可放进 MemBus 的句柄。
-///
-/// 单元本身由 `UnitRegistry` 持有；句柄共享同一个 `Arc`，因此总线访问会
-/// 透传到组件实现的 `MemTarget`。
-struct UnitMemHandle {
-    unit: Arc<Mutex<Box<dyn Unit>>>,
-}
-
-impl UnitMemHandle {
-    fn with_target<R>(&self, f: impl FnOnce(&dyn MemTarget) -> R) -> OmniResult<R> {
-        let guard = self.unit.lock().map_err(|_| {
-            rhetsim_core::error::OmniError::Internal("unit registry mutex poisoned".into())
-        })?;
-        let target = guard.as_mem_target().ok_or_else(|| {
-            rhetsim_core::error::OmniError::Internal(format!(
-                "unit '{}' is not addressable",
-                guard.id()
-            ))
-        })?;
-        Ok(f(target))
-    }
-}
-
-impl MemTarget for UnitMemHandle {
-    fn target_id(&self) -> u32 {
-        self.with_target(|target| target.target_id()).unwrap_or(0)
-    }
-
-    fn base(&self) -> u64 {
-        self.with_target(|target| target.base()).unwrap_or(0)
-    }
-
-    fn size(&self) -> u64 {
-        self.with_target(|target| target.size()).unwrap_or(0)
-    }
-
-    fn read(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
-        self.with_target(|target| target.read(offset, size))?
-    }
-
-    fn write(&self, offset: u64, size: MemAccessSize, value: u64) -> OmniResult<()> {
-        self.with_target(|target| target.write(offset, size, value))?
-    }
-
-    fn atomic_load(&self, offset: u64, size: MemAccessSize) -> OmniResult<u64> {
-        self.with_target(|target| target.atomic_load(offset, size))?
-    }
-
-    fn atomic_rmw(
-        &self,
-        offset: u64,
-        size: MemAccessSize,
-        op: AtomicOp,
-        src: u64,
-    ) -> OmniResult<u64> {
-        self.with_target(|target| target.atomic_rmw(offset, size, op, src))?
-    }
-
-    fn atomic_cas(
-        &self,
-        offset: u64,
-        size: MemAccessSize,
-        expected: u64,
-        new: u64,
-    ) -> OmniResult<u64> {
-        self.with_target(|target| target.atomic_cas(offset, size, expected, new))?
-    }
-
-    fn read_bulk(&self, offset: u64, buf: &mut [u8]) -> OmniResult<()> {
-        self.with_target(|target| target.read_bulk(offset, buf))?
-    }
-
-    fn write_bulk(&self, offset: u64, buf: &[u8]) -> OmniResult<()> {
-        self.with_target(|target| target.write_bulk(offset, buf))?
-    }
 }
 
 /// Convert an expanded unit back to the legacy descriptor shape used by the

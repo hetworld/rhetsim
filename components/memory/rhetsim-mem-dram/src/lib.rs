@@ -1,5 +1,10 @@
 //! DRAM memory component — Vec<u8> backed, implements Unit + MemTarget.
 
+use rhetsim_component::class::{
+    BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+};
+use rhetsim_component::ComponentConfig;
+use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::backend::transaction::{
     Completion, CompletionQueue, Request, RequestOp, TransactionEngine, TransactionId,
 };
@@ -326,7 +331,7 @@ impl Unit for Dram {
         &self.id
     }
     fn kind(&self) -> &'static str {
-        "dram"
+        "rhetsim-mem-dram"
     }
     fn caps(&self) -> UnitCaps {
         UnitCaps::ADDRESSABLE | UnitCaps::SNAPSHOTTABLE
@@ -793,5 +798,124 @@ mod tests {
         let mut buf = [0u8; 5];
         dram.read_bulk(0, &mut buf).unwrap();
         assert_eq!(&buf, b"hello");
+    }
+}
+
+impl rhetsim_core::host::HostMemory for Dram {
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    fn size(&self) -> u64 {
+        MemTarget::size(self)
+    }
+
+    fn read_bytes(&self, offset: u64, out: &mut [u8]) -> OmniResult<()> {
+        Dram::read_bytes(self, offset, out)
+    }
+
+    fn write_bytes(&self, offset: u64, data: &[u8]) -> OmniResult<()> {
+        Dram::write_bytes(self, offset, data)
+    }
+
+    fn host_info(&self) -> (*mut u8, u64, u64) {
+        Dram::host_info(self)
+    }
+
+    fn enable_mttcg_raw(&self) -> Option<DirectMemory> {
+        Dram::enable_mttcg_raw(self)
+    }
+}
+
+/// Typed manifest configuration for DRAM.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DramConfig {
+    /// Size in bytes.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Size in MiB; used when `size` is absent.
+    #[serde(default)]
+    pub size_mb: Option<u64>,
+    /// Guest physical base address.
+    #[serde(default)]
+    pub base: Option<u64>,
+    /// Analytical latency in nanoseconds.
+    #[serde(default)]
+    pub latency_ns: Option<u64>,
+    /// Analytical bandwidth in GB/s.
+    #[serde(default)]
+    pub bandwidth_gbps: Option<u64>,
+    /// Analytical queue depth.
+    #[serde(default)]
+    pub queue_depth: Option<u32>,
+}
+
+impl ComponentConfig for DramConfig {}
+
+/// Component class metadata and memory factory for DRAM.
+pub fn dram_class() -> Result<ComponentClass, ComponentError> {
+    const TIMED: &[FidelityLevel] = &[
+        FidelityLevel::Functional,
+        FidelityLevel::Analytical,
+        FidelityLevel::Loose,
+        FidelityLevel::Approximate,
+    ];
+    ComponentClass::builder("rhetsim-mem-dram", ComponentCategory::Memory)
+        .version(env!("CARGO_PKG_VERSION"))
+        .caps(UnitCaps::ADDRESSABLE)
+        .roles(&[ComponentRole::Memory])
+        .fidelities(TIMED)
+        .models(&[
+            ModelDesc::new("functional", FidelityLevel::Functional),
+            ModelDesc::new("analytical", FidelityLevel::Analytical),
+            ModelDesc::new("loose", FidelityLevel::Loose),
+            ModelDesc::new("approximate", FidelityLevel::Approximate),
+        ])
+        .config::<DramConfig>()
+        .memory_factory(|ctx| {
+            let config = ctx.config::<DramConfig>()?;
+            let size = config
+                .size
+                .unwrap_or_else(|| config.size_mb.unwrap_or(64) * 1024 * 1024)
+                as usize;
+            let base = config.base.unwrap_or(0);
+            let dram = if ctx.fidelity != FidelityLevel::Functional {
+                let timing = MemoryTiming::new(
+                    config.latency_ns.unwrap_or(80),
+                    config.bandwidth_gbps.unwrap_or(25),
+                    config.queue_depth.unwrap_or(16),
+                );
+                Arc::new(Dram::with_timing(ctx.id.as_str(), size, base, timing))
+            } else {
+                Arc::new(Dram::with_base(ctx.id.as_str(), size, base))
+            };
+            let target: Arc<dyn MemTarget> = dram.clone();
+            let host: Arc<dyn rhetsim_core::host::HostMemory> = dram;
+            Ok(BuiltMemory {
+                target,
+                host: Some(host),
+            })
+        })
+        .build()
+}
+
+rhetsim_component::register_component!(dram_class, DRAM_CLASS_REGISTRATION);
+
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    #[test]
+    fn dram_class_metadata_and_typed_config() {
+        let class = dram_class().expect("DRAM class");
+        assert_eq!(class.kind, "rhetsim-mem-dram");
+        assert!(class.caps.contains(UnitCaps::ADDRESSABLE));
+        assert_eq!(class.default_fidelity(), FidelityLevel::Functional);
+        assert!((class.validate_config)(
+            &serde_json::json!({"size_mb": 64, "base": 0x8000_0000u64})
+        )
+        .is_ok());
+        assert!((class.validate_config)(&serde_json::json!({"unknown": 1})).is_err());
     }
 }

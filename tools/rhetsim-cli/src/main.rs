@@ -23,6 +23,7 @@ use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::checker::{Checker, CheckerMode, MemChecker};
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::host::HostMemory;
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget, MemoryTiming};
 use rhetsim_core::unit::{Unit, UnitCaps};
@@ -1025,15 +1026,16 @@ fn plic_phandle(node: &Node) -> Option<u32> {
     node.children.iter().find_map(plic_phandle)
 }
 
-/// [`GuestMem`] view over a DRAM unit for device DMA.
+/// [`GuestMem`] view over a DRAM host memory object for device DMA.
 struct DramGuestMem {
-    dram: Arc<rhetsim_mem_dram::Dram>,
+    dram: Arc<dyn HostMemory>,
     base: u64,
+    size: u64,
 }
 
 impl DramGuestMem {
-    fn new(dram: Arc<rhetsim_mem_dram::Dram>, base: u64) -> Self {
-        Self { dram, base }
+    fn new(dram: Arc<dyn HostMemory>, base: u64, size: u64) -> Self {
+        Self { dram, base, size }
     }
 
     fn check(&self, addr: u64, len: usize) -> OmniResult<()> {
@@ -1042,7 +1044,7 @@ impl DramGuestMem {
             .ok_or(OmniError::AddressNotMapped(addr))?;
         let limit = self
             .base
-            .checked_add(self.dram.size())
+            .checked_add(self.size)
             .ok_or(OmniError::AddressNotMapped(addr))?;
         if addr < self.base || end > limit {
             return Err(OmniError::AddressNotMapped(addr));
@@ -1064,7 +1066,6 @@ impl GuestMem for DramGuestMem {
         self.dram.write_bytes(addr - self.base, data)
     }
 }
-
 /// The selected KPU implementation. Both variants own the same MMIO window
 /// and register contract; only the performance device defers completion.
 enum KpuUnit {
@@ -1224,6 +1225,49 @@ fn next_device_deadline(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>) -> Optio
         (None, Some(ai2d)) => Some(ai2d),
         (None, None) => None,
     }
+}
+
+type BootDram = (Arc<dyn MemTarget>, Arc<dyn HostMemory>);
+
+/// Build the boot DRAM through the component catalog.
+fn build_boot_dram(
+    desc: &UnitDesc,
+    size: usize,
+    base: u64,
+    manifest_dir: &Path,
+) -> Result<BootDram, String> {
+    let mut desc = desc.clone();
+    if !desc.config.is_object() {
+        desc.config = serde_json::json!({});
+    }
+    desc.config["size"] = serde_json::json!(size as u64);
+    desc.config["base"] = serde_json::json!(base);
+
+    let catalog = rhetsim_components::builtin_catalog().map_err(|error| error.to_string())?;
+    let class = catalog
+        .get("rhetsim-mem-dram")
+        .ok_or_else(|| "DRAM class is not registered".to_string())?;
+    let rhetsim_component::ComponentFactory::Memory(factory) = &class.factory else {
+        return Err("rhetsim-mem-dram is not a memory class".to_string());
+    };
+    let id = rhetsim_core::unit::UnitId::new(desc.id.clone());
+    let domain = rhetsim_component::DomainPath::root();
+    let ctx = rhetsim_component::ComponentBuildCtx {
+        id: &id,
+        domain: &domain,
+        kind: &desc.kind,
+        config: &desc.config,
+        backend: desc.backend,
+        timing: desc.timing,
+        fidelity: FidelityLevel::Functional,
+        manifest_dir,
+        mem_bus: None,
+    };
+    let built = factory(&ctx).map_err(|error| error.to_string())?;
+    let host = built
+        .host
+        .ok_or_else(|| "DRAM class did not provide HostMemory".to_string())?;
+    Ok((built.target, host))
 }
 
 pub(crate) fn boot_riscv_linux(
@@ -1798,7 +1842,7 @@ pub(crate) fn boot_riscv_linux(
 
     // Keep the last boot's DRAM for --dump-mem at exit.
     #[allow(unused_assignments)]
-    let mut dump_dram: Option<Arc<rhetsim_mem_dram::Dram>> = None;
+    let mut dump_dram: Option<Arc<dyn HostMemory>> = None;
     #[allow(unused_assignments)]
     let mut dump_base = 0u64;
 
@@ -1811,12 +1855,15 @@ pub(crate) fn boot_riscv_linux(
         }
         let finisher = Arc::new(SiFiveTest::with_stop(boot_stop.clone()));
 
-        let dram = Arc::new(rhetsim_mem_dram::Dram::with_base(
-            &dram_desc.id,
-            dram_size,
-            dram_base,
-        ));
-        dump_dram = Some(dram.clone());
+        let (dram_target, dram_host) =
+            match build_boot_dram(dram_desc, dram_size, dram_base, manifest_dir) {
+                Ok(value) => value,
+                Err(error) => {
+                    error!(target: "boot", "cannot build DRAM: {error}");
+                    std::process::exit(1);
+                }
+            };
+        dump_dram = Some(Arc::clone(&dram_host));
         dump_base = dram_base;
         let clint = Arc::new(rhetsim_intc_clint::Clint::new(
             &clint_desc.id,
@@ -1833,13 +1880,8 @@ pub(crate) fn boot_riscv_linux(
         plic.set_auto_complete_claims(plic_auto_complete);
         plic.set_local_core_view(local_core_view);
         let mut bus = MemBus::new("sys-bus");
-        bus.map(
-            dram.clone() as Arc<dyn MemTarget>,
-            dram_base,
-            MemAttrs::rw(),
-            None,
-        )
-        .unwrap();
+        bus.map(Arc::clone(&dram_target), dram_base, MemAttrs::rw(), None)
+            .unwrap();
         bus.map(
             clint.clone() as Arc<dyn MemTarget>,
             clint_base,
@@ -2386,7 +2428,11 @@ pub(crate) fn boot_riscv_linux(
                     std::process::exit(1);
                 }
             };
-            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(
+                Arc::clone(&dram_host),
+                dram_base,
+                dram_size as u64,
+            ));
             let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, device.irq);
             let mmio = Arc::new(VirtioMmio::new(
                 device.base,
@@ -2418,7 +2464,11 @@ pub(crate) fn boot_riscv_linux(
                     std::process::exit(1);
                 }
             };
-            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(
+                Arc::clone(&dram_host),
+                dram_base,
+                dram_size as u64,
+            ));
             let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, net_irq);
             let mmio = Arc::new(VirtioMmio::new(
                 net_base,
@@ -2455,8 +2505,11 @@ pub(crate) fn boot_riscv_linux(
                         std::process::exit(1);
                     }
                 };
-                let guest_mem: Arc<dyn GuestMem> =
-                    Arc::new(DramGuestMem::new(dram.clone(), dram_base));
+                let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(
+                    Arc::clone(&dram_host),
+                    dram_base,
+                    dram_size as u64,
+                ));
                 let irq_base = PCI_INTX_IRQ_BASE + index as u32 * PCI_INTX_LINES_PER_PORT;
                 let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq_base);
                 let (label, backend): (&str, Box<dyn VirtioBackend>) = match spec {
@@ -2669,7 +2722,7 @@ pub(crate) fn boot_riscv_linux(
         // the direct-DRAM fast path is disabled there. Fast mode uses a raw
         // shared DRAM buffer plus the direct pointer.
         if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
-            match dram.enable_mttcg_raw() {
+            match dram_host.enable_mttcg_raw() {
                 Some(dm) => info!(
                     target: "boot",
                     "MTTCG fast mode: raw DRAM at 0x{:08X} ({} MiB)",
@@ -2687,7 +2740,7 @@ pub(crate) fn boot_riscv_linux(
         }
         let use_direct_dram = !mttcg_active || mttcg_mode == mttcg::MttcgMode::Fast;
         let direct_dram = if use_direct_dram {
-            Some(dram.host_info())
+            Some(dram_host.host_info())
         } else {
             None
         };
@@ -2888,8 +2941,8 @@ pub(crate) fn boot_riscv_linux(
                     if let Some(at) = dump_at_ticks {
                         if now >= at {
                             if let Some(dram) = dump_dram.as_ref() {
-                                dump_guest_memory(dram, dump_base, &mem_dumps);
-                                dump_guest_memory_bin(dram, dump_base, &mem_bin_dumps);
+                                dump_guest_memory(dram.as_ref(), dump_base, &mem_dumps);
+                                dump_guest_memory_bin(dram.as_ref(), dump_base, &mem_bin_dumps);
                             }
                             dump_done = true;
                         }
@@ -3338,11 +3391,11 @@ pub(crate) fn boot_riscv_linux(
 
     if dump_at_ticks.is_none() {
         if let Some(dram) = dump_dram.as_ref() {
-            dump_guest_memory(dram, dump_base, &mem_dumps);
+            dump_guest_memory(dram.as_ref(), dump_base, &mem_dumps);
         }
     }
     if let Some(dram) = dump_dram.as_ref() {
-        dump_guest_memory_bin(dram, dump_base, &mem_bin_dumps);
+        dump_guest_memory_bin(dram.as_ref(), dump_base, &mem_bin_dumps);
     }
 
     timeline::record(
@@ -3660,7 +3713,7 @@ fn parse_mem_dump_spec(spec: &str) -> (u64, usize) {
 }
 
 /// Hex-dump guest memory ranges through the DRAM unit at exit.
-fn dump_guest_memory(dram: &rhetsim_mem_dram::Dram, base: u64, ranges: &[(u64, usize)]) {
+fn dump_guest_memory(dram: &dyn HostMemory, base: u64, ranges: &[(u64, usize)]) {
     for &(addr, len) in ranges {
         let Some(offset) = addr.checked_sub(base) else {
             warn!(target: "boot", "dump range 0x{addr:X} is below DRAM base 0x{base:X}");
@@ -3690,11 +3743,7 @@ fn dump_guest_memory(dram: &rhetsim_mem_dram::Dram, base: u64, ranges: &[(u64, u
 }
 
 /// Write raw guest DRAM ranges to files at exit.
-fn dump_guest_memory_bin(
-    dram: &rhetsim_mem_dram::Dram,
-    base: u64,
-    ranges: &[(u64, usize, String)],
-) {
+fn dump_guest_memory_bin(dram: &dyn HostMemory, base: u64, ranges: &[(u64, usize, String)]) {
     for (addr, len, path) in ranges {
         let Some(offset) = addr.checked_sub(base) else {
             warn!(target: "boot", "binary dump range 0x{addr:X} is below DRAM base 0x{base:X}");
@@ -3726,12 +3775,8 @@ fn component_registry() -> ComponentRegistry {
         FidelityLevel::Loose,
         FidelityLevel::Approximate,
     ];
-    for kind in ["rhetsim-mem-dram", "rhetsim-mem-sram", "rhetsim-mem-gddr"] {
-        let desc = if kind == "rhetsim-mem-dram" {
-            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE).with_fidelity(&timed_fidelity)
-        } else {
-            ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE)
-        };
+    for kind in ["rhetsim-mem-sram", "rhetsim-mem-gddr"] {
+        let desc = ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE);
         registry.register_memory(desc, Box::new(create_mem_target));
     }
 
@@ -3873,28 +3918,6 @@ fn build_platform(
 fn create_mem_target(ctx: &UnitBuildCtx<'_>) -> OmniResult<Arc<dyn MemTarget>> {
     let desc = ctx.desc;
     match desc.kind.as_str() {
-        "rhetsim-mem-dram" => {
-            let size = cfg_usize(
-                &desc.config,
-                "size",
-                cfg_usize(&desc.config, "size_mb", 64) * 1024 * 1024,
-            );
-            let base = cfg_u64(&desc.config, "base", 0);
-            if ctx.fidelity != FidelityLevel::Functional {
-                let timing = MemoryTiming::new(
-                    cfg_u64(&desc.config, "latency_ns", 80),
-                    cfg_u64(&desc.config, "bandwidth_gbps", 25),
-                    cfg_u64(&desc.config, "queue_depth", 16) as u32,
-                );
-                Ok(Arc::new(rhetsim_mem_dram::Dram::with_timing(
-                    &desc.id, size, base, timing,
-                )))
-            } else {
-                Ok(Arc::new(rhetsim_mem_dram::Dram::with_base(
-                    &desc.id, size, base,
-                )))
-            }
-        }
         "rhetsim-mem-sram" => {
             let size = cfg_usize(&desc.config, "size", 4096);
             let base = cfg_u64(&desc.config, "base", 0);

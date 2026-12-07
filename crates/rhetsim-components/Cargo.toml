@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 rhetsim-component = { workspace = true }
 rhetsim-io-uart = { workspace = true }
+rhetsim-mem-dram = { workspace = true }
