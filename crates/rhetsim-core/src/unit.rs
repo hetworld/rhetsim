@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 /// Unit ID：全局唯一，层次化命名
 /// 格式："soc0.arm_ss.core0"、"gpgpu0.sm[3].alu"
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnitId(String);
 
 impl UnitId {

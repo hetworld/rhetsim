@@ -1,5 +1,6 @@
 //! Generic Realizer assembly tests: descriptors, buses, units and realize().
 
+use rhetsim_component::ComponentCatalog;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::pcie_bus::{BarDesc, PcieEndpoint, PcieRootComplex};
 use rhetsim_core::error::OmniResult;
@@ -57,6 +58,35 @@ fn descriptors_and_known_kinds() {
     assert_eq!(cpu.version, "0.1.0");
     assert_eq!(cpu.default_fidelity(), FidelityLevel::Functional);
     assert!(registry.describe("missing").is_none());
+}
+
+#[test]
+fn realize_builds_uart_from_catalog() {
+    let manifest = load_from_str(
+        r#"
+name = "catalog"
+[[units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+[units.config]
+reg_shift = 2
+"#,
+    )
+    .expect("catalog manifest");
+
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(rhetsim_io_uart::uart_class().expect("UART class"))
+        .expect("catalog insert");
+    let realizer = Realizer::with_catalog(Arc::new(catalog));
+    let platform = realizer.realize(&manifest).expect("realize");
+
+    let unit = platform
+        .unit_reg
+        .get(&UnitId::new("uart0"))
+        .expect("UART unit");
+    let guard = unit.lock().expect("UART lock");
+    assert_eq!(guard.kind(), "rhetsim-io-uart");
 }
 
 #[test]

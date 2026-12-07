@@ -6,9 +6,12 @@
 //! registered by the composition root (the CLI), so this crate stays free of
 //! component dependencies.
 
+use crate::compat::catalog_from_registry;
 use crate::expander::Expander;
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, PcieEndpointDesc, UnitDesc};
 use crate::validator::Validator;
+use rhetsim_component::class::{ComponentClass, ComponentFactory};
+use rhetsim_component::{ComponentBuildCtx, ComponentCatalog};
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
     data_bus::DataBus,
@@ -214,6 +217,16 @@ impl ComponentRegistry {
         kinds.dedup();
         kinds
     }
+
+    /// Iterate over registered unit classes (legacy compatibility adapter).
+    pub fn iter_units(&self) -> impl Iterator<Item = &RegisteredUnit> {
+        self.units.values()
+    }
+
+    /// Iterate over registered memory classes (legacy compatibility adapter).
+    pub fn iter_memories(&self) -> impl Iterator<Item = &RegisteredMemory> {
+        self.memories.values()
+    }
 }
 
 impl Default for ComponentRegistry {
@@ -296,12 +309,42 @@ impl Platform {
 
 /// Realizer — 把 Manifest 转换为运行时 Platform
 pub struct Realizer {
+    /// PCIe endpoint/root-complex sidecar until A3 class factories cover them.
     registry: Arc<ComponentRegistry>,
+    /// Authoritative unit/memory class catalog.
+    catalog: Arc<ComponentCatalog>,
 }
 
 impl Realizer {
     pub fn new(registry: Arc<ComponentRegistry>) -> Self {
-        Self { registry }
+        let catalog = catalog_from_registry(Arc::clone(&registry))
+            .expect("legacy component registry should convert to a catalog");
+        Self {
+            registry,
+            catalog: Arc::new(catalog),
+        }
+    }
+
+    /// Build a realizer from an explicit catalog; only catalog classes are
+    /// available (the PCIe sidecar is empty).
+    pub fn with_catalog(catalog: Arc<ComponentCatalog>) -> Self {
+        Self {
+            registry: Arc::new(ComponentRegistry::new()),
+            catalog,
+        }
+    }
+
+    /// Build a realizer from a catalog plus a legacy registry sidecar for
+    /// PCIe endpoint/root-complex factories.
+    pub fn with_catalog_and_registry(
+        catalog: Arc<ComponentCatalog>,
+        registry: Arc<ComponentRegistry>,
+    ) -> Self {
+        Self { registry, catalog }
+    }
+
+    fn class(&self, kind: &str) -> Option<&ComponentClass> {
+        self.catalog.get(kind).map(|class| class.as_ref())
     }
 
     /// 组装平台；相对路径以当前目录为基准（兼容旧调用）。
@@ -333,57 +376,66 @@ impl Realizer {
         let mut requested_fidelity = BTreeMap::new();
         for desc in &expanded.units {
             requested_fidelity.insert(desc.id.clone(), desc.fidelity);
-            if let Some(component) = self.registry.describe(&desc.kind) {
-                fidelity.insert(desc.id.clone(), resolve_fidelity(desc, component)?);
+            if let Some(class) = self.class(&desc.kind) {
+                fidelity.insert(desc.id.clone(), resolve_fidelity(desc, &class.fidelities)?);
             }
         }
 
         // 1. 内存目标。
         let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
         for desc in &expanded.units {
-            if let Some(registered) = self.registry.memory(&desc.kind) {
-                let ctx = UnitBuildCtx {
-                    desc,
-                    manifest_dir,
-                    mem_bus: None,
-                    fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
-                };
-                let target = (registered.factory)(&ctx)?;
-                mem_targets.insert(desc.id.clone(), target);
-            }
+            let Some(class) = self.class(&desc.kind) else {
+                continue;
+            };
+            let ComponentFactory::Memory(factory) = &class.factory else {
+                continue;
+            };
+            let id = UnitId::new(desc.id.clone());
+            let ctx = ComponentBuildCtx {
+                id: &id,
+                kind: &desc.kind,
+                config: &desc.config,
+                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
+                manifest_dir,
+                mem_bus: None,
+            };
+            let built = factory(&ctx)?;
+            mem_targets.insert(desc.id.clone(), built.target);
         }
 
         // 2. 非可执行（addressable）单元。它们不依赖 MemBus，先建出来，
         //    以便把 MemTarget 句柄映射进总线。
         let mut unit_reg = UnitRegistry::new();
         for desc in &expanded.units {
-            if self.registry.memory(&desc.kind).is_some() {
+            let Some(class) = self.class(&desc.kind) else {
+                // Endpoint-only components are not executable units.
+                if self.registry.pcie_endpoint(&desc.kind).is_none()
+                    && self.registry.pcie_root_complex(&desc.kind).is_none()
+                {
+                    warnings.push(format!(
+                        "unknown unit kind '{}' for '{}'",
+                        desc.kind, desc.id
+                    ));
+                }
+                continue;
+            };
+            let ComponentFactory::Unit(factory) = &class.factory else {
+                continue;
+            };
+            if class.caps.contains(UnitCaps::EXECUTABLE) {
                 continue;
             }
-            match self.registry.unit(&desc.kind) {
-                Some(registered) if !registered.desc.caps.contains(UnitCaps::EXECUTABLE) => {
-                    let ctx = UnitBuildCtx {
-                        desc,
-                        manifest_dir,
-                        mem_bus: None,
-                        fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
-                    };
-                    let unit = (registered.factory)(&ctx)?;
-                    unit_reg.register(unit);
-                }
-                Some(_) => {}
-                None => {
-                    // Endpoint-only components are not executable units.
-                    if self.registry.pcie_endpoint(&desc.kind).is_none()
-                        && self.registry.pcie_root_complex(&desc.kind).is_none()
-                    {
-                        warnings.push(format!(
-                            "unknown unit kind '{}' for '{}'",
-                            desc.kind, desc.id
-                        ));
-                    }
-                }
-            }
+            let id = UnitId::new(desc.id.clone());
+            let ctx = ComponentBuildCtx {
+                id: &id,
+                kind: &desc.kind,
+                config: &desc.config,
+                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
+                manifest_dir,
+                mem_bus: None,
+            };
+            let unit = factory(&ctx)?;
+            unit_reg.register(unit);
         }
 
         // 3. Mem 总线：内存目标和 addressable 单元句柄。
@@ -511,23 +563,26 @@ impl Realizer {
 
         // 5. 可执行单元（需要 MemBus 注入）。
         for desc in &expanded.units {
-            if self.registry.memory(&desc.kind).is_some() {
-                continue;
-            }
-            let Some(registered) = self.registry.unit(&desc.kind) else {
+            let Some(class) = self.class(&desc.kind) else {
                 continue;
             };
-            if !registered.desc.caps.contains(UnitCaps::EXECUTABLE) {
+            let ComponentFactory::Unit(factory) = &class.factory else {
+                continue;
+            };
+            if !class.caps.contains(UnitCaps::EXECUTABLE) {
                 continue;
             }
             let mem_bus = find_bus_for_initiator(&desc.id, &buses.mem_buses, &expanded.buses);
-            let ctx = UnitBuildCtx {
-                desc,
+            let id = UnitId::new(desc.id.clone());
+            let ctx = ComponentBuildCtx {
+                id: &id,
+                kind: &desc.kind,
+                config: &desc.config,
+                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus,
-                fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
             };
-            let unit = (registered.factory)(&ctx)?;
+            let unit = factory(&ctx)?;
             unit_reg.register(unit);
         }
 
@@ -655,13 +710,12 @@ impl MemTarget for UnitMemHandle {
 }
 
 /// Resolve a unit's requested fidelity against the component's supported set.
-fn resolve_fidelity(desc: &UnitDesc, component: &ComponentDesc) -> OmniResult<FidelityLevel> {
+fn resolve_fidelity(desc: &UnitDesc, supported: &[FidelityLevel]) -> OmniResult<FidelityLevel> {
     match desc.fidelity {
         Some(request) => {
             let level = request.level();
-            if !component.fidelity.contains(&level) {
-                let supported = component
-                    .fidelity
+            if !supported.contains(&level) {
+                let names = supported
                     .iter()
                     .map(|level| level.name())
                     .collect::<Vec<_>>()
@@ -671,13 +725,16 @@ fn resolve_fidelity(desc: &UnitDesc, component: &ComponentDesc) -> OmniResult<Fi
                     desc.id,
                     request.name(),
                     level.name(),
-                    component.kind,
-                    supported
+                    desc.kind,
+                    names
                 )));
             }
             Ok(level)
         }
-        None => Ok(component.default_fidelity()),
+        None => Ok(supported
+            .first()
+            .copied()
+            .unwrap_or(FidelityLevel::Functional)),
     }
 }
 

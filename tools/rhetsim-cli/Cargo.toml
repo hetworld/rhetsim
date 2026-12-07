@@ -12,6 +12,8 @@ toml = "0.8"
 
 [dependencies]
 rhetsim-core     = { workspace = true }
+rhetsim-component = { workspace = true }
+rhetsim-components = { workspace = true }
 rhetsim-fdt      = { workspace = true }
 rhetsim-manifest = { workspace = true }
 rhetsim-dtb      = { workspace = true }

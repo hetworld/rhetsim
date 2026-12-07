@@ -1,5 +1,10 @@
 //! Minimal 16550-style UART component.
 
+use rhetsim_component::class::{
+    ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+};
+use rhetsim_component::ComponentConfig;
+use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::diag::trace as trace_cat;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
@@ -114,7 +119,7 @@ impl Uart {
             return None;
         }
         let stride = 1u64 << self.shift;
-        (offset % stride == 0).then(|| offset / stride)
+        offset.is_multiple_of(stride).then(|| offset / stride)
     }
 
     /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
@@ -222,7 +227,7 @@ impl Unit for Uart {
         &self.id
     }
     fn kind(&self) -> &'static str {
-        "uart-16550"
+        "rhetsim-io-uart"
     }
     fn caps(&self) -> UnitCaps {
         UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
@@ -508,5 +513,65 @@ mod tests {
         uart.read(RBR, MemAccessSize::U8).unwrap();
         assert!(count.load(Ordering::Relaxed) > before);
         uart.set_wake_hook(None);
+    }
+}
+
+/// Typed manifest configuration for the 16550-compatible UART.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UartConfig {
+    /// Register stride shift: 0 for byte-spaced 16550, 2 for reg-shift=2.
+    #[serde(default)]
+    pub reg_shift: u32,
+}
+
+impl ComponentConfig for UartConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.reg_shift >= 8 {
+            return Err(format!(
+                "reg_shift {} is invalid; expected a shift below 8",
+                self.reg_shift
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Component class metadata and factory for the UART.
+pub fn uart_class() -> Result<ComponentClass, ComponentError> {
+    ComponentClass::builder("rhetsim-io-uart", ComponentCategory::Io)
+        .version(env!("CARGO_PKG_VERSION"))
+        .caps(UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE)
+        .roles(&[ComponentRole::MmioDevice, ComponentRole::IrqSource])
+        .fidelities(&[FidelityLevel::Functional])
+        .models(&[ModelDesc::new("16550", FidelityLevel::Functional)])
+        .config::<UartConfig>()
+        .unit_factory(|ctx| {
+            let config = ctx.config::<UartConfig>()?;
+            Ok(Box::new(Uart::with_shift(
+                ctx.id.as_str(),
+                config.reg_shift,
+            )))
+        })
+        .build()
+}
+
+rhetsim_component::register_component!(uart_class, UART_CLASS_REGISTRATION);
+
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    #[test]
+    fn uart_class_metadata_and_typed_config() {
+        let class = uart_class().expect("UART class");
+        assert_eq!(class.kind, "rhetsim-io-uart");
+        assert_eq!(class.category, ComponentCategory::Io);
+        assert!(class.caps.contains(UnitCaps::ADDRESSABLE));
+        assert_eq!(class.default_fidelity(), FidelityLevel::Functional);
+
+        assert!((class.validate_config)(&serde_json::json!({"reg_shift": 2})).is_ok());
+        assert!((class.validate_config)(&serde_json::json!({"reg_shift": 8})).is_err());
+        assert!((class.validate_config)(&serde_json::json!({"unknown": 1})).is_err());
     }
 }

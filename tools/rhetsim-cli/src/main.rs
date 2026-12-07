@@ -172,19 +172,44 @@ fn main() {
     };
 
     if parsed.flag("--list-units") {
-        let registry = component_registry();
-        println!("Available unit kinds:");
-        for kind in registry.known_kinds() {
-            let levels = registry
-                .describe(kind)
-                .map(|desc| {
-                    desc.fidelity
+        let (catalog, registry) = match catalog_and_registry() {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("rhetsim-cli: {error}");
+                std::process::exit(1);
+            }
+        };
+        let mut kinds = std::collections::BTreeMap::new();
+        for kind in catalog.known_kinds() {
+            let levels = catalog
+                .get(kind)
+                .map(|class| {
+                    class
+                        .fidelities
                         .iter()
                         .map(|level| level.name())
                         .collect::<Vec<_>>()
                         .join(",")
                 })
                 .unwrap_or_default();
+            kinds.insert(kind.to_string(), levels);
+        }
+        for kind in registry.known_kinds() {
+            kinds.entry(kind.to_string()).or_insert_with(|| {
+                registry
+                    .describe(kind)
+                    .map(|desc| {
+                        desc.fidelity
+                            .iter()
+                            .map(|level| level.name())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default()
+            });
+        }
+        println!("Available unit kinds:");
+        for (kind, levels) in kinds {
             println!("  {kind}  [{levels}]");
         }
         return;
@@ -3707,7 +3732,6 @@ fn component_registry() -> ComponentRegistry {
     }
 
     for kind in [
-        "rhetsim-io-uart",
         "rhetsim-io-i2c-dw",
         "rhetsim-io-gpio-k230",
         "rhetsim-misc-k230-sysctl",
@@ -3757,12 +3781,22 @@ struct BuiltPlatform {
     checker: Option<Arc<MemChecker>>,
 }
 
+fn catalog_and_registry(
+) -> Result<(rhetsim_component::ComponentCatalog, Arc<ComponentRegistry>), String> {
+    let registry = Arc::new(component_registry());
+    let mut catalog = rhetsim_components::builtin_catalog().map_err(|error| error.to_string())?;
+    rhetsim_manifest::extend_catalog_from_registry(&mut catalog, Arc::clone(&registry))
+        .map_err(|error| error.to_string())?;
+    Ok((catalog, registry))
+}
+
 fn build_platform(
     manifest: &Manifest,
     manifest_dir: &Path,
     checker_mode: CheckerMode,
 ) -> Result<BuiltPlatform, String> {
-    let realizer = Realizer::new(Arc::new(component_registry()));
+    let (catalog, registry) = catalog_and_registry()?;
+    let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
     let platform = realizer
         .realize_with_dir(manifest, manifest_dir)
         .map_err(|error| error.to_string())?;
@@ -3929,10 +3963,6 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
                     &desc.id, vram_size,
                 )))
             }
-        }
-        "rhetsim-io-uart" => {
-            let shift = cfg_u64(&desc.config, "reg_shift", 0) as u32;
-            Ok(Box::new(rhetsim_io_uart::Uart::with_shift(&desc.id, shift)))
         }
         "rhetsim-io-i2c-dw" => {
             let base = cfg_u64(&desc.config, "base", 0x9140_5000);

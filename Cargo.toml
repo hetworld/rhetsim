@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/rhetsim-core",
+    "crates/rhetsim-component",
+    "crates/rhetsim-components",
     "crates/rhetsim-fdt",
     "crates/rhetsim-riscv-isa",
     "crates/rhetsim-manifest",
@@ -49,10 +51,13 @@ members = [
 
 [workspace.dependencies]
 rhetsim-core     = { path = "crates/rhetsim-core" }
+rhetsim-component = { path = "crates/rhetsim-component" }
+rhetsim-components = { path = "crates/rhetsim-components" }
 rhetsim-fdt      = { path = "crates/rhetsim-fdt" }
 rhetsim-riscv-isa = { path = "crates/rhetsim-riscv-isa" }
 rhetsim-manifest = { path = "crates/rhetsim-manifest" }
 rhetsim-io-i2c-dw = { path = "components/io/rhetsim-io-i2c-dw" }
+rhetsim-io-uart = { path = "components/io/rhetsim-io-uart" }
 rhetsim-io-k230-media = { path = "components/io/rhetsim-io-k230-media" }
 rhetsim-misc-k230 = { path = "components/misc/rhetsim-misc-k230" }
 rhetsim-dtb      = { path = "crates/rhetsim-dtb" }
@@ -64,6 +69,7 @@ serde            = { version = "1", features = ["derive"] }
 serde_json       = "1"
 thiserror        = "1"
 bitflags         = "2"
+linkme           = "0.3"
 log              = "0.4"
 tracing          = "0.1"
 goblin           = "0.9"

@@ -387,6 +387,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "linkme"
+version = "0.3.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a4e12fd3f6b22d5bc28beccac0f53bb35db4a897c6ddb709c4a0161f72eb6e"
+dependencies = [
+ "linkme-impl",
+]
+
+[[package]]
+name = "linkme-impl"
+version = "0.3.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cd04c256b1cd686a45898c8fd150c79b801d96a3eb7bae1075f9eb3b4b85c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -642,6 +662,8 @@ dependencies = [
  "rhetsim-accel-kpu",
  "rhetsim-accel-npu",
  "rhetsim-bus-pci",
+ "rhetsim-component",
+ "rhetsim-components",
  "rhetsim-core",
  "rhetsim-cpu-arm",
  "rhetsim-cpu-mock",
@@ -688,6 +710,25 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "rhetsim-component"
+version = "0.1.0"
+dependencies = [
+ "linkme",
+ "rhetsim-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "rhetsim-components"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-component",
+ "rhetsim-io-uart",
 ]
 
 [[package]]
@@ -851,7 +892,11 @@ dependencies = [
 name = "rhetsim-io-uart"
 version = "0.1.0"
 dependencies = [
+ "linkme",
+ "rhetsim-component",
  "rhetsim-core",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
@@ -859,6 +904,7 @@ dependencies = [
 name = "rhetsim-manifest"
 version = "0.1.0"
 dependencies = [
+ "rhetsim-component",
  "rhetsim-core",
  "rhetsim-cpu-mock",
  "rhetsim-fdt",

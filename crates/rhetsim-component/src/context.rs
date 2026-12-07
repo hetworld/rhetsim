@@ -1,0 +1,50 @@
+//! Build context passed to component factories.
+
+use crate::config::ComponentConfig;
+use rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::unit::UnitId;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Resources and metadata available while constructing a component.
+pub struct ComponentBuildCtx<'a> {
+    /// Fully qualified unit id.
+    pub id: &'a UnitId,
+    /// Canonical manifest kind.
+    pub kind: &'a str,
+    /// Raw manifest configuration object.
+    pub config: &'a serde_json::Value,
+    /// Resolved fidelity level.
+    pub fidelity: FidelityLevel,
+    /// Directory of the author manifest, for relative paths.
+    pub manifest_dir: &'a Path,
+    /// DMA/initiator memory bus, if the component participates in one.
+    pub mem_bus: Option<Arc<MemBus>>,
+}
+
+impl ComponentBuildCtx<'_> {
+    /// Decode the raw config into the component's typed configuration.
+    pub fn config<C: ComponentConfig>(&self) -> OmniResult<C> {
+        let empty = serde_json::Value::Object(serde_json::Map::new());
+        let value = if self.config.is_null() {
+            &empty
+        } else {
+            self.config
+        };
+        let config: C = serde_json::from_value(value.clone()).map_err(|error| {
+            OmniError::InvalidConfig(format!(
+                "unit '{}' (kind '{}'): {error}",
+                self.id, self.kind
+            ))
+        })?;
+        config.validate().map_err(|error| {
+            OmniError::InvalidConfig(format!(
+                "unit '{}' (kind '{}'): {error}",
+                self.id, self.kind
+            ))
+        })?;
+        Ok(config)
+    }
+}

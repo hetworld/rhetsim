@@ -1,0 +1,116 @@
+//! Built-in component catalog and self-registration.
+
+use crate::class::{ComponentCategory, ComponentClass, ComponentError};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// A function that constructs one component class.
+pub type ClassFactory = fn() -> Result<ComponentClass, ComponentError>;
+
+/// Distributed slice populated by `register_component!`.
+#[linkme::distributed_slice]
+pub static COMPONENT_CLASSES: [ClassFactory] = [..];
+
+/// Immutable catalog of component classes, keyed by canonical kind.
+#[derive(Default)]
+pub struct ComponentCatalog {
+    classes: BTreeMap<String, Arc<ComponentClass>>,
+}
+
+impl ComponentCatalog {
+    /// Create an empty catalog.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build the catalog from all linked component registrations.
+    pub fn builtin() -> Result<Self, ComponentError> {
+        let mut catalog = Self::new();
+        for factory in COMPONENT_CLASSES.iter() {
+            catalog.insert(factory()?)?;
+        }
+        Ok(catalog)
+    }
+
+    /// Insert a class; duplicate kinds are hard errors.
+    pub fn insert(&mut self, class: ComponentClass) -> Result<(), ComponentError> {
+        if self.classes.contains_key(&class.kind) {
+            return Err(ComponentError::DuplicateKind(class.kind));
+        }
+        self.classes.insert(class.kind.clone(), Arc::new(class));
+        Ok(())
+    }
+
+    /// Look up a class by canonical kind.
+    pub fn get(&self, kind: &str) -> Option<&Arc<ComponentClass>> {
+        self.classes.get(kind)
+    }
+
+    /// Sorted list of known kinds.
+    pub fn known_kinds(&self) -> Vec<&str> {
+        self.classes.keys().map(String::as_str).collect()
+    }
+
+    /// Classes in one category, sorted by kind.
+    pub fn by_category(&self, category: ComponentCategory) -> Vec<&Arc<ComponentClass>> {
+        self.classes
+            .values()
+            .filter(|class| class.category == category)
+            .collect()
+    }
+
+    /// Number of registered classes.
+    pub fn len(&self) -> usize {
+        self.classes.len()
+    }
+
+    /// Whether the catalog is empty.
+    pub fn is_empty(&self) -> bool {
+        self.classes.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::class::{ComponentCategory, ComponentRole};
+    use crate::context::ComponentBuildCtx;
+    use rhetsim_core::error::OmniResult;
+    use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+
+    struct Dummy {
+        id: UnitId,
+    }
+
+    impl Unit for Dummy {
+        fn id(&self) -> &UnitId {
+            &self.id
+        }
+        fn kind(&self) -> &'static str {
+            "dummy"
+        }
+        fn caps(&self) -> UnitCaps {
+            UnitCaps::empty()
+        }
+    }
+
+    fn dummy_class(kind: &str) -> ComponentClass {
+        ComponentClass::builder(kind, ComponentCategory::Misc)
+            .roles(&[ComponentRole::MmioDevice])
+            .unit_factory(|ctx: &ComponentBuildCtx<'_>| -> OmniResult<Box<dyn Unit>> {
+                Ok(Box::new(Dummy { id: ctx.id.clone() }))
+            })
+            .build()
+            .expect("dummy class")
+    }
+
+    #[test]
+    fn catalog_sorts_kinds_and_rejects_duplicates() {
+        let mut catalog = ComponentCatalog::new();
+        catalog.insert(dummy_class("b")).unwrap();
+        catalog.insert(dummy_class("a")).unwrap();
+        assert_eq!(catalog.known_kinds(), vec!["a", "b"]);
+        let err = catalog.insert(dummy_class("a")).unwrap_err();
+        assert!(matches!(err, ComponentError::DuplicateKind(kind) if kind == "a"));
+    }
+}

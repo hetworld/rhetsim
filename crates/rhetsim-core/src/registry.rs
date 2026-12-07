@@ -1,19 +1,20 @@
 //! UnitRegistry — 全局单元注册表
 
+use crate::error::{OmniError, OmniResult};
 use crate::unit::{Unit, UnitCaps, UnitId};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// 全局 Unit 注册表
 pub struct UnitRegistry {
-    units: HashMap<UnitId, Arc<Mutex<Box<dyn Unit>>>>,
+    units: BTreeMap<UnitId, Arc<Mutex<Box<dyn Unit>>>>,
 }
 
 impl UnitRegistry {
     /// 创建空的注册表
     pub fn new() -> Self {
         Self {
-            units: HashMap::new(),
+            units: BTreeMap::new(),
         }
     }
 
@@ -22,6 +23,16 @@ impl UnitRegistry {
         let id = unit.id().clone();
         self.units.insert(id.clone(), Arc::new(Mutex::new(unit)));
         id
+    }
+
+    /// 注册一个 Unit，拒绝重复 ID。
+    pub fn try_register(&mut self, unit: Box<dyn Unit>) -> OmniResult<UnitId> {
+        let id = unit.id().clone();
+        if self.units.contains_key(&id) {
+            return Err(OmniError::UnitAlreadyExists(id.to_string()));
+        }
+        self.units.insert(id.clone(), Arc::new(Mutex::new(unit)));
+        Ok(id)
     }
 
     /// 注销指定 ID 的 Unit

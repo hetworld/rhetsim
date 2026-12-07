@@ -1,0 +1,8 @@
+[package]
+name = "rhetsim-components"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rhetsim-component = { workspace = true }
+rhetsim-io-uart = { workspace = true }
