@@ -294,6 +294,20 @@ pub struct DomainRuntime {
     pub components: Vec<Component>,
 }
 
+/// Runtime state of the non-root domains realized by a boot that only
+/// executes the root domain (F1.3 passive-child plumbing).
+#[derive(Default)]
+pub struct ChildDomains {
+    /// Non-root domains in canonical plan order (parents before children).
+    pub domains: Vec<DomainRuntime>,
+    /// Qualified unit id -> resolved model fidelity.
+    pub fidelity: BTreeMap<String, FidelityLevel>,
+    /// Qualified unit id -> raw requested fidelity.
+    pub requested_fidelity: BTreeMap<String, Option<FidelityRequest>>,
+    /// Warnings collected while realizing child domains.
+    pub warnings: Vec<String>,
+}
+
 /// 运行时平台 — realize 的产物
 pub struct Platform {
     pub name: String,
@@ -476,33 +490,57 @@ impl Realizer {
         self.realize_expanded_domains(&expanded, manifest_dir, Some(manifest))
     }
 
+    fn check_expanded_with_catalog(&self, expanded: &ExpandedManifest) -> OmniResult<()> {
+        let validator = Validator::new();
+        let report = validator.validate_expanded_with_catalog(expanded, &self.catalog)?;
+        if report.is_ok() {
+            Ok(())
+        } else {
+            Err(rhetsim_core::error::OmniError::RealizeFailed(
+                report.errors.join("; "),
+            ))
+        }
+    }
+
+    fn realize_plans(
+        &self,
+        plans: &[DomainPlan<'_>],
+        manifest_dir: &Path,
+        fidelity: &mut BTreeMap<String, FidelityLevel>,
+        requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
+        warnings: &mut Vec<String>,
+    ) -> OmniResult<Vec<DomainRuntime>> {
+        let mut domains = Vec::with_capacity(plans.len());
+        for plan in plans {
+            domains.push(self.realize_domain(
+                plan,
+                manifest_dir,
+                fidelity,
+                requested_fidelity,
+                warnings,
+            )?);
+        }
+        Ok(domains)
+    }
+
     fn realize_expanded_domains(
         &self,
         expanded: &ExpandedManifest,
         manifest_dir: &Path,
         author: Option<&Manifest>,
     ) -> OmniResult<Platform> {
-        let validator = Validator::new();
-        let report = validator.validate_expanded_with_catalog(expanded, &self.catalog)?;
-        if !report.is_ok() {
-            return Err(rhetsim_core::error::OmniError::RealizeFailed(
-                report.errors.join("; "),
-            ));
-        }
+        self.check_expanded_with_catalog(expanded)?;
         let plans = expanded.domain_plan()?;
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
         let mut warnings = Vec::new();
-        let mut domains = Vec::with_capacity(plans.len());
-        for plan in &plans {
-            domains.push(self.realize_domain(
-                plan,
-                manifest_dir,
-                &mut fidelity,
-                &mut requested_fidelity,
-                &mut warnings,
-            )?);
-        }
+        let domains = self.realize_plans(
+            &plans,
+            manifest_dir,
+            &mut fidelity,
+            &mut requested_fidelity,
+            &mut warnings,
+        )?;
 
         let manifest = match author {
             Some(manifest) => manifest.clone(),
@@ -826,6 +864,43 @@ impl Realizer {
         manifest_dir: &Path,
     ) -> OmniResult<Platform> {
         self.realize_expanded_domains(expanded, manifest_dir, None)
+    }
+
+    /// Realize every non-root domain without realizing the root.
+    ///
+    /// The whole expanded document is validated against this realizer's
+    /// catalog first, so Passive domains with executable units and
+    /// cross-domain references fail here. Root units are never built; the
+    /// boot path owns the root runtime through [`crate::DomainView`].
+    pub fn realize_child_domains(
+        &self,
+        expanded: &ExpandedManifest,
+        manifest_dir: &Path,
+    ) -> OmniResult<ChildDomains> {
+        self.check_expanded_with_catalog(expanded)?;
+        let children: Vec<DomainPlan<'_>> = expanded
+            .domain_plan()?
+            .into_iter()
+            .filter(|plan| !plan.path.is_root())
+            .collect();
+
+        let mut fidelity = BTreeMap::new();
+        let mut requested_fidelity = BTreeMap::new();
+        let mut warnings = Vec::new();
+        let domains = self.realize_plans(
+            &children,
+            manifest_dir,
+            &mut fidelity,
+            &mut requested_fidelity,
+            &mut warnings,
+        )?;
+
+        Ok(ChildDomains {
+            domains,
+            fidelity,
+            requested_fidelity,
+            warnings,
+        })
     }
 }
 

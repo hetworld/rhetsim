@@ -97,7 +97,7 @@ help_section = "Manifest options"
 
 [[option]]
 name = "--list-domains"
-help = "List the expanded domain tree (id, parent, execution, unit/bus counts) and exit"
+help = "List the expanded domain tree (id, parent, execution, boot role, unit/bus counts) and exit"
 help_section = "Manifest options"
 
 [[option]]

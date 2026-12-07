@@ -24,8 +24,8 @@ pub use manifest::{
     BootDesc, BusDesc, FidelityRequest, IrqConnectionDesc, Manifest, MemTargetDesc, UnitDesc,
 };
 pub use realizer::{
-    ComponentDesc, ComponentRegistry, MemoryFactory, Platform, Realizer, RegisteredMemory,
-    RegisteredUnit, UnitBuildCtx, UnitFactory,
+    ChildDomains, ComponentDesc, ComponentRegistry, DomainRuntime, MemoryFactory, Platform,
+    Realizer, RegisteredMemory, RegisteredUnit, UnitBuildCtx, UnitFactory,
 };
 pub use validator::{ValidationReport, Validator};
 pub use view::DomainView;

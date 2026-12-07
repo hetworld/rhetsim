@@ -1,6 +1,6 @@
 //! F1.2 — domain-scoped view over an expanded manifest.
 
-use rhetsim_component::ExecutionBinding;
+use rhetsim_component::{DomainPath, ExecutionBinding};
 use rhetsim_manifest::{
     BusDesc, DomainDesc, DomainView, ExpandedManifest, ExpandedUnit, IrqConnectionDesc,
     MemTargetDesc,
@@ -198,4 +198,80 @@ fn root_view_rejects_manifest_without_root() {
     let orphan = expanded(vec![domain("dpu0", Some("root"), Vec::new(), Vec::new())]);
     let error = DomainView::root(&orphan).expect_err("missing root");
     assert!(error.to_string().contains("no root domain"));
+}
+
+#[test]
+fn at_selects_child_domain() {
+    let manifest = expanded(vec![
+        domain(
+            "root",
+            None,
+            vec![unit(
+                "uart0",
+                "rhetsim-io-uart",
+                serde_json::json!({"marker": 1}),
+            )],
+            vec![mem_bus("root-bus", "uart0", 0x1000, None)],
+        ),
+        domain(
+            "dpu0",
+            Some("root"),
+            vec![unit(
+                "uart0",
+                "rhetsim-io-uart",
+                serde_json::json!({"marker": 2}),
+            )],
+            vec![mem_bus("child-bus", "uart0", 0x2000, None)],
+        ),
+    ]);
+    let view = DomainView::at(&manifest, &DomainPath::new("dpu0")).expect("child view");
+    assert_eq!(view.path().as_str(), "dpu0");
+    assert_eq!(
+        view.unit("uart0").expect("child uart0").config["marker"],
+        serde_json::json!(2)
+    );
+    assert_eq!(view.buses().len(), 1);
+    assert_eq!(view.target_base("uart0"), Some(0x2000));
+    assert_eq!(view.name(), "view-test");
+}
+
+#[test]
+fn at_selects_nested_domain() {
+    let manifest = expanded(vec![
+        domain("root", None, Vec::new(), Vec::new()),
+        domain(
+            "dpu0",
+            Some("root"),
+            vec![unit("uart0", "rhetsim-io-uart", serde_json::Value::Null)],
+            Vec::new(),
+        ),
+        domain(
+            "sub0",
+            Some("dpu0"),
+            vec![unit("uart1", "rhetsim-io-uart", serde_json::Value::Null)],
+            Vec::new(),
+        ),
+    ]);
+    let view = DomainView::at(&manifest, &DomainPath::new("dpu0.sub0")).expect("nested view");
+    assert_eq!(view.path().as_str(), "dpu0.sub0");
+    assert_eq!(view.units()[0].id, "uart1");
+}
+
+#[test]
+fn at_rejects_unknown_domain() {
+    let manifest = expanded(vec![domain("root", None, Vec::new(), Vec::new())]);
+    let error = DomainView::at(&manifest, &DomainPath::new("missing")).expect_err("unknown domain");
+    assert!(error.to_string().contains("has no domain 'missing'"));
+}
+
+#[test]
+fn at_root_matches_root_view() {
+    let manifest = expanded(vec![
+        domain("root", None, Vec::new(), Vec::new()),
+        domain("dpu0", Some("root"), Vec::new(), Vec::new()),
+    ]);
+    let selected = DomainView::at(&manifest, &DomainPath::root()).expect("root by path");
+    let root = DomainView::root(&manifest).expect("root view");
+    assert_eq!(selected.path(), root.path());
+    assert_eq!(selected.units().len(), root.units().len());
 }

@@ -30,6 +30,21 @@ impl<'a> DomainView<'a> {
         Ok(Self { manifest, plan })
     }
 
+    /// Select a domain by its canonical path; validates the whole domain tree.
+    pub fn at(manifest: &'a ExpandedManifest, path: &DomainPath) -> OmniResult<Self> {
+        let plans = manifest.domain_plan()?;
+        let plan = plans
+            .into_iter()
+            .find(|plan| &plan.path == path)
+            .ok_or_else(|| {
+                OmniError::InvalidConfig(format!(
+                    "expanded manifest has no domain '{}'",
+                    path.as_str()
+                ))
+            })?;
+        Ok(Self { manifest, plan })
+    }
+
     /// Platform name.
     pub fn name(&self) -> &'a str {
         &self.manifest.name

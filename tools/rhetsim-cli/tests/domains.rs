@@ -14,7 +14,9 @@ fn temp_dir() -> PathBuf {
 }
 
 fn fixture(name: &str, contents: &str) -> PathBuf {
-    let path = temp_dir().join(format!("{name}.toml"));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = temp_dir().join(format!("{name}-{id}.toml"));
     std::fs::write(&path, contents).expect("write fixture");
     path
 }
@@ -78,13 +80,107 @@ name = "multi-boot"
 
 [boot]
 firmware = "missing.bin"
+kernel = "missing.bin"
+dtb = "missing.bin"
 
 [[domains]]
 id = "root"
 
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.units]]
+id = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+
 [[domains]]
 id = "dpu0"
 parent = "root"
+"#;
+
+const PASSIVE_CHILD_BOOT: &str = r#"
+schema_version = 2
+name = "passive-child-boot"
+
+[boot]
+firmware = "missing.bin"
+kernel = "missing.bin"
+dtb = "missing.bin"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.units]]
+id = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+"#;
+
+const PASSIVE_EXEC_CHILD_BOOT: &str = r#"
+schema_version = 2
+name = "passive-exec-child-boot"
+
+[boot]
+firmware = "missing.bin"
+kernel = "missing.bin"
+dtb = "missing.bin"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.units]]
+id = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
 "#;
 
 #[test]
@@ -99,14 +195,17 @@ fn list_domains_prints_v2_tree() {
     );
     assert!(stdout.contains("Domains (3) for 'two-domains'"), "{stdout}");
     assert!(stdout.contains("root  parent=-"), "{stdout}");
+    assert!(stdout.contains("boot=root"), "{stdout}");
     assert!(
         stdout.contains("dpu0  parent=root  execution=local(host_driven)"),
         "{stdout}"
     );
+    assert!(stdout.contains("boot=active(F1.4)"), "{stdout}");
     assert!(
         stdout.contains("dpu1  parent=root  execution=passive"),
         "{stdout}"
     );
+    assert!(stdout.contains("boot=passive"), "{stdout}");
 }
 
 #[test]
@@ -121,6 +220,7 @@ fn list_domains_expands_author_machine() {
     );
     assert!(stdout.contains("Domains (1) for 'riscv-virt'"), "{stdout}");
     assert!(stdout.contains("root  parent=-"), "{stdout}");
+    assert!(stdout.contains("boot=root"), "{stdout}");
 }
 
 #[test]
@@ -162,15 +262,44 @@ fn flatten_single_domain_v2() {
 }
 
 #[test]
-fn multi_domain_boot_reports_deferred() {
+fn active_child_boot_reports_f1_4_before_assets() {
     let path = fixture("multi-boot", MULTI_BOOT);
     let output = run(&[path.to_str().expect("path"), "--batch"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(
-        stderr.contains("multi-domain boot is not supported"),
+        stderr.contains("child domain 'dpu0' is not Passive"),
         "{stderr}"
     );
+    assert!(stderr.contains("ExecutionScope (F1.4)"), "{stderr}");
+    assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
+}
+
+#[test]
+fn passive_child_boot_reaches_asset_loading() {
+    let path = fixture("passive-child-boot", PASSIVE_CHILD_BOOT);
+    let output = run(&[path.to_str().expect("path"), "--batch"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(!stderr.contains("not Passive"), "{stderr}");
+    assert!(
+        !stderr.contains("Passive but contains executable unit"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Failed to read firmware"), "{stderr}");
+}
+
+#[test]
+fn passive_child_with_executable_unit_fails_before_assets() {
+    let path = fixture("passive-exec-child-boot", PASSIVE_EXEC_CHILD_BOOT);
+    let output = run(&[path.to_str().expect("path"), "--batch"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("is Passive but contains executable unit"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
 }
 
 #[test]

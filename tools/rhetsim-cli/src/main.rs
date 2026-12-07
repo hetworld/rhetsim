@@ -36,8 +36,8 @@ use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::Manifest;
 use rhetsim_manifest::{
-    ComponentDesc, ComponentRegistry, DomainView, ExpandedManifest, ExpandedUnit, FidelityRequest,
-    ManifestDocument, Realizer, UnitBuildCtx,
+    ChildDomains, ComponentDesc, ComponentRegistry, DomainView, ExpandedManifest, ExpandedUnit,
+    FidelityRequest, ManifestDocument, Realizer, UnitBuildCtx,
 };
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE};
 use rhetsim_runtime::scheduler::Scheduler;
@@ -416,8 +416,8 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let view = match boot_view(&expanded) {
-            Ok(view) => view,
+        let plan = match boot_plan(&expanded, manifest_dir) {
+            Ok(plan) => plan,
             Err(error) => {
                 error!(target: "cli", "{error}");
                 std::process::exit(1);
@@ -430,7 +430,7 @@ fn main() {
             parsed.num("--steps", 100_000_000u64)
         };
         boot_riscv_linux(
-            &view,
+            &plan,
             manifest_dir,
             &parsed,
             max_steps,
@@ -1459,23 +1459,27 @@ fn build_boot_dram(
     Ok((built.target, host))
 }
 
-/// Validate that an expanded document can boot as a single domain and return
-/// a domain-scoped view of the units/buses the RISC-V boot path consumes.
-/// Runs before any firmware/kernel/DTB/initrd read.
-pub(crate) fn boot_view(expanded: &ExpandedManifest) -> Result<DomainView<'_>, String> {
+/// Root plus the passive child domains a boot will realize but not execute.
+pub(crate) struct BootPlan<'a> {
+    pub(crate) root: DomainView<'a>,
+    pub(crate) child_views: Vec<DomainView<'a>>,
+    pub(crate) children: ChildDomains,
+}
+
+/// Validate an expanded document for multi-domain boot and realize passive
+/// child domains. Runs before any firmware/kernel/DTB/initrd read.
+pub(crate) fn boot_plan<'a>(
+    expanded: &'a ExpandedManifest,
+    manifest_dir: &Path,
+) -> Result<BootPlan<'a>, String> {
     if expanded.domains.is_empty() {
         return Err("expanded manifest has no domains".to_string());
     }
-    if expanded.domains.len() != 1 {
-        return Err(format!(
-            "multi-domain boot is not supported yet: '{}' has {} domains; \
-             multi-domain boot lands in F1.3",
-            expanded.name,
-            expanded.domains.len()
-        ));
-    }
 
-    let view =
+    let plans = expanded
+        .domain_plan()
+        .map_err(|error| format!("invalid domain tree: {error}"))?;
+    let root =
         DomainView::root(expanded).map_err(|error| format!("invalid domain tree: {error}"))?;
 
     for kind in [
@@ -1483,19 +1487,53 @@ pub(crate) fn boot_view(expanded: &ExpandedManifest) -> Result<DomainView<'_>, S
         "rhetsim-intc-clint",
         "rhetsim-intc-plic",
     ] {
-        if view.first_of_kind(kind).is_none() {
+        if root.first_of_kind(kind).is_none() {
             return Err(format!("boot requires a {kind} unit"));
         }
     }
-    if view.units_of_kind("rhetsim-cpu-riscv").next().is_none() {
+    if root.units_of_kind("rhetsim-cpu-riscv").next().is_none() {
         return Err("boot requires at least one rhetsim-cpu-riscv unit".to_string());
     }
 
-    Ok(view)
+    let child_plans: Vec<&rhetsim_manifest::DomainPlan<'_>> =
+        plans.iter().filter(|plan| !plan.path.is_root()).collect();
+    for plan in &child_plans {
+        if plan.execution != ExecutionBinding::Passive {
+            return Err(format!(
+                "child domain '{}' is not Passive; active child domain boot \
+                 requires ExecutionScope (F1.4)",
+                plan.path.as_str()
+            ));
+        }
+    }
+
+    let mut child_views = Vec::with_capacity(child_plans.len());
+    for plan in &child_plans {
+        child_views.push(
+            DomainView::at(expanded, &plan.path)
+                .map_err(|error| format!("invalid domain tree: {error}"))?,
+        );
+    }
+
+    let children = if child_views.is_empty() {
+        ChildDomains::default()
+    } else {
+        let (catalog, registry) = catalog_and_registry()?;
+        let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
+        realizer
+            .realize_child_domains(expanded, manifest_dir)
+            .map_err(|error| error.to_string())?
+    };
+
+    Ok(BootPlan {
+        root,
+        child_views,
+        children,
+    })
 }
 
 pub(crate) fn boot_riscv_linux(
-    view: &DomainView<'_>,
+    plan: &BootPlan<'_>,
     manifest_dir: &Path,
     parsed: &ParsedArgs,
     max_steps: u64,
@@ -1503,6 +1541,26 @@ pub(crate) fn boot_riscv_linux(
     diag: &logging::Options,
     timeline_output: Option<&timeline::TimelineOutput>,
 ) {
+    let view = &plan.root;
+    if !plan.child_views.is_empty() {
+        info!(
+            target: "boot",
+            "passive child domains: {} (realized, not executed)",
+            plan.child_views.len()
+        );
+        for child in &plan.child_views {
+            info!(
+                target: "boot",
+                "  {}  units={}  boot=passive",
+                child.path().as_str(),
+                child.units().len()
+            );
+        }
+    }
+    for warning in &plan.children.warnings {
+        warn!(target: "boot", "child domain warning: {warning}");
+    }
+
     let boot = view.boot();
     let mem_dumps = parse_mem_dumps(parsed);
     let mem_bin_dumps = parse_mem_bin_dumps(parsed);
@@ -3971,6 +4029,16 @@ fn binding_label(binding: ExecutionBinding) -> String {
     }
 }
 
+fn boot_role(plan: &rhetsim_manifest::DomainPlan<'_>) -> &'static str {
+    if plan.path.is_root() {
+        "root"
+    } else if plan.execution == ExecutionBinding::Passive {
+        "passive"
+    } else {
+        "active(F1.4)"
+    }
+}
+
 fn print_domains(
     expanded: &rhetsim_manifest::ExpandedManifest,
     plans: &[rhetsim_manifest::DomainPlan<'_>],
@@ -3995,13 +4063,14 @@ fn print_domains(
             format!("{declared} (effective {effective})")
         };
         println!(
-            "{}{}  parent={}  execution={}  units={}  buses={}",
+            "{}{}  parent={}  execution={}  units={}  buses={}  boot={}",
             "  ".repeat(depth),
             plan.path.as_str(),
             parent,
             execution,
             plan.domain.units.len(),
-            plan.domain.buses.len()
+            plan.domain.buses.len(),
+            boot_role(plan)
         );
     }
 }
@@ -4705,5 +4774,162 @@ mod options_tests {
         let error = super::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--no-jit=true"]))
             .expect_err("flag value accepted");
         assert!(error.contains("--no-jit"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod boot_plan_tests {
+    use super::*;
+
+    const ROOT_UNITS: &str = r#"
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.units]]
+id = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+"#;
+
+    fn manifest_of(child: &str) -> ExpandedManifest {
+        let text = format!(
+            r#"
+schema_version = 2
+name = "plan"
+
+[[domains]]
+id = "root"
+{ROOT_UNITS}
+{child}
+"#
+        );
+        let loaded = rhetsim_manifest::load_document_from_str(&text).expect("parse manifest");
+        let ManifestDocument::Expanded(expanded) = loaded.document else {
+            panic!("expected expanded manifest");
+        };
+        expanded
+    }
+
+    fn plan_error(expanded: &ExpandedManifest) -> String {
+        match boot_plan(expanded, Path::new("")) {
+            Ok(_) => panic!("boot plan unexpectedly succeeded"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn single_domain_root_plan_has_no_children() {
+        let expanded = manifest_of("");
+        let plan = boot_plan(&expanded, Path::new("")).expect("single-domain plan");
+        assert!(plan.root.path().is_root());
+        assert!(plan.child_views.is_empty());
+        assert!(plan.children.domains.is_empty());
+    }
+
+    #[test]
+    fn passive_child_is_realized() {
+        let expanded = manifest_of(
+            r#"
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+"#,
+        );
+        let plan = boot_plan(&expanded, Path::new("")).expect("passive child plan");
+        assert_eq!(plan.child_views.len(), 1);
+        assert_eq!(plan.children.domains.len(), 1);
+        assert_eq!(plan.children.domains[0].path.as_str(), "dpu0");
+    }
+
+    #[test]
+    fn empty_passive_child_is_realized() {
+        let expanded = manifest_of(
+            r#"
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+"#,
+        );
+        let plan = boot_plan(&expanded, Path::new("")).expect("empty passive child");
+        assert_eq!(plan.children.domains.len(), 1);
+        assert!(plan.children.domains[0].units.all_ids().is_empty());
+    }
+
+    #[test]
+    fn active_child_is_rejected() {
+        let expanded = manifest_of(
+            r#"
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = { local = "host_driven" }
+"#,
+        );
+        let error = plan_error(&expanded);
+        assert!(
+            error.contains("child domain 'dpu0' is not Passive"),
+            "{error}"
+        );
+        assert!(error.contains("ExecutionScope (F1.4)"), "{error}");
+    }
+
+    #[test]
+    fn passive_child_with_executable_unit_is_rejected() {
+        let expanded = manifest_of(
+            r#"
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
+"#,
+        );
+        let error = plan_error(&expanded);
+        assert!(
+            error.contains("is Passive but contains executable unit"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn root_preflight_runs_before_child_policy() {
+        let text = r#"
+schema_version = 2
+name = "plan"
+
+[[domains]]
+id = "root"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = { local = "host_driven" }
+"#;
+        let loaded = rhetsim_manifest::load_document_from_str(text).expect("parse manifest");
+        let ManifestDocument::Expanded(expanded) = loaded.document else {
+            panic!("expected expanded manifest");
+        };
+        let error = plan_error(&expanded);
+        assert!(
+            error.contains("boot requires a rhetsim-mem-dram unit"),
+            "{error}"
+        );
     }
 }
