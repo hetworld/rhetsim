@@ -7,12 +7,15 @@
 //! component dependencies.
 
 use crate::compat::catalog_from_registry;
-use crate::expanded::ExpandedUnit;
+use crate::expanded::{DomainDesc, ExpandedManifest, ExpandedUnit};
 use crate::expander::Expander;
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, PcieEndpointDesc, UnitDesc};
 use crate::validator::Validator;
 use rhetsim_component::class::{ComponentClass, ComponentFactory};
-use rhetsim_component::{ComponentBuildCtx, ComponentCatalog};
+use rhetsim_component::{
+    Component, ComponentBuildCtx, ComponentCatalog, DomainPath, ExecutionBinding,
+    ResolvedExecution, ScopedUnitRegistry,
+};
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
     data_bus::DataBus,
@@ -269,12 +272,26 @@ impl Default for BusSet {
     }
 }
 
+/// Runtime state of one domain.
+pub struct DomainRuntime {
+    /// Domain path.
+    pub path: DomainPath,
+    /// Domain-scoped unit registry.
+    pub units: ScopedUnitRegistry,
+    /// Domain-local buses.
+    pub buses: BusSet,
+    /// Domain-local IRQ router.
+    pub irq_router: IrqRouter,
+    /// Resolved domain execution binding.
+    pub execution: ResolvedExecution,
+    /// Realized component metadata.
+    pub components: Vec<Component>,
+}
+
 /// 运行时平台 — realize 的产物
 pub struct Platform {
     pub name: String,
-    pub unit_reg: UnitRegistry,
-    pub buses: BusSet,
-    pub irq_router: IrqRouter,
+    pub domains: Vec<DomainRuntime>,
     pub boot: BootDesc,
     pub manifest: Manifest,
     /// Unit id -> resolved model fidelity.
@@ -286,6 +303,58 @@ pub struct Platform {
 }
 
 impl Platform {
+    /// Root domain.
+    pub fn root(&self) -> &DomainRuntime {
+        self.domains
+            .iter()
+            .find(|domain| domain.path.is_root())
+            .expect("platform has no root domain")
+    }
+
+    /// Mutable root domain.
+    pub fn root_mut(&mut self) -> &mut DomainRuntime {
+        self.domains
+            .iter_mut()
+            .find(|domain| domain.path.is_root())
+            .expect("platform has no root domain")
+    }
+
+    /// Root unit registry (compatibility accessor).
+    pub fn unit_reg(&self) -> &UnitRegistry {
+        self.root().units.inner()
+    }
+
+    /// Root bus set (compatibility accessor).
+    pub fn buses(&self) -> &BusSet {
+        &self.root().buses
+    }
+
+    /// Root IRQ router (compatibility accessor).
+    pub fn irq_router(&self) -> &IrqRouter {
+        &self.root().irq_router
+    }
+
+    /// Find a unit in any domain.
+    pub fn unit(&self, id: &UnitId) -> Option<Arc<Mutex<Box<dyn Unit>>>> {
+        self.domains.iter().find_map(|domain| domain.units.get(id))
+    }
+
+    /// All units across domains, in domain order.
+    pub fn all_units(&self) -> Vec<Arc<Mutex<Box<dyn Unit>>>> {
+        self.domains
+            .iter()
+            .flat_map(|domain| domain.units.inner().all_units())
+            .collect()
+    }
+
+    /// All executable units across domains.
+    pub fn executable_units(&self) -> Vec<Arc<Mutex<Box<dyn Unit>>>> {
+        self.domains
+            .iter()
+            .flat_map(|domain| domain.units.inner().executable_units())
+            .collect()
+    }
+
     pub fn hot_add(
         &mut self,
         _unit: UnitDesc,
@@ -379,6 +448,7 @@ impl Realizer {
                 "expanded manifest has no root domain".to_string(),
             )
         })?;
+        let domain = DomainPath::root();
         let mut warnings = Vec::new();
 
         // Resolve the requested fidelity for every declared unit. Unknown kinds
@@ -407,6 +477,7 @@ impl Realizer {
             let id = UnitId::new(desc.id.clone());
             let ctx = ComponentBuildCtx {
                 id: &id,
+                domain: &domain,
                 kind: &desc.kind,
                 config: &desc.config,
                 backend: desc.backend,
@@ -444,6 +515,7 @@ impl Realizer {
             let id = UnitId::new(desc.id.clone());
             let ctx = ComponentBuildCtx {
                 id: &id,
+                domain: &domain,
                 kind: &desc.kind,
                 config: &desc.config,
                 backend: desc.backend,
@@ -596,6 +668,7 @@ impl Realizer {
             let id = UnitId::new(desc.id.clone());
             let ctx = ComponentBuildCtx {
                 id: &id,
+                domain: &domain,
                 kind: &desc.kind,
                 config: &desc.config,
                 backend: desc.backend,
@@ -617,24 +690,11 @@ impl Realizer {
             &mut warnings,
         );
 
-        let mut platform = Platform {
-            name: manifest.name.clone(),
-            unit_reg,
-            buses,
-            irq_router,
-            boot: manifest.boot.clone(),
-            manifest: manifest.clone(),
-            fidelity,
-            requested_fidelity,
-            warnings,
-        };
-
-        // 7. 让每个单元完成 realize。
-        let ids = platform.unit_reg.all_ids();
+        // 7. 让根域的每个单元完成 realize。
+        let ids = unit_reg.all_ids();
         for id in ids {
-            if let Some(unit) = platform.unit_reg.get(&id) {
-                let mem_bus =
-                    find_bus_for_initiator(id.as_str(), &platform.buses.mem_buses, &root.buses);
+            if let Some(unit) = unit_reg.get(&id) {
+                let mem_bus = find_bus_for_initiator(id.as_str(), &buses.mem_buses, &root.buses);
                 let mut guard = unit.lock().map_err(|_| {
                     rhetsim_core::error::OmniError::RealizeFailed(format!(
                         "unit registry mutex poisoned while realizing '{id}'"
@@ -643,15 +703,465 @@ impl Realizer {
                 let mut ctx = RealizeCtx {
                     mem_space: None,
                     mem_bus,
-                    irq_router: &mut platform.irq_router,
-                    registry: &platform.unit_reg,
+                    irq_router: &mut irq_router,
+                    registry: &unit_reg,
                 };
                 guard.realize(&mut ctx)?;
             }
         }
 
+        let components = collect_components(
+            &root.units,
+            &root.execution,
+            &self.catalog,
+            &DomainPath::root(),
+        )?;
+        let domain_execution = resolve_domain_execution(root.execution);
+        let root_domain = DomainRuntime {
+            path: DomainPath::root(),
+            units: ScopedUnitRegistry::from_registry(DomainPath::root(), unit_reg),
+            buses,
+            irq_router,
+            execution: domain_execution,
+            components,
+        };
+        let platform = Platform {
+            name: manifest.name.clone(),
+            domains: vec![root_domain],
+            boot: manifest.boot.clone(),
+            manifest: manifest.clone(),
+            fidelity,
+            requested_fidelity,
+            warnings,
+        };
+
         Ok(platform)
     }
+
+    /// Realize a manually built expanded manifest, including child domains.
+    ///
+    /// A1 keeps the boot path root-only; this entry point exists for domain
+    /// conformance tests and the future multi-domain boot (A2).
+    pub fn realize_expanded(
+        &self,
+        expanded: &ExpandedManifest,
+        manifest_dir: &Path,
+    ) -> OmniResult<Platform> {
+        let root = expanded
+            .domains
+            .iter()
+            .find(|domain| domain.id == "root")
+            .ok_or_else(|| {
+                rhetsim_core::error::OmniError::RealizeFailed(
+                    "expanded manifest has no root domain".to_string(),
+                )
+            })?;
+        let root_manifest = Manifest {
+            name: expanded.name.clone(),
+            templates: Vec::new(),
+            units: root.units.iter().map(expanded_to_unit_desc).collect(),
+            buses: root.buses.clone(),
+            boot: expanded.boot.clone(),
+        };
+        let mut platform = self.realize_with_dir(&root_manifest, manifest_dir)?;
+        let root_components = collect_components(
+            &root.units,
+            &root.execution,
+            &self.catalog,
+            &DomainPath::root(),
+        )?;
+        let root_runtime = platform.root_mut();
+        root_runtime.components = root_components;
+        root_runtime.execution = resolve_domain_execution(root.execution);
+        for domain in expanded.domains.iter().filter(|domain| domain.id != "root") {
+            let binding = if domain.execution == ExecutionBinding::Inherit {
+                root.execution
+            } else {
+                domain.execution
+            };
+            let runtime = self.realize_child_domain(
+                domain,
+                binding,
+                manifest_dir,
+                &mut platform.fidelity,
+                &mut platform.requested_fidelity,
+                &mut platform.warnings,
+            )?;
+            platform.domains.push(runtime);
+        }
+        Ok(platform)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn realize_child_domain(
+        &self,
+        domain: &DomainDesc,
+        binding: ExecutionBinding,
+        manifest_dir: &Path,
+        fidelity: &mut BTreeMap<String, FidelityLevel>,
+        requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
+        warnings: &mut Vec<String>,
+    ) -> OmniResult<DomainRuntime> {
+        let path = DomainPath::new(domain.id.clone());
+        let buses_desc = domain
+            .buses
+            .iter()
+            .map(|bus| qualify_bus(bus, &path))
+            .collect::<Vec<_>>();
+
+        for desc in &domain.units {
+            let id = path.qualify(&desc.id);
+            requested_fidelity.insert(id.to_string(), desc.fidelity);
+            if let Some(class) = self.class(&desc.kind) {
+                fidelity.insert(
+                    id.to_string(),
+                    resolve_fidelity(
+                        &id.to_string(),
+                        &desc.kind,
+                        desc.fidelity,
+                        &class.fidelities,
+                    )?,
+                );
+            }
+        }
+
+        let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
+        for desc in &domain.units {
+            let Some(class) = self.class(&desc.kind) else {
+                continue;
+            };
+            let ComponentFactory::Memory(factory) = &class.factory else {
+                continue;
+            };
+            let id = path.qualify(&desc.id);
+            let ctx = ComponentBuildCtx {
+                id: &id,
+                domain: &path,
+                kind: &desc.kind,
+                config: &desc.config,
+                backend: desc.backend,
+                timing: desc.timing,
+                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
+                manifest_dir,
+                mem_bus: None,
+            };
+            let built = factory(&ctx)?;
+            mem_targets.insert(id.to_string(), built.target);
+        }
+
+        let mut unit_reg = UnitRegistry::new();
+        for desc in &domain.units {
+            let Some(class) = self.class(&desc.kind) else {
+                warnings.push(format!(
+                    "unknown unit kind '{}' for '{}'",
+                    desc.kind, desc.id
+                ));
+                continue;
+            };
+            let ComponentFactory::Unit(factory) = &class.factory else {
+                continue;
+            };
+            if class.caps.contains(UnitCaps::EXECUTABLE) {
+                continue;
+            }
+            let id = path.qualify(&desc.id);
+            let ctx = ComponentBuildCtx {
+                id: &id,
+                domain: &path,
+                kind: &desc.kind,
+                config: &desc.config,
+                backend: desc.backend,
+                timing: desc.timing,
+                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
+                manifest_dir,
+                mem_bus: None,
+            };
+            let unit = factory(&ctx)?;
+            unit_reg.register(unit);
+        }
+
+        let mut buses = BusSet::new();
+        for bus_desc in &buses_desc {
+            match bus_desc {
+                BusDesc::Mem { id, targets, .. } => {
+                    let mut bus = MemBus::new(id.clone());
+                    for target_desc in targets {
+                        let target = mem_targets.get(&target_desc.unit).cloned().or_else(|| {
+                            let unit = unit_reg.get(&UnitId::new(target_desc.unit.clone()))?;
+                            let addressable = unit
+                                .lock()
+                                .map(|guard| guard.as_mem_target().is_some())
+                                .unwrap_or(false);
+                            addressable.then(|| {
+                                Arc::new(UnitMemHandle {
+                                    unit: Arc::clone(&unit),
+                                }) as Arc<dyn MemTarget>
+                            })
+                        });
+                        match target {
+                            Some(target) => {
+                                if let Err(error) = bus.map(
+                                    Arc::clone(&target),
+                                    target_desc.base,
+                                    MemAttrs::rw(),
+                                    None,
+                                ) {
+                                    warnings.push(format!(
+                                        "mem bus '{id}': map '{}' at 0x{:x}: {error}",
+                                        target_desc.unit, target_desc.base
+                                    ));
+                                }
+                            }
+                            None => warnings.push(format!(
+                                "mem bus '{id}': target '{}' is not a registered memory or addressable unit",
+                                target_desc.unit
+                            )),
+                        }
+                    }
+                    buses.mem_buses.insert(id.clone(), Arc::new(bus));
+                }
+                BusDesc::Irq { .. } => {}
+                BusDesc::Sync {
+                    id,
+                    participants,
+                    time_quantum_ns,
+                } => {
+                    let mut bus = SyncBus::new(id.clone(), *time_quantum_ns);
+                    for participant in participants {
+                        bus.add_participant(UnitId::new(participant.clone()));
+                    }
+                    buses.sync_buses.insert(id.clone(), bus);
+                }
+                BusDesc::Reset { id, .. } => {
+                    buses
+                        .reset_buses
+                        .insert(id.clone(), ResetBus::new(id.clone()));
+                }
+                BusDesc::Power { id, .. } => {
+                    buses
+                        .power_buses
+                        .insert(id.clone(), PowerBus::new(id.clone()));
+                }
+                BusDesc::Data { id, .. } => {
+                    buses
+                        .data_buses
+                        .insert(id.clone(), DataBus::new(id.clone()));
+                }
+                BusDesc::Interconnect { id, addr_mode, .. } => {
+                    let bus = match addr_mode.as_str() {
+                        "windowed" => InterconnectBus::new_windowed(id.clone()),
+                        _ => InterconnectBus::new_unified(id.clone()),
+                    };
+                    buses.interconnect_buses.insert(id.clone(), bus);
+                }
+                BusDesc::Pcie { id, .. } => {
+                    buses
+                        .pcie_buses
+                        .insert(id.clone(), PcieBus::new(id.clone()));
+                }
+            }
+        }
+
+        let mut irq_router = IrqRouter::new();
+        for desc in &domain.units {
+            let Some(class) = self.class(&desc.kind) else {
+                continue;
+            };
+            let ComponentFactory::Unit(factory) = &class.factory else {
+                continue;
+            };
+            if !class.caps.contains(UnitCaps::EXECUTABLE) {
+                continue;
+            }
+            let id = path.qualify(&desc.id);
+            let mem_bus = find_bus_for_initiator(id.as_str(), &buses.mem_buses, &buses_desc);
+            let ctx = ComponentBuildCtx {
+                id: &id,
+                domain: &path,
+                kind: &desc.kind,
+                config: &desc.config,
+                backend: desc.backend,
+                timing: desc.timing,
+                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
+                manifest_dir,
+                mem_bus,
+            };
+            let unit = factory(&ctx)?;
+            unit_reg.register(unit);
+        }
+
+        wire_irq_buses(
+            &buses_desc,
+            &unit_reg,
+            &mut buses,
+            &mut irq_router,
+            warnings,
+        );
+        for id in unit_reg.all_ids() {
+            if let Some(unit) = unit_reg.get(&id) {
+                let mem_bus = find_bus_for_initiator(id.as_str(), &buses.mem_buses, &buses_desc);
+                let mut guard = unit.lock().map_err(|_| {
+                    rhetsim_core::error::OmniError::RealizeFailed(format!(
+                        "unit registry mutex poisoned while realizing '{id}'"
+                    ))
+                })?;
+                let mut ctx = RealizeCtx {
+                    mem_space: None,
+                    mem_bus,
+                    irq_router: &mut irq_router,
+                    registry: &unit_reg,
+                };
+                guard.realize(&mut ctx)?;
+            }
+        }
+
+        let components = collect_components(&domain.units, &binding, &self.catalog, &path)?;
+        Ok(DomainRuntime {
+            path: path.clone(),
+            units: ScopedUnitRegistry::from_registry(path, unit_reg),
+            buses,
+            irq_router,
+            execution: resolve_domain_execution(binding),
+            components,
+        })
+    }
+}
+
+fn qualify_ref(path: &DomainPath, reference: &str) -> String {
+    path.qualify(reference).to_string()
+}
+
+fn qualify_list(path: &DomainPath, references: &[String]) -> Vec<String> {
+    references
+        .iter()
+        .map(|reference| qualify_ref(path, reference))
+        .collect()
+}
+
+fn qualify_bus(bus: &BusDesc, path: &DomainPath) -> BusDesc {
+    let mut bus = bus.clone();
+    match &mut bus {
+        BusDesc::Mem {
+            initiators,
+            targets,
+            ..
+        } => {
+            *initiators = qualify_list(path, initiators);
+            for target in targets {
+                target.unit = qualify_ref(path, &target.unit);
+                if let Some(visible_to) = &mut target.visible_to {
+                    *visible_to = qualify_list(path, visible_to);
+                }
+            }
+        }
+        BusDesc::Irq { connections, .. } => {
+            for connection in connections {
+                connection.from = qualify_ref(path, &connection.from);
+                connection.to = qualify_ref(path, &connection.to);
+            }
+        }
+        BusDesc::Data {
+            producers,
+            consumers,
+            ..
+        } => {
+            *producers = qualify_list(path, producers);
+            *consumers = qualify_list(path, consumers);
+        }
+        BusDesc::Sync { participants, .. } => {
+            *participants = qualify_list(path, participants);
+        }
+        BusDesc::Pcie {
+            root_complex,
+            endpoints,
+            ..
+        } => {
+            *root_complex = qualify_ref(path, root_complex);
+            for endpoint in endpoints {
+                endpoint.unit = qualify_ref(path, &endpoint.unit);
+            }
+        }
+        BusDesc::Reset { connections, .. } => {
+            for connection in connections {
+                connection.from = qualify_ref(path, &connection.from);
+                connection.to = qualify_ref(path, &connection.to);
+            }
+        }
+        BusDesc::Power { connections, .. } => {
+            for connection in connections {
+                connection.controller = qualify_ref(path, &connection.controller);
+                connection.target = qualify_ref(path, &connection.target);
+            }
+        }
+        BusDesc::Interconnect { nodes, .. } => {
+            *nodes = qualify_list(path, nodes);
+        }
+    }
+    bus
+}
+
+fn resolve_domain_execution(binding: ExecutionBinding) -> ResolvedExecution {
+    ResolvedExecution {
+        binding,
+        scope: None,
+        mode: match binding {
+            ExecutionBinding::Local(kind) => Some(kind),
+            _ => None,
+        },
+    }
+}
+
+fn resolve_unit_execution(
+    domain: ExecutionBinding,
+    unit: Option<ExecutionBinding>,
+    class: ExecutionBinding,
+) -> ResolvedExecution {
+    let binding = unit
+        .or_else(|| (class != ExecutionBinding::Inherit).then_some(class))
+        .unwrap_or(domain);
+    resolve_domain_execution(binding)
+}
+
+fn collect_components(
+    units: &[ExpandedUnit],
+    domain_execution: &ExecutionBinding,
+    catalog: &ComponentCatalog,
+    path: &DomainPath,
+) -> OmniResult<Vec<Component>> {
+    let mut components = Vec::new();
+    let mut singleton_seen: BTreeMap<String, UnitId> = BTreeMap::new();
+    for unit in units {
+        let Some(class) = catalog.get(&unit.kind) else {
+            continue;
+        };
+        let id = path.qualify(&unit.id);
+        let execution =
+            resolve_unit_execution(*domain_execution, unit.execution, class.default_execution);
+        if matches!(execution.binding, ExecutionBinding::Passive)
+            && class.caps.contains(UnitCaps::EXECUTABLE)
+        {
+            return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
+                "unit '{}' is executable but its execution binding is Passive",
+                id
+            )));
+        }
+        if class.singleton {
+            if let Some(previous) = singleton_seen.insert(class.kind.clone(), id.clone()) {
+                return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
+                    "singleton component '{}' is instantiated more than once in a domain ('{}' and '{}')",
+                    class.kind, previous, id
+                )));
+            }
+        }
+        components.push(Component {
+            id,
+            class_kind: class.kind.clone(),
+            domain: path.clone(),
+            singleton: class.singleton,
+            execution,
+        });
+    }
+    Ok(components)
 }
 
 /// 把 addressable 单元的 `MemTarget` 视图包装成可放进 MemBus 的句柄。

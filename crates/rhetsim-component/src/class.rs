@@ -2,10 +2,12 @@
 
 use crate::config::{validate_config_impl, ComponentConfig};
 use crate::context::ComponentBuildCtx;
+use crate::execution::{ExecutionBinding, ResolvedExecution};
+use crate::registry::DomainPath;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::mem::MemTarget;
-use rhetsim_core::unit::{Unit, UnitCaps};
+use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::Arc;
 
 /// Errors raised while building the catalog or a component class.
@@ -124,6 +126,8 @@ pub struct ComponentClass {
     pub fidelities: Vec<FidelityLevel>,
     /// At most one instance per domain when true.
     pub singleton: bool,
+    /// Default execution binding when the manifest does not override it.
+    pub default_execution: ExecutionBinding,
     /// Rust type name of the typed configuration.
     pub config_type: &'static str,
     /// Validates a raw manifest config object.
@@ -146,6 +150,7 @@ impl ComponentClass {
             models: Vec::new(),
             fidelities: vec![FidelityLevel::Functional],
             singleton: false,
+            default_execution: ExecutionBinding::Inherit,
             config_type: "",
             validate_config: |_| Ok(()),
             schema_json: None,
@@ -162,6 +167,21 @@ impl ComponentClass {
     }
 }
 
+/// Metadata for a realized component instance within a domain.
+#[derive(Debug, Clone)]
+pub struct Component {
+    /// Fully qualified unit id.
+    pub id: UnitId,
+    /// Canonical class kind.
+    pub class_kind: String,
+    /// Owning domain.
+    pub domain: DomainPath,
+    /// Singleton policy from the class.
+    pub singleton: bool,
+    /// Resolved execution binding.
+    pub execution: ResolvedExecution,
+}
+
 /// Builder for [`ComponentClass`].
 pub struct ComponentClassBuilder {
     kind: String,
@@ -172,6 +192,7 @@ pub struct ComponentClassBuilder {
     models: Vec<ModelDesc>,
     fidelities: Vec<FidelityLevel>,
     singleton: bool,
+    default_execution: ExecutionBinding,
     config_type: &'static str,
     validate_config: fn(&serde_json::Value) -> Result<(), String>,
     schema_json: Option<&'static str>,
@@ -206,6 +227,11 @@ impl ComponentClassBuilder {
 
     pub fn singleton(mut self, singleton: bool) -> Self {
         self.singleton = singleton;
+        self
+    }
+
+    pub fn default_execution(mut self, binding: ExecutionBinding) -> Self {
+        self.default_execution = binding;
         self
     }
 
@@ -264,6 +290,7 @@ impl ComponentClassBuilder {
             models: self.models,
             fidelities,
             singleton: self.singleton,
+            default_execution: self.default_execution,
             config_type: self.config_type,
             validate_config: self.validate_config,
             schema_json: self.schema_json,

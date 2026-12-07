@@ -3816,7 +3816,7 @@ fn build_platform(
 ) -> Result<BuiltPlatform, String> {
     let (catalog, registry) = catalog_and_registry()?;
     let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
-    let platform = realizer
+    let mut platform = realizer
         .realize_with_dir(manifest, manifest_dir)
         .map_err(|error| error.to_string())?;
 
@@ -3826,7 +3826,7 @@ fn build_platform(
         Some(Arc::new(MemChecker::new(checker_mode)))
     };
     if let Some(checker) = &checker {
-        for bus in platform.buses.mem_buses.values() {
+        for bus in platform.buses().mem_buses.values() {
             bus.set_checker(Arc::clone(checker) as Arc<dyn Checker>);
         }
     }
@@ -3848,9 +3848,9 @@ fn build_platform(
         );
     }
 
-    let units = platform.unit_reg.all_units();
+    let units = platform.all_units();
     let mut exec_units = Vec::new();
-    for unit in platform.unit_reg.executable_units() {
+    for unit in platform.executable_units() {
         let guard = unit
             .lock()
             .map_err(|_| "unit registry mutex poisoned".to_string())?;
@@ -3859,7 +3859,9 @@ fn build_platform(
         drop(guard);
         exec_units.push((id, kind, Arc::clone(&unit)));
     }
-    let sync_buses = platform.buses.sync_buses.into_values().collect();
+    let sync_buses = std::mem::take(&mut platform.root_mut().buses.sync_buses)
+        .into_values()
+        .collect();
     Ok(BuiltPlatform {
         units,
         exec_units,

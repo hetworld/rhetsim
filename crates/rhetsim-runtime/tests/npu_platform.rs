@@ -107,7 +107,7 @@ base = 0x10001000
     let platform = Realizer::new(Arc::new(registry))
         .realize(&manifest)
         .expect("realize");
-    let bus = platform.buses.mem_buses.get("sys-bus").expect("sys-bus");
+    let bus = platform.buses().mem_buses.get("sys-bus").expect("sys-bus");
 
     // Queue and A||B input live in DRAM; C is written back through the bus
     // injected into the NPU during realize().

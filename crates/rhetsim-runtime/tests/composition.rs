@@ -190,15 +190,15 @@ fn realize(toml: &str) -> Platform {
 }
 
 fn reset(platform: &Platform) {
-    for id in platform.unit_reg.all_ids() {
-        let unit = platform.unit_reg.get(&id).expect("unit");
+    for id in platform.unit_reg().all_ids() {
+        let unit = platform.unit_reg().get(&id).expect("unit");
         unit.lock().expect("unit lock").reset().expect("reset");
     }
 }
 
 fn run(platform: &Platform, total_ns: u64) -> SchedulerStats {
     let mut scheduler = Scheduler::new(1_000_000);
-    for unit in platform.unit_reg.executable_units() {
+    for unit in platform.unit_reg().executable_units() {
         scheduler.add_unit(unit);
     }
     scheduler.run_default(total_ns).expect("run")
@@ -247,8 +247,8 @@ size = 0x100
 "#,
     );
 
-    assert_eq!(platform.unit_reg.executable_units().len(), 1);
-    let bus = platform.buses.mem_buses.get("sys-bus").expect("sys-bus");
+    assert_eq!(platform.unit_reg().executable_units().len(), 1);
+    let bus = platform.buses().mem_buses.get("sys-bus").expect("sys-bus");
     let lsr = bus
         .read(0x1000_0005, MemAccessSize::U8, 0)
         .expect("uart LSR");
@@ -334,12 +334,12 @@ irq = 10
     );
 
     let line = platform
-        .irq_router
+        .irq_router()
         .get_line(&rhetsim_core::unit::UnitId::new("uart0"), "irq")
         .expect("uart irq line");
     line.raise().expect("raise");
 
-    let bus = platform.buses.mem_buses.get("sys-bus").expect("sys-bus");
+    let bus = platform.buses().mem_buses.get("sys-bus").expect("sys-bus");
     let pending = bus
         .read(0x0c00_1000, MemAccessSize::U32, 0)
         .expect("plic pending");
@@ -401,8 +401,8 @@ function = 0
 "#,
     );
 
-    assert_eq!(platform.unit_reg.executable_units().len(), 1);
-    let bus = platform.buses.pcie_buses.get("pcie0").expect("pcie0");
+    assert_eq!(platform.unit_reg().executable_units().len(), 1);
+    let bus = platform.buses().pcie_buses.get("pcie0").expect("pcie0");
     assert!(bus.root_complex.is_some());
     assert_eq!(bus.endpoints.len(), 1);
     assert_eq!(bus.endpoints[0].bdf(), (1, 0, 0));

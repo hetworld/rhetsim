@@ -1,6 +1,7 @@
 //! Build context passed to component factories.
 
 use crate::config::ComponentConfig;
+use crate::registry::DomainPath;
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use rhetsim_core::bus::mem_bus::MemBus;
@@ -13,6 +14,8 @@ use std::sync::Arc;
 pub struct ComponentBuildCtx<'a> {
     /// Fully qualified unit id.
     pub id: &'a UnitId,
+    /// Owning domain.
+    pub domain: &'a DomainPath,
     /// Canonical manifest kind.
     pub kind: &'a str,
     /// Raw manifest configuration object.

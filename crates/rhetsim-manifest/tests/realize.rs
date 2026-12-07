@@ -82,7 +82,7 @@ reg_shift = 2
     let platform = realizer.realize(&manifest).expect("realize");
 
     let unit = platform
-        .unit_reg
+        .unit_reg()
         .get(&UnitId::new("uart0"))
         .expect("UART unit");
     let guard = unit.lock().expect("UART lock");
@@ -122,12 +122,12 @@ base = 0x80000000
         .realize(&manifest)
         .expect("realize");
 
-    let bus = platform.buses.mem_buses.get("sys-bus").expect("sys-bus");
+    let bus = platform.buses().mem_buses.get("sys-bus").expect("sys-bus");
     assert_eq!(
         bus.read(0x8000_0000, MemAccessSize::U32, 0).expect("read"),
         0
     );
-    assert_eq!(platform.unit_reg.executable_units().len(), 1);
+    assert_eq!(platform.unit_reg().executable_units().len(), 1);
     assert!(platform.warnings.is_empty(), "{:?}", platform.warnings);
 }
 
@@ -201,7 +201,7 @@ kind = "missing-kind"
     let platform = Realizer::new(Arc::new(registry()))
         .realize(&manifest)
         .expect("realize");
-    assert!(platform.unit_reg.executable_units().is_empty());
+    assert!(platform.unit_reg().executable_units().is_empty());
     assert!(
         platform
             .warnings
@@ -233,7 +233,7 @@ time_quantum_ns = 1000
     let platform = Realizer::new(Arc::new(registry()))
         .realize(&manifest)
         .expect("realize");
-    let bus = platform.buses.sync_buses.get("sync0").expect("sync0");
+    let bus = platform.buses().sync_buses.get("sync0").expect("sync0");
     assert_eq!(bus.participants.len(), 1);
     assert_eq!(bus.time_quantum_ns, 1000);
 }
@@ -379,7 +379,7 @@ irq = 7
         .realize(&manifest)
         .expect("realize");
 
-    assert!(platform.buses.irq_buses.contains_key("irq0"));
+    assert!(platform.buses().irq_buses.contains_key("irq0"));
     assert!(platform.warnings.is_empty(), "{:?}", platform.warnings);
 
     // The source fetched its line during realize, and raising it reaches the sink.
@@ -394,7 +394,7 @@ irq = 7
 
     // The router exposes the same line for direct callers.
     let router_line = platform
-        .irq_router
+        .irq_router()
         .get_line(&UnitId::new("src0"), "irq")
         .expect("router line");
     router_line.raise().expect("raise via router");
@@ -501,7 +501,7 @@ function = 3
         .realize(&manifest)
         .expect("realize");
 
-    let bus = platform.buses.pcie_buses.get("pcie0").expect("pcie0");
+    let bus = platform.buses().pcie_buses.get("pcie0").expect("pcie0");
     let root_complex = bus.root_complex.as_ref().expect("root complex");
     root_complex.dispatch_msi(0, 0).expect("dispatch msi");
     assert!(msi.load(Ordering::SeqCst));
@@ -554,7 +554,7 @@ fn realize_reference_machine_wires_uart_to_plic() {
         .realize(&manifest)
         .expect("realize");
 
-    let bus = platform.buses.mem_buses.get("sys-bus").expect("sys-bus");
+    let bus = platform.buses().mem_buses.get("sys-bus").expect("sys-bus");
 
     // Addressable units are mapped into the bus through UnitMemHandle.
     let lsr = bus
@@ -563,7 +563,7 @@ fn realize_reference_machine_wires_uart_to_plic() {
     assert_eq!(lsr & 0x60, 0x60, "uart0 THRE/TEMT");
 
     let line = platform
-        .irq_router
+        .irq_router()
         .get_line(&UnitId::new("uart0"), "irq")
         .expect("uart0 irq line");
     line.raise().expect("raise through the PLIC sink");

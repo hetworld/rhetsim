@@ -73,11 +73,7 @@ impl Expander {
     /// Old v1 count-only expansion, kept for `--flatten` and author validation.
     pub fn expand_v1(&self, manifest: &Manifest) -> OmniResult<Manifest> {
         let mut expanded = manifest.clone();
-        expanded.units = manifest
-            .units
-            .iter()
-            .flat_map(expand_unit_v1)
-            .collect();
+        expanded.units = manifest.units.iter().flat_map(expand_unit_v1).collect();
         Ok(expanded)
     }
 }

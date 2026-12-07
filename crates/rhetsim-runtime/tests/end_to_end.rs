@@ -35,7 +35,7 @@ fn load_manifest_and_realize() {
     let realizer = Realizer::new(registry);
     let platform = realizer.realize(&manifest).expect("realize platform");
 
-    assert_eq!(platform.unit_reg.all_ids().len(), 2);
+    assert_eq!(platform.unit_reg().all_ids().len(), 2);
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn schedule_two_mock_cpus() {
     let realizer = Realizer::new(registry);
     let platform = realizer.realize(&manifest).expect("realize platform");
 
-    let executable = platform.unit_reg.find_by_caps(UnitCaps::EXECUTABLE);
+    let executable = platform.unit_reg().find_by_caps(UnitCaps::EXECUTABLE);
     assert_eq!(executable.len(), 2, "should find 2 executable units");
 
     let mut scheduler = Scheduler::new(1_000_000);
@@ -85,7 +85,7 @@ fn load_minimal_toml_fixture() {
     let platform = realizer.realize(&manifest).expect("realize from fixture");
 
     let mut scheduler = Scheduler::new(1_000_000);
-    for unit in platform.unit_reg.executable_units() {
+    for unit in platform.unit_reg().executable_units() {
         scheduler.add_unit(unit);
     }
 

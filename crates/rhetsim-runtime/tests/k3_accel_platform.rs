@@ -238,7 +238,7 @@ irq = 191
     let platform = Realizer::new(Arc::new(registry))
         .realize(&manifest)
         .expect("realize");
-    let bus = platform.buses.mem_buses.get("sys-bus").expect("sys-bus");
+    let bus = platform.buses().mem_buses.get("sys-bus").expect("sys-bus");
 
     // KPU completion raises source 189.
     let kpu_base = 0x8040_0000;

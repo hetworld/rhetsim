@@ -5,6 +5,17 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A binding after inheritance and scope allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResolvedExecution {
+    /// Effective binding.
+    pub binding: ExecutionBinding,
+    /// Allocated scope id, when a local scope was created (A2 runtime).
+    pub scope: Option<u32>,
+    /// Effective scope mode.
+    pub mode: Option<ExecutionScopeKind>,
+}
+
 /// How a component/domain binds to an execution scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

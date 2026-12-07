@@ -11,17 +11,19 @@ pub mod class;
 pub mod config;
 pub mod context;
 pub mod execution;
+pub mod registry;
 
 pub use rhetsim_core;
 
 pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};
 pub use class::{
-    BuiltMemory, ComponentCategory, ComponentClass, ComponentClassBuilder, ComponentError,
-    ComponentFactory, ComponentRole, MemoryFactory, ModelDesc, UnitFactory,
+    BuiltMemory, Component, ComponentCategory, ComponentClass, ComponentClassBuilder,
+    ComponentError, ComponentFactory, ComponentRole, MemoryFactory, ModelDesc, UnitFactory,
 };
 pub use config::ComponentConfig;
 pub use context::ComponentBuildCtx;
-pub use execution::{ExecutionBinding, ExecutionScopeKind};
+pub use execution::{ExecutionBinding, ExecutionScopeKind, ResolvedExecution};
+pub use registry::{DomainPath, ScopedUnitRegistry};
 
 #[doc(hidden)]
 pub use linkme;
