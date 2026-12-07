@@ -620,6 +620,7 @@ mod tests {
             }),
             sub_units: Vec::new(),
             count: None,
+            execution: None,
             depends_on: Vec::new(),
         });
         for bus in &mut manifest.buses {

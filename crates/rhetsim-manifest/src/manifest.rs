@@ -1,5 +1,6 @@
 //! Manifest / UnitDesc / BusDesc / BootDesc — 平台声明式描述
 
+use rhetsim_component::ExecutionBinding;
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,9 @@ pub struct UnitDesc {
     pub sub_units: Vec<UnitDesc>,
     #[serde(default)]
     pub count: Option<CountSpec>,
+    /// Optional execution binding override (M2 carries metadata only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionBinding>,
     #[serde(default)]
     pub depends_on: Vec<String>,
 }

@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod class;
 pub mod config;
 pub mod context;
+pub mod execution;
 
 pub use rhetsim_core;
 
@@ -20,6 +21,7 @@ pub use class::{
 };
 pub use config::ComponentConfig;
 pub use context::ComponentBuildCtx;
+pub use execution::{ExecutionBinding, ExecutionScopeKind};
 
 #[doc(hidden)]
 pub use linkme;

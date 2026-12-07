@@ -394,6 +394,7 @@ fn unit(id: &str, kind: &str, config: serde_json::Value) -> UnitDesc {
         config,
         sub_units: Vec::new(),
         count: None,
+        execution: None,
         depends_on: Vec::new(),
     }
 }

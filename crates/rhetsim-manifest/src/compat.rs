@@ -19,12 +19,13 @@ fn legacy_desc(ctx: &ComponentBuildCtx<'_>) -> UnitDesc {
         id: ctx.id.to_string(),
         kind: ctx.kind.to_string(),
         template: None,
-        backend: Default::default(),
-        timing: Default::default(),
+        backend: ctx.backend,
+        timing: ctx.timing,
         fidelity: None,
         config: ctx.config.clone(),
         sub_units: Vec::new(),
         count: None,
+        execution: None,
         depends_on: Vec::new(),
     }
 }

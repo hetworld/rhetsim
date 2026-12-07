@@ -1,7 +1,8 @@
 //! Build context passed to component factories.
 
 use crate::config::ComponentConfig;
-use rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_core::backend::execution::BackendKind;
+use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::unit::UnitId;
@@ -16,6 +17,10 @@ pub struct ComponentBuildCtx<'a> {
     pub kind: &'a str,
     /// Raw manifest configuration object.
     pub config: &'a serde_json::Value,
+    /// Execution backend requested by the manifest.
+    pub backend: BackendKind,
+    /// Timing kind requested by the manifest.
+    pub timing: TimingKind,
     /// Resolved fidelity level.
     pub fidelity: FidelityLevel,
     /// Directory of the author manifest, for relative paths.

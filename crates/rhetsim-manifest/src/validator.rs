@@ -77,7 +77,7 @@ impl Validator {
         manifest: &Manifest,
         report: &mut ValidationReport,
     ) -> OmniResult<()> {
-        let expanded = Expander::new().expand(manifest)?;
+        let expanded = Expander::new().expand_v1(manifest)?;
         let mut unit_seen = HashSet::new();
         for unit in &expanded.units {
             if !unit_seen.insert(unit.id.clone()) {
@@ -479,7 +479,7 @@ fn reference_exists(reference: &str, ids: &HashSet<String>) -> bool {
 fn unit_ids(manifest: &Manifest) -> HashSet<String> {
     let mut ids = HashSet::new();
     collect_unit_ids(&manifest.units, "", &mut ids);
-    if let Ok(expanded) = Expander::new().expand(manifest) {
+    if let Ok(expanded) = Expander::new().expand_v1(manifest) {
         for unit in &expanded.units {
             ids.insert(unit.id.clone());
         }

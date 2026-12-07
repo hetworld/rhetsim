@@ -91,6 +91,11 @@ help = "Override DTB load address"
 help_section = "Manifest options"
 
 [[option]]
+name = "--print-expanded"
+help = "Print the expanded v2 manifest (root Domain) and exit"
+help_section = "Manifest options"
+
+[[option]]
 name = "--flatten"
 help = "Print the resolved flat manifest and exit"
 help_section = "Manifest options"

@@ -7,6 +7,7 @@
 //! component dependencies.
 
 use crate::compat::catalog_from_registry;
+use crate::expanded::ExpandedUnit;
 use crate::expander::Expander;
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, PcieEndpointDesc, UnitDesc};
 use crate::validator::Validator;
@@ -368,22 +369,35 @@ impl Realizer {
 
         let expander = Expander::new();
         let expanded = expander.expand(manifest)?;
+        if expanded.domains.len() != 1 {
+            return Err(rhetsim_core::error::OmniError::NotSupported(
+                "multi-domain manifests are not realized in A1",
+            ));
+        }
+        let root = expanded.domains.first().ok_or_else(|| {
+            rhetsim_core::error::OmniError::RealizeFailed(
+                "expanded manifest has no root domain".to_string(),
+            )
+        })?;
         let mut warnings = Vec::new();
 
         // Resolve the requested fidelity for every declared unit. Unknown kinds
         // are reported by the assembly phase below.
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
-        for desc in &expanded.units {
+        for desc in &root.units {
             requested_fidelity.insert(desc.id.clone(), desc.fidelity);
             if let Some(class) = self.class(&desc.kind) {
-                fidelity.insert(desc.id.clone(), resolve_fidelity(desc, &class.fidelities)?);
+                fidelity.insert(
+                    desc.id.clone(),
+                    resolve_fidelity(&desc.id, &desc.kind, desc.fidelity, &class.fidelities)?,
+                );
             }
         }
 
         // 1. 内存目标。
         let mut mem_targets: HashMap<String, Arc<dyn MemTarget>> = HashMap::new();
-        for desc in &expanded.units {
+        for desc in &root.units {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
             };
@@ -395,6 +409,8 @@ impl Realizer {
                 id: &id,
                 kind: &desc.kind,
                 config: &desc.config,
+                backend: desc.backend,
+                timing: desc.timing,
                 fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus: None,
@@ -406,7 +422,7 @@ impl Realizer {
         // 2. 非可执行（addressable）单元。它们不依赖 MemBus，先建出来，
         //    以便把 MemTarget 句柄映射进总线。
         let mut unit_reg = UnitRegistry::new();
-        for desc in &expanded.units {
+        for desc in &root.units {
             let Some(class) = self.class(&desc.kind) else {
                 // Endpoint-only components are not executable units.
                 if self.registry.pcie_endpoint(&desc.kind).is_none()
@@ -430,6 +446,8 @@ impl Realizer {
                 id: &id,
                 kind: &desc.kind,
                 config: &desc.config,
+                backend: desc.backend,
+                timing: desc.timing,
                 fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus: None,
@@ -440,7 +458,7 @@ impl Realizer {
 
         // 3. Mem 总线：内存目标和 addressable 单元句柄。
         let mut buses = BusSet::new();
-        for bus_desc in &expanded.buses {
+        for bus_desc in &root.buses {
             if let BusDesc::Mem { id, targets, .. } = bus_desc {
                 let mut bus = MemBus::new(id.clone());
                 for target_desc in targets {
@@ -479,7 +497,7 @@ impl Realizer {
 
         // 4. 其余总线。IRQ 总线在单元创建后接线；PCIe 端点通过注册表挂载。
         let mut irq_router = IrqRouter::new();
-        for bus_desc in &expanded.buses {
+        for bus_desc in &root.buses {
             match bus_desc {
                 BusDesc::Mem { .. } => {}
                 // IRQ buses are wired after the units exist (sinks/sources).
@@ -523,31 +541,33 @@ impl Realizer {
                     endpoints,
                 } => {
                     let mut bus = PcieBus::new(id.clone());
-                    let rc_unit = expanded
+                    let rc_unit = root
                         .units
                         .iter()
                         .find(|unit| unit.id.as_str() == root_complex.as_str());
                     match rc_unit.and_then(|unit| {
+                        let desc = expanded_to_unit_desc(unit);
                         self.registry
                             .pcie_root_complex(&unit.kind)
-                            .map(|provider| (unit, provider))
+                            .map(|provider| (desc, provider))
                     }) {
-                        Some((unit, provider)) => {
-                            bus.root_complex = Some((provider.factory)(unit)?);
+                        Some((desc, provider)) => {
+                            bus.root_complex = Some((provider.factory)(&desc)?);
                         }
                         None => warnings.push(format!(
                             "pcie bus '{id}': no root complex provider for '{root_complex}'"
                         )),
                     }
                     for endpoint in endpoints {
-                        let unit = expanded.units.iter().find(|unit| unit.id == endpoint.unit);
+                        let unit = root.units.iter().find(|unit| unit.id == endpoint.unit);
                         match unit.and_then(|unit| {
+                            let desc = expanded_to_unit_desc(unit);
                             self.registry
                                 .pcie_endpoint(&unit.kind)
-                                .map(|provider| (unit, provider))
+                                .map(|provider| (desc, provider))
                         }) {
-                            Some((unit, provider)) => {
-                                let ep = (provider.factory)(unit, endpoint)?;
+                            Some((desc, provider)) => {
+                                let ep = (provider.factory)(&desc, endpoint)?;
                                 bus.add_endpoint(ep);
                             }
                             None => warnings.push(format!(
@@ -562,7 +582,7 @@ impl Realizer {
         }
 
         // 5. 可执行单元（需要 MemBus 注入）。
-        for desc in &expanded.units {
+        for desc in &root.units {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
             };
@@ -572,12 +592,14 @@ impl Realizer {
             if !class.caps.contains(UnitCaps::EXECUTABLE) {
                 continue;
             }
-            let mem_bus = find_bus_for_initiator(&desc.id, &buses.mem_buses, &expanded.buses);
+            let mem_bus = find_bus_for_initiator(&desc.id, &buses.mem_buses, &root.buses);
             let id = UnitId::new(desc.id.clone());
             let ctx = ComponentBuildCtx {
                 id: &id,
                 kind: &desc.kind,
                 config: &desc.config,
+                backend: desc.backend,
+                timing: desc.timing,
                 fidelity: fidelity.get(&desc.id).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus,
@@ -588,7 +610,7 @@ impl Realizer {
 
         // 6. IRQ 接线（需要单元存在后取得 sink/source）。
         wire_irq_buses(
-            &expanded,
+            &root.buses,
             &unit_reg,
             &mut buses,
             &mut irq_router,
@@ -612,7 +634,7 @@ impl Realizer {
         for id in ids {
             if let Some(unit) = platform.unit_reg.get(&id) {
                 let mem_bus =
-                    find_bus_for_initiator(id.as_str(), &platform.buses.mem_buses, &expanded.buses);
+                    find_bus_for_initiator(id.as_str(), &platform.buses.mem_buses, &root.buses);
                 let mut guard = unit.lock().map_err(|_| {
                     rhetsim_core::error::OmniError::RealizeFailed(format!(
                         "unit registry mutex poisoned while realizing '{id}'"
@@ -709,9 +731,32 @@ impl MemTarget for UnitMemHandle {
     }
 }
 
+/// Convert an expanded unit back to the legacy descriptor shape used by the
+/// PCIe endpoint/root-complex sidecar until A3 class factories cover them.
+fn expanded_to_unit_desc(unit: &ExpandedUnit) -> UnitDesc {
+    UnitDesc {
+        id: unit.id.clone(),
+        kind: unit.kind.clone(),
+        template: None,
+        backend: unit.backend,
+        timing: unit.timing,
+        fidelity: unit.fidelity,
+        config: unit.config.clone(),
+        sub_units: Vec::new(),
+        count: None,
+        execution: unit.execution,
+        depends_on: unit.depends_on.clone(),
+    }
+}
+
 /// Resolve a unit's requested fidelity against the component's supported set.
-fn resolve_fidelity(desc: &UnitDesc, supported: &[FidelityLevel]) -> OmniResult<FidelityLevel> {
-    match desc.fidelity {
+fn resolve_fidelity(
+    id: &str,
+    kind: &str,
+    request: Option<FidelityRequest>,
+    supported: &[FidelityLevel],
+) -> OmniResult<FidelityLevel> {
+    match request {
         Some(request) => {
             let level = request.level();
             if !supported.contains(&level) {
@@ -722,10 +767,10 @@ fn resolve_fidelity(desc: &UnitDesc, supported: &[FidelityLevel]) -> OmniResult<
                     .join(", ");
                 return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
                     "unit '{}' requests fidelity '{}' ({}) but component '{}' supports: {}",
-                    desc.id,
+                    id,
                     request.name(),
                     level.name(),
-                    desc.kind,
+                    kind,
                     names
                 )));
             }
@@ -743,13 +788,13 @@ fn resolve_fidelity(desc: &UnitDesc, supported: &[FidelityLevel]) -> OmniResult<
 /// `port` 缺省时取源单元声明中的第一个输出；`irq` 是目标控制器上的线号，
 /// 必须显式声明，否则无法确定映射。
 fn wire_irq_buses(
-    manifest: &Manifest,
+    buses: &[BusDesc],
     unit_reg: &UnitRegistry,
-    buses: &mut BusSet,
+    platform_buses: &mut BusSet,
     irq_router: &mut IrqRouter,
     warnings: &mut Vec<String>,
 ) {
-    for bus_desc in &manifest.buses {
+    for bus_desc in buses {
         let BusDesc::Irq { id, connections } = bus_desc else {
             continue;
         };
@@ -798,7 +843,7 @@ fn wire_irq_buses(
             irq_router.register_line(&from, &port, line);
             bus.connect(from, port, sink, irq);
         }
-        buses.irq_buses.insert(id.clone(), bus);
+        platform_buses.irq_buses.insert(id.clone(), bus);
     }
 }
 

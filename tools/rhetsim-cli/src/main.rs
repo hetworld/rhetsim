@@ -337,6 +337,25 @@ fn main() {
         return;
     }
 
+    if parsed.flag("--print-expanded") {
+        let expanded = match rhetsim_manifest::Expander::new().expand(&manifest) {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let text = match expanded.to_toml() {
+            Ok(text) => text,
+            Err(error) => {
+                error!(target: "cli", "Error serializing expanded manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        print!("{text}");
+        return;
+    }
+
     info!(target: "platform", "Platform: {}", manifest.name);
     info!(target: "platform", "Units:    {}", manifest.units.len());
     info!(target: "platform", "Buses:    {}", manifest.buses.len());
@@ -4323,6 +4342,7 @@ mod options_tests {
             "--k230-kpu-model <model>",
             "-machine <virt|advanced|k230|visionfive2>",
             "--list-units",
+            "--print-expanded",
         ] {
             assert!(text.contains(needle), "usage is missing {needle:?}");
         }
