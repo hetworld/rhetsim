@@ -6,7 +6,7 @@
 
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, UnitDesc};
 use rhetsim_component::registry::DomainPath;
-use rhetsim_component::{BoundaryKind, ExecutionBinding};
+use rhetsim_component::{BoundaryKind, BoundarySideId, ExecutionBinding, PowerAction};
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::TimingKind;
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -34,6 +34,10 @@ fn boundary_window_size_is_default(size: &u64) -> bool {
     *size == DEFAULT_BOUNDARY_WINDOW_SIZE
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Runtime-facing manifest after count expansion, reference rewriting and
 /// root-domain wrapping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +57,9 @@ pub struct ExpandedManifest {
     /// Platform-owned boundaries between domains.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundaries: Vec<BoundaryDesc>,
+    /// Manifest authorization for boundary power-control requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub power_grants: Vec<PowerGrantDesc>,
 }
 
 impl ExpandedManifest {
@@ -212,6 +219,7 @@ impl ExpandedManifest {
             boot: self.boot.clone(),
             domains,
             boundaries: self.boundaries.clone(),
+            power_grants: self.power_grants.clone(),
         })
     }
 
@@ -256,6 +264,9 @@ pub struct DomainDesc {
     /// Execution binding for the domain.
     #[serde(default)]
     pub execution: ExecutionBinding,
+    /// Domain must never be powered off by a peer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub always_on: bool,
     /// Expanded units.
     #[serde(default)]
     pub units: Vec<ExpandedUnit>,
@@ -415,4 +426,20 @@ pub struct BoundarySideDesc {
     /// Domain-local unit that exposes an `IrqSink` on this side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub irq_sink: Option<String>,
+}
+
+/// Authorization for a boundary side to issue power actions on a target
+/// domain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerGrantDesc {
+    /// Requesting boundary id.
+    pub boundary: String,
+    /// Requesting side (`a` or `b`).
+    pub side: BoundarySideId,
+    /// Target domain id.
+    pub target: String,
+    /// Allowed power actions.
+    #[serde(default)]
+    pub actions: Vec<PowerAction>,
 }

@@ -4,8 +4,8 @@
 //! owned by the platform (or, later, by a composite component), not by either
 //! domain; its side views are registered in the domains.  F1.5 implements the
 //! `Channel` kind with address windows, IRQ routes, shared state and
-//! synchronous ordering.  The capability bits for DMA and power control are
-//! reserved but not produced by any kind yet.
+//! synchronous ordering; F1.6 adds power-control requests through the
+//! platform PowerManager.  The DMA capability bit is reserved.
 
 use crate::registry::DomainPath;
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -58,7 +58,8 @@ impl fmt::Display for BoundaryId {
 }
 
 /// Side of a two-sided boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BoundarySideId {
     /// First side (A).
     A,
@@ -107,7 +108,7 @@ impl BoundaryCapabilities {
     pub const SYNC: Self = Self(1 << 3);
     /// DMA requester/translation port (reserved, F1.5 does not implement it).
     pub const DMA_PORT: Self = Self(1 << 4);
-    /// Power-control requests (reserved, F1.5 does not implement it).
+    /// Power-control requests (submitted to the platform PowerManager).
     pub const POWER_CONTROL: Self = Self(1 << 5);
 
     /// Test whether all bits in `other` are present.
@@ -165,6 +166,7 @@ impl BoundaryKind {
                     | BoundaryCapabilities::IRQ_ROUTE
                     | BoundaryCapabilities::SHARED_STATE
                     | BoundaryCapabilities::SYNC
+                    | BoundaryCapabilities::POWER_CONTROL
             }
         }
     }
@@ -550,17 +552,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_capabilities_cover_the_f1_5_surface() {
+    fn channel_capabilities_cover_the_runtime_surface() {
         let caps = BoundaryKind::Channel.capabilities();
         assert!(caps.contains(BoundaryCapabilities::ADDRESS_WINDOW));
         assert!(caps.contains(BoundaryCapabilities::IRQ_ROUTE));
         assert!(caps.contains(BoundaryCapabilities::SHARED_STATE));
         assert!(caps.contains(BoundaryCapabilities::SYNC));
+        assert!(caps.contains(BoundaryCapabilities::POWER_CONTROL));
         assert!(!caps.contains(BoundaryCapabilities::DMA_PORT));
-        assert!(!caps.contains(BoundaryCapabilities::POWER_CONTROL));
         assert_eq!(
             caps.names(),
-            vec!["address_window", "irq_route", "shared_state", "sync"]
+            vec![
+                "address_window",
+                "irq_route",
+                "shared_state",
+                "sync",
+                "power_control"
+            ]
         );
         assert_eq!(BoundaryKind::Channel.name(), "channel");
     }

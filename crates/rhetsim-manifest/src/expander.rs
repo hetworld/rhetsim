@@ -64,10 +64,12 @@ impl Expander {
                 id: "root".to_string(),
                 parent: None,
                 execution: ExecutionBinding::Inherit,
+                always_on: false,
                 units,
                 buses,
             }],
             boundaries: Vec::new(),
+            power_grants: Vec::new(),
         })
     }
 

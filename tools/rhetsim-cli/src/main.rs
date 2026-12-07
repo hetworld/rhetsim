@@ -304,13 +304,14 @@ fn main() {
     if parsed.flag("--list-domains") {
         if parsed.flag("--list-scopes")
             || parsed.flag("--list-boundaries")
+            || parsed.flag("--list-power")
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
         {
             eprintln!(
                 "rhetsim-cli: --list-domains cannot be combined with \
-                 --list-scopes/--list-boundaries/--print-expanded/--flatten/--manifest-out"
+                 --list-scopes/--list-boundaries/--list-power/--print-expanded/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -349,13 +350,14 @@ fn main() {
     if parsed.flag("--list-scopes") {
         if parsed.flag("--list-domains")
             || parsed.flag("--list-boundaries")
+            || parsed.flag("--list-power")
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
         {
             eprintln!(
                 "rhetsim-cli: --list-scopes cannot be combined with \
-                 --list-domains/--list-boundaries/--print-expanded/--flatten/--manifest-out"
+                 --list-domains/--list-boundaries/--list-power/--print-expanded/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -394,13 +396,14 @@ fn main() {
     if parsed.flag("--list-boundaries") {
         if parsed.flag("--list-domains")
             || parsed.flag("--list-scopes")
+            || parsed.flag("--list-power")
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
         {
             eprintln!(
                 "rhetsim-cli: --list-boundaries cannot be combined with \
-                 --list-domains/--list-scopes/--print-expanded/--flatten/--manifest-out"
+                 --list-domains/--list-scopes/--list-power/--print-expanded/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -419,6 +422,52 @@ fn main() {
             }
         };
         print_boundaries(&expanded, &plans);
+        return;
+    }
+
+    if parsed.flag("--list-power") {
+        if parsed.flag("--list-domains")
+            || parsed.flag("--list-scopes")
+            || parsed.flag("--list-boundaries")
+            || parsed.flag("--flatten")
+            || parsed.flag("--manifest-out")
+            || parsed.flag("--print-expanded")
+        {
+            eprintln!(
+                "rhetsim-cli: --list-power cannot be combined with \
+                 --list-domains/--list-scopes/--list-boundaries/--print-expanded/--flatten/--manifest-out"
+            );
+            std::process::exit(2);
+        }
+        let expanded = match loaded.document.to_expanded() {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let plans = match expanded.domain_plan() {
+            Ok(plans) => plans,
+            Err(error) => {
+                error!(target: "cli", "Invalid domain tree: {error}");
+                std::process::exit(1);
+            }
+        };
+        let (catalog, _) = match catalog_and_registry() {
+            Ok(value) => value,
+            Err(error) => {
+                error!(target: "cli", "{error}");
+                std::process::exit(1);
+            }
+        };
+        let scope_plan = match rhetsim_manifest::plan_scopes(&expanded, &catalog) {
+            Ok(plan) => plan,
+            Err(error) => {
+                error!(target: "cli", "Invalid execution scopes: {error}");
+                std::process::exit(1);
+            }
+        };
+        print_power(&expanded, &plans, &scope_plan);
         return;
     }
 
@@ -4315,6 +4364,40 @@ fn print_boundaries(
                 side.domain, side.window_base, side.window_size
             );
         }
+    }
+}
+
+fn print_power(
+    expanded: &rhetsim_manifest::ExpandedManifest,
+    plans: &[rhetsim_manifest::DomainPlan<'_>],
+    scope_plan: &rhetsim_manifest::ScopePlan,
+) {
+    println!("Power domains ({}) for '{}':", plans.len(), expanded.name);
+    for plan in plans {
+        let scope = scope_plan
+            .domain_scope(&plan.path)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "  {}  always_on={}  scope={scope}  initial=on",
+            plan.path.as_str(),
+            plan.domain.always_on
+        );
+    }
+    println!("Power grants ({}):", expanded.power_grants.len());
+    for grant in &expanded.power_grants {
+        let actions = grant
+            .actions
+            .iter()
+            .map(|action| action.name())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "  {} side {} -> {}  actions={actions}",
+            grant.boundary,
+            grant.side.name(),
+            grant.target
+        );
     }
 }
 

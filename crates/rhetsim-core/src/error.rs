@@ -72,6 +72,10 @@ pub enum OmniError {
     #[error("invalid state: {0}")]
     InvalidState(String),
 
+    /// 目标忙碌（例如已有转换在进行）
+    #[error("busy: {0}")]
+    Busy(String),
+
     /// 内部错误
     #[error("internal error: {0}")]
     Internal(String),

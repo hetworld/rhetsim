@@ -111,6 +111,11 @@ help = "List declared boundaries (id, kind, sides, windows, IRQ routes, capabili
 help_section = "Manifest options"
 
 [[option]]
+name = "--list-power"
+help = "List domain power metadata (always_on, initial scope) and power grants, then exit"
+help_section = "Manifest options"
+
+[[option]]
 name = "--flatten"
 help = "Print the resolved flat manifest (single-domain only) and exit"
 help_section = "Manifest options"

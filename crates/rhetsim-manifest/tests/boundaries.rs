@@ -85,6 +85,7 @@ fn domain(
         } else {
             ExecutionBinding::Passive
         },
+        always_on: false,
         units,
         buses,
     }
@@ -119,6 +120,7 @@ fn expanded(domains: Vec<DomainDesc>, boundaries: Vec<BoundaryDesc>) -> Expanded
         boot: Default::default(),
         domains,
         boundaries,
+        power_grants: Vec::new(),
     }
 }
 

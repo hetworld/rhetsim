@@ -274,6 +274,50 @@ domain = "dpu0"
 window_base = 0x0
 "#;
 
+const POWER_DOMAINS: &str = r#"
+schema_version = 2
+name = "power-domains"
+
+[[domains]]
+id = "root"
+
+[[domains.buses]]
+kind = "mem"
+id = "sys-bus"
+initiators = []
+targets = []
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = { local = "deterministic" }
+always_on = true
+
+[[domains.buses]]
+kind = "mem"
+id = "dpu-bus"
+initiators = []
+targets = []
+
+[[boundaries]]
+id = "mbox0"
+kind = "channel"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0x10000000
+
+[[boundaries.sides]]
+domain = "dpu0"
+window_base = 0x0
+
+[[power_grants]]
+boundary = "mbox0"
+side = "a"
+target = "dpu0"
+actions = ["on", "reset"]
+"#;
+
 #[test]
 fn list_domains_prints_v2_tree() {
     let path = fixture("two-domains", TWO_DOMAINS);
@@ -575,7 +619,7 @@ fn list_boundaries_prints_declared_boundary() {
     );
     assert!(
         stdout.contains(
-            "mbox0  kind=channel  owner=platform  sync=synchronous  state=declared  caps=address_window,irq_route,shared_state,sync"
+            "mbox0  kind=channel  owner=platform  sync=synchronous  state=declared  caps=address_window,irq_route,shared_state,sync,power_control"
         ),
         "{stdout}"
     );
@@ -627,4 +671,56 @@ fn boot_reports_boundaries_before_assets() {
         "{stderr}"
     );
     assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
+}
+
+#[test]
+fn list_power_prints_domains_and_grants() {
+    let path = fixture("power-domains", POWER_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--list-power"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("Power domains (2) for 'power-domains'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("root  always_on=false  scope=0  initial=on"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("dpu0  always_on=true  scope=1  initial=on"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Power grants (1):"), "{stdout}");
+    assert!(
+        stdout.contains("mbox0 side a -> dpu0  actions=on,reset"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn print_expanded_includes_power_grants() {
+    let path = fixture("power-domains", POWER_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--print-expanded"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("always_on = true"), "{stdout}");
+    assert!(stdout.contains("[[power_grants]]"), "{stdout}");
+    assert!(stdout.contains("side = \"a\""), "{stdout}");
+    assert!(stdout.contains("actions = [\"on\", \"reset\"]"), "{stdout}");
+}
+
+#[test]
+fn list_power_rejects_conflicting_flags() {
+    let path = fixture("power-domains", POWER_DOMAINS);
+    let output = run(&[
+        path.to_str().expect("path"),
+        "--list-power",
+        "--list-scopes",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
 }

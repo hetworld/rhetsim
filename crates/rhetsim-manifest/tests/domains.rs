@@ -86,6 +86,7 @@ fn domain(
         id: id.to_string(),
         parent: parent.map(str::to_string),
         execution,
+        always_on: false,
         units,
         buses: Vec::new(),
     }
@@ -98,6 +99,7 @@ fn expanded(domains: Vec<DomainDesc>) -> ExpandedManifest {
         boot: Default::default(),
         domains,
         boundaries: Vec::new(),
+        power_grants: Vec::new(),
     }
 }
 

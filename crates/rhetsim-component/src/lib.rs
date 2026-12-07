@@ -12,6 +12,7 @@ pub mod class;
 pub mod config;
 pub mod context;
 pub mod execution;
+pub mod power;
 pub mod registry;
 pub mod scope;
 
@@ -29,6 +30,7 @@ pub use class::{
 pub use config::ComponentConfig;
 pub use context::ComponentBuildCtx;
 pub use execution::{ExecutionBinding, ExecutionScopeKind, ResolvedExecution};
+pub use power::{DomainPowerState, PowerAction, PowerGrant, PowerManager, PowerTransition};
 pub use registry::{DomainPath, ScopedUnitRegistry};
 pub use scope::{ExecutionScope, ExecutionScopeState, ScopeId, ScopeOrigin};
 

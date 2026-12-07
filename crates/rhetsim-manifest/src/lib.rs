@@ -14,8 +14,8 @@ pub mod view;
 pub use compat::{catalog_from_registry, extend_catalog_from_registry};
 pub use expanded::{
     BoundaryDesc, BoundaryOwner, BoundarySideDesc, BoundarySync, DomainDesc, DomainPlan,
-    ExpandedManifest, ExpandedUnit, DEFAULT_BOUNDARY_WINDOW_SIZE, EXPANDED_SCHEMA_VERSION,
-    MIN_BOUNDARY_WINDOW_SIZE,
+    ExpandedManifest, ExpandedUnit, PowerGrantDesc, DEFAULT_BOUNDARY_WINDOW_SIZE,
+    EXPANDED_SCHEMA_VERSION, MIN_BOUNDARY_WINDOW_SIZE,
 };
 pub use expander::Expander;
 
@@ -33,7 +33,8 @@ pub use realizer::{
 };
 pub use rhetsim_component::{
     Boundary, BoundaryCapabilities, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId,
-    BoundaryState, ExecutionScope, ExecutionScopeState, ScopeId, ScopeOrigin,
+    BoundaryState, DomainPowerState, ExecutionScope, ExecutionScopeState, PowerAction, PowerGrant,
+    PowerManager, PowerTransition, ScopeId, ScopeOrigin,
 };
 pub use scope_plan::{plan_scopes, ScopePlan, DEFAULT_ROOT_SCOPE_MODE};
 pub use validator::{ValidationReport, Validator};
