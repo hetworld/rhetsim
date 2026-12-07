@@ -138,6 +138,17 @@ impl ExecutionScope {
         )
     }
 
+    /// Stopped -> Running (power-on after a power cycle).
+    ///
+    /// `start` keeps its F1.4 semantics; only the platform PowerManager uses
+    /// this transition to re-power a domain without recreating the scope.
+    pub fn restart(&mut self) -> OmniResult<()> {
+        self.transition(
+            ExecutionScopeState::Running,
+            &[ExecutionScopeState::Stopped],
+        )
+    }
+
     /// Running -> Paused.
     pub fn pause(&mut self) -> OmniResult<()> {
         self.transition(ExecutionScopeState::Paused, &[ExecutionScopeState::Running])
@@ -202,6 +213,16 @@ mod tests {
         assert!(scope.is_running());
         scope.stop().expect("stop");
         assert_eq!(scope.state(), ExecutionScopeState::Stopped);
+        scope.restart().expect("restart");
+        assert!(scope.is_running());
+    }
+
+    #[test]
+    fn restart_only_accepts_stopped() {
+        let mut scope = scope();
+        assert!(scope.restart().is_err());
+        scope.start().expect("start");
+        assert!(scope.restart().is_err());
     }
 
     #[test]

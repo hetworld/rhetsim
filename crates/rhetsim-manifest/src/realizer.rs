@@ -11,12 +11,14 @@ use crate::compat::catalog_from_registry;
 use crate::expanded::{DomainPlan, ExpandedManifest, ExpandedUnit};
 use crate::expander::Expander;
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, PcieEndpointDesc, UnitDesc};
+use crate::power_plan::build_power_manager;
 use crate::scope_plan::{plan_scopes, ScopePlan};
 use crate::validator::Validator;
 use rhetsim_component::class::{ComponentClass, ComponentFactory};
 use rhetsim_component::{
-    Boundary, Component, ComponentBuildCtx, ComponentCatalog, DomainPath, ExecutionBinding,
-    ExecutionScope, ResolvedExecution, ScopeId, ScopedUnitRegistry,
+    Boundary, BoundaryCapabilities, BoundarySideId, BoundaryState, Component, ComponentBuildCtx,
+    ComponentCatalog, DomainPath, DomainPowerState, ExecutionBinding, ExecutionScope, PowerAction,
+    PowerGrant, PowerManager, ResolvedExecution, ScopeId, ScopeOrigin, ScopedUnitRegistry,
 };
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -320,6 +322,8 @@ pub struct Platform {
     pub scopes: Vec<ExecutionScope>,
     /// Platform-owned boundaries, in declaration order.
     pub boundaries: Vec<Box<dyn Boundary>>,
+    /// Platform power state and authorization authority.
+    pub power: PowerManager,
     pub boot: BootDesc,
     /// Flat author input, or the root-domain projection of a v2 document.
     pub manifest: Manifest,
@@ -396,6 +400,70 @@ impl Platform {
         Ok(())
     }
 
+    /// Current power state of a domain.
+    pub fn power_state(&self, path: &DomainPath) -> Option<DomainPowerState> {
+        self.power.state(path)
+    }
+
+    /// Whether the domain is declared always-on.
+    pub fn is_always_on(&self, path: &DomainPath) -> bool {
+        self.power.is_always_on(path)
+    }
+
+    /// Manifest power grants resolved to runtime domains.
+    pub fn power_grants(&self) -> &[PowerGrant] {
+        self.power.grants()
+    }
+
+    /// All execution scopes owned by a domain: the primary scope plus
+    /// component-local scopes whose unit belongs to that domain.
+    pub fn scopes_for_domain(&self, path: &DomainPath) -> Vec<ScopeId> {
+        let mut scopes = Vec::new();
+        let Some(domain) = self.domain(path) else {
+            return scopes;
+        };
+        if let Some(primary) = domain.execution.scope {
+            scopes.push(primary);
+        }
+        for scope in &self.scopes {
+            if let ScopeOrigin::Component(unit) = scope.origin() {
+                if domain.units.get(unit).is_some() && !scopes.contains(&scope.id()) {
+                    scopes.push(scope.id());
+                }
+            }
+        }
+        scopes
+    }
+
+    /// Request a power action through a boundary side.  The boundary must
+    /// advertise `power_control` and the manifest must grant the action.
+    pub fn request_power(
+        &mut self,
+        boundary_id: &str,
+        side: BoundarySideId,
+        target: &DomainPath,
+        action: PowerAction,
+    ) -> OmniResult<()> {
+        let (id, capabilities) = {
+            let boundary = self.boundary(boundary_id).ok_or_else(|| {
+                rhetsim_core::error::OmniError::UnitNotFound(format!("boundary '{boundary_id}'"))
+            })?;
+            (boundary.id().clone(), boundary.capabilities())
+        };
+        if !capabilities.contains(BoundaryCapabilities::POWER_CONTROL) {
+            return Err(rhetsim_core::error::OmniError::PermissionDenied(format!(
+                "boundary '{boundary_id}' has no power_control capability"
+            )));
+        }
+        self.power.authorize(&id, side, target, action)?;
+        self.apply_power(target, action)
+    }
+
+    /// Platform-owned power request (no grant check; always-on still applies).
+    pub fn set_power(&mut self, target: &DomainPath, action: PowerAction) -> OmniResult<()> {
+        self.apply_power(target, action)
+    }
+
     /// Look up an execution scope by id.
     pub fn scope(&self, id: ScopeId) -> Option<&ExecutionScope> {
         self.scopes
@@ -469,6 +537,100 @@ impl Platform {
         self.scope_mut(id)
             .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
             .stop()
+    }
+
+    /// Restart a stopped scope (power-on after a power cycle).
+    pub fn restart_scope(&mut self, id: ScopeId) -> OmniResult<()> {
+        self.scope_mut(id)
+            .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
+            .restart()
+    }
+
+    /// Apply a power action: validate the transition, reset boundaries when
+    /// requested, update every scope owned by the domain and commit the state.
+    fn apply_power(&mut self, target: &DomainPath, action: PowerAction) -> OmniResult<()> {
+        if self.domain(target).is_none() {
+            return Err(rhetsim_core::error::OmniError::UnitNotFound(format!(
+                "domain '{}'",
+                target.as_str()
+            )));
+        }
+        if let Some(primary) = self
+            .domain(target)
+            .and_then(|domain| domain.execution.scope)
+        {
+            if let Some(scope) = self.scope(primary) {
+                if scope.domains() != std::slice::from_ref(target) {
+                    return Err(rhetsim_core::error::OmniError::NotSupported(
+                        "power transitions on a shared execution scope",
+                    ));
+                }
+            }
+        }
+
+        let transition = self.power.begin(target, action)?;
+        let result = (|| {
+            if action == PowerAction::Reset {
+                self.reset_boundaries_touching(target)?;
+            }
+            for scope in self.scopes_for_domain(target) {
+                self.apply_scope_power(scope, action)?;
+            }
+            Ok(())
+        })();
+        self.power.finish(&transition, result.is_ok());
+        result
+    }
+
+    fn reset_boundaries_touching(&mut self, target: &DomainPath) -> OmniResult<()> {
+        for boundary in &mut self.boundaries {
+            if !boundary.sides().iter().any(|side| &side.domain == target) {
+                continue;
+            }
+            if boundary.state() == BoundaryState::Armed {
+                boundary.quiesce()?;
+            }
+            boundary.reset()?;
+            boundary.arm()?;
+        }
+        Ok(())
+    }
+
+    fn apply_scope_power(&mut self, id: ScopeId, action: PowerAction) -> OmniResult<()> {
+        let state = self
+            .scope(id)
+            .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
+            .state();
+        match action {
+            PowerAction::Off => {
+                if state != rhetsim_component::ExecutionScopeState::Stopped {
+                    self.stop_scope(id)?;
+                }
+            }
+            PowerAction::On => match state {
+                rhetsim_component::ExecutionScopeState::Stopped => self.restart_scope(id)?,
+                rhetsim_component::ExecutionScopeState::Created => self.start_scope(id)?,
+                rhetsim_component::ExecutionScopeState::Paused => self.resume_scope(id)?,
+                rhetsim_component::ExecutionScopeState::Running => {}
+            },
+            PowerAction::Suspend => {
+                if state == rhetsim_component::ExecutionScopeState::Running {
+                    self.pause_scope(id)?;
+                }
+            }
+            PowerAction::Resume => {
+                if state == rhetsim_component::ExecutionScopeState::Paused {
+                    self.resume_scope(id)?;
+                }
+            }
+            PowerAction::Reset => {
+                if state != rhetsim_component::ExecutionScopeState::Stopped {
+                    self.stop_scope(id)?;
+                }
+                self.restart_scope(id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Root unit registry (compatibility accessor).
@@ -660,6 +822,7 @@ impl Realizer {
             &mut boundary_set,
         )?;
         boundary_set.arm()?;
+        let power = build_power_manager(expanded, &plans)?;
 
         let manifest = match author {
             Some(manifest) => manifest.clone(),
@@ -674,6 +837,7 @@ impl Realizer {
             domains,
             scopes: scope_plan.into_scopes(),
             boundaries: boundary_set.into_boundaries(),
+            power,
             boot: expanded.boot.clone(),
             manifest,
             expanded: expanded.clone(),
@@ -1055,6 +1219,11 @@ impl Realizer {
         if !expanded.boundaries.is_empty() {
             return Err(rhetsim_core::error::OmniError::NotSupported(
                 "boundaries on the child-domain boot path; use the generic platform path",
+            ));
+        }
+        if !expanded.power_grants.is_empty() {
+            return Err(rhetsim_core::error::OmniError::NotSupported(
+                "power grants on the child-domain boot path; use the generic platform path",
             ));
         }
         self.check_expanded_with_catalog(expanded)?;

@@ -6,6 +6,7 @@ pub mod expander;
 pub mod layers;
 pub mod loader;
 pub mod manifest;
+mod power_plan;
 pub mod realizer;
 pub mod scope_plan;
 pub mod validator;

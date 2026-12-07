@@ -623,6 +623,20 @@ fn main() {
             }
         };
 
+        let always_on = built
+            .platform
+            .domains
+            .iter()
+            .filter(|domain| built.platform.is_always_on(&domain.path))
+            .count();
+        info!(
+            target: "sched",
+            "Power: {} domains, {} always_on, {} grants",
+            built.platform.domains.len(),
+            always_on,
+            built.platform.power_grants().len()
+        );
+
         if built.exec_units.is_empty() {
             info!(target: "sched", "No executable units found. Nothing to simulate.");
             return;
@@ -1660,6 +1674,13 @@ pub(crate) fn boot_plan<'a>(
         return Err(
             "boundaries require the generic platform path; the Linux boot path does not \
              instantiate boundaries yet (F1.5)"
+                .to_string(),
+        );
+    }
+    if !expanded.power_grants.is_empty() {
+        return Err(
+            "power grants require the generic platform path; the Linux boot path does not \
+             instantiate PowerManager yet (F1.6)"
                 .to_string(),
         );
     }
