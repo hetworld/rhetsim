@@ -26,8 +26,10 @@ pub use linkme;
 
 /// Register a component class factory in the built-in catalog.
 ///
-/// The registration mechanism is an implementation detail of this crate; the
-/// component crate only needs `register_component!`.
+/// The generated attribute currently requires the calling component crate to
+/// depend on `linkme`; this is the one build-time exception to the "components
+/// only depend on the component model" rule in A1. The dependency can be
+/// hidden later when the registration mechanism changes.
 #[macro_export]
 macro_rules! register_component {
     ($factory:path, $name:ident) => {
