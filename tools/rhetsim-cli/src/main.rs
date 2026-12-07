@@ -303,13 +303,14 @@ fn main() {
 
     if parsed.flag("--list-domains") {
         if parsed.flag("--list-scopes")
+            || parsed.flag("--list-boundaries")
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
         {
             eprintln!(
                 "rhetsim-cli: --list-domains cannot be combined with \
-                 --list-scopes/--print-expanded/--flatten/--manifest-out"
+                 --list-scopes/--list-boundaries/--print-expanded/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -347,13 +348,14 @@ fn main() {
 
     if parsed.flag("--list-scopes") {
         if parsed.flag("--list-domains")
+            || parsed.flag("--list-boundaries")
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
         {
             eprintln!(
                 "rhetsim-cli: --list-scopes cannot be combined with \
-                 --list-domains/--print-expanded/--flatten/--manifest-out"
+                 --list-domains/--list-boundaries/--print-expanded/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -386,6 +388,37 @@ fn main() {
             }
         };
         print_scopes(&expanded, &plans, &scope_plan);
+        return;
+    }
+
+    if parsed.flag("--list-boundaries") {
+        if parsed.flag("--list-domains")
+            || parsed.flag("--list-scopes")
+            || parsed.flag("--flatten")
+            || parsed.flag("--manifest-out")
+            || parsed.flag("--print-expanded")
+        {
+            eprintln!(
+                "rhetsim-cli: --list-boundaries cannot be combined with \
+                 --list-domains/--list-scopes/--print-expanded/--flatten/--manifest-out"
+            );
+            std::process::exit(2);
+        }
+        let expanded = match loaded.document.to_expanded() {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let plans = match expanded.domain_plan() {
+            Ok(plans) => plans,
+            Err(error) => {
+                error!(target: "cli", "Invalid domain tree: {error}");
+                std::process::exit(1);
+            }
+        };
+        print_boundaries(&expanded, &plans);
         return;
     }
 
@@ -4235,6 +4268,68 @@ fn print_scopes(
     }
     for warning in scope_plan.warnings() {
         println!("  warning: {warning}");
+    }
+}
+
+fn print_boundaries(
+    expanded: &rhetsim_manifest::ExpandedManifest,
+    plans: &[rhetsim_manifest::DomainPlan<'_>],
+) {
+    println!(
+        "Boundaries ({}) for '{}':",
+        expanded.boundaries.len(),
+        expanded.name
+    );
+    for boundary in &expanded.boundaries {
+        let caps = boundary.kind.capabilities().names().join(",");
+        println!(
+            "  {}  kind={}  owner={}  sync={}  state=declared  caps={caps}",
+            boundary.id,
+            boundary.kind.name(),
+            boundary.owner.name(),
+            boundary.sync.name()
+        );
+        for (index, side) in boundary.sides.iter().enumerate() {
+            let side_name = if index == 0 { "a" } else { "b" };
+            let view = boundary.view_id(side);
+            let bus = boundary_side_bus(plans, &side.domain, side.bus.as_deref());
+            let irq = match (side.irq, side.irq_sink.as_deref()) {
+                (Some(line), Some(sink)) => format!("{line}->{sink}"),
+                (Some(line), None) => format!("{line}->-"),
+                _ => "-".to_string(),
+            };
+            println!(
+                "    side {side_name}  domain={}  view={view}  bus={bus}  window=0x{:x}+0x{:x}  irq={irq}",
+                side.domain, side.window_base, side.window_size
+            );
+        }
+    }
+}
+
+fn boundary_side_bus(
+    plans: &[rhetsim_manifest::DomainPlan<'_>],
+    domain: &str,
+    bus: Option<&str>,
+) -> String {
+    if let Some(bus) = bus {
+        return bus.to_string();
+    }
+    let Some(plan) = plans.iter().find(|plan| plan.domain.id == domain) else {
+        return "-".to_string();
+    };
+    let buses: Vec<&str> = plan
+        .domain
+        .buses
+        .iter()
+        .filter_map(|bus| match bus {
+            rhetsim_manifest::BusDesc::Mem { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    if buses.len() == 1 {
+        buses[0].to_string()
+    } else {
+        "-".to_string()
     }
 }
 

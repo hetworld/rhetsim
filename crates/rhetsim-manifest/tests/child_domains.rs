@@ -77,6 +77,7 @@ fn expanded(domains: Vec<DomainDesc>) -> ExpandedManifest {
         name: "child-domains".to_string(),
         boot: Default::default(),
         domains,
+        boundaries: Vec::new(),
     }
 }
 

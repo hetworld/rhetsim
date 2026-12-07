@@ -40,6 +40,7 @@ fn expanded(domains: Vec<DomainDesc>) -> ExpandedManifest {
         name: "view-test".to_string(),
         boot: Default::default(),
         domains,
+        boundaries: Vec::new(),
     }
 }
 

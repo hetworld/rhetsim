@@ -67,6 +67,7 @@ impl Expander {
                 units,
                 buses,
             }],
+            boundaries: Vec::new(),
         })
     }
 

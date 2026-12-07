@@ -75,6 +75,7 @@ fn expanded(domains: Vec<DomainDesc>) -> ExpandedManifest {
         name: "validation".to_string(),
         boot: Default::default(),
         domains,
+        boundaries: Vec::new(),
     }
 }
 

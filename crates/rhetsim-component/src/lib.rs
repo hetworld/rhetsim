@@ -6,6 +6,7 @@
 //! not depend on `rhetsim-manifest`: the manifest layer adapts author
 //! manifests into this model.
 
+pub mod boundary;
 pub mod catalog;
 pub mod class;
 pub mod config;
@@ -16,6 +17,7 @@ pub mod scope;
 
 pub use rhetsim_core;
 
+pub use boundary::{BoundaryCapabilities, BoundaryId, BoundaryKind, BoundarySideId, BoundaryState};
 pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};
 pub use class::{
     BuiltMemory, Component, ComponentCategory, ComponentClass, ComponentClassBuilder,

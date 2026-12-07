@@ -183,6 +183,55 @@ id = "cpu0"
 kind = "rhetsim-cpu-riscv"
 "#;
 
+const BOUNDARY_DOMAINS: &str = r#"
+schema_version = 2
+name = "boundary-domains"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.buses]]
+kind = "mem"
+id = "sys-bus"
+initiators = []
+targets = []
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+
+[[domains.units]]
+id = "plic1"
+kind = "rhetsim-intc-plic"
+
+[[domains.buses]]
+kind = "mem"
+id = "dpu-bus"
+initiators = []
+targets = []
+
+[[boundaries]]
+id = "mbox0"
+kind = "channel"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0x10000000
+irq = 1
+irq_sink = "plic0"
+
+[[boundaries.sides]]
+domain = "dpu0"
+window_base = 0x0
+irq = 2
+irq_sink = "plic1"
+"#;
+
 #[test]
 fn list_domains_prints_v2_tree() {
     let path = fixture("two-domains", TWO_DOMAINS);
@@ -464,6 +513,63 @@ fn list_scopes_rejects_conflicting_flags() {
         path.to_str().expect("path"),
         "--list-scopes",
         "--list-domains",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn list_boundaries_prints_declared_boundary() {
+    let path = fixture("boundary-domains", BOUNDARY_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--list-boundaries"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("Boundaries (1) for 'boundary-domains'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "mbox0  kind=channel  owner=platform  sync=synchronous  state=declared  caps=address_window,irq_route,shared_state,sync"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "side a  domain=root  view=mbox0  bus=sys-bus  window=0x10000000+0x1000  irq=1->plic0"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "side b  domain=dpu0  view=mbox0  bus=dpu-bus  window=0x0+0x1000  irq=2->plic1"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn print_expanded_includes_boundaries() {
+    let path = fixture("boundary-domains", BOUNDARY_DOMAINS);
+    let output = run(&[path.to_str().expect("path"), "--print-expanded"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("[[boundaries]]"), "{stdout}");
+    assert!(stdout.contains("kind = \"channel\""), "{stdout}");
+    assert!(stdout.contains("[[boundaries.sides]]"), "{stdout}");
+    assert!(stdout.contains("irq_sink = \"plic0\""), "{stdout}");
+}
+
+#[test]
+fn list_boundaries_rejects_conflicting_flags() {
+    let path = fixture("boundary-domains", BOUNDARY_DOMAINS);
+    let output = run(&[
+        path.to_str().expect("path"),
+        "--list-boundaries",
+        "--list-scopes",
     ]);
     assert_eq!(output.status.code(), Some(2));
 }

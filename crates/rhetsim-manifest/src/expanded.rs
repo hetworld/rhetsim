@@ -6,7 +6,7 @@
 
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, UnitDesc};
 use rhetsim_component::registry::DomainPath;
-use rhetsim_component::ExecutionBinding;
+use rhetsim_component::{BoundaryKind, ExecutionBinding};
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::TimingKind;
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -16,8 +16,22 @@ use std::collections::HashMap;
 /// Version of the expanded manifest format.
 pub const EXPANDED_SCHEMA_VERSION: u32 = 2;
 
+/// Default MMIO window size of one boundary side.
+pub const DEFAULT_BOUNDARY_WINDOW_SIZE: u64 = 0x1000;
+
+/// Minimum MMIO window size of one boundary side (the Channel register block).
+pub const MIN_BOUNDARY_WINDOW_SIZE: u64 = 0x40;
+
 fn default_schema_version() -> u32 {
     EXPANDED_SCHEMA_VERSION
+}
+
+fn default_boundary_window_size() -> u64 {
+    DEFAULT_BOUNDARY_WINDOW_SIZE
+}
+
+fn boundary_window_size_is_default(size: &u64) -> bool {
+    *size == DEFAULT_BOUNDARY_WINDOW_SIZE
 }
 
 /// Runtime-facing manifest after count expansion, reference rewriting and
@@ -36,6 +50,9 @@ pub struct ExpandedManifest {
     /// Domains; the expanded form always has a root domain.
     #[serde(default)]
     pub domains: Vec<DomainDesc>,
+    /// Platform-owned boundaries between domains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundaries: Vec<BoundaryDesc>,
 }
 
 impl ExpandedManifest {
@@ -47,6 +64,11 @@ impl ExpandedManifest {
     /// The root domain, if present.
     pub fn root(&self) -> Option<&DomainDesc> {
         self.domains.iter().find(|domain| domain.parent.is_none())
+    }
+
+    /// Look up a declared boundary by id.
+    pub fn boundary(&self, id: &str) -> Option<&BoundaryDesc> {
+        self.boundaries.iter().find(|boundary| boundary.id == id)
     }
 
     /// Validate the domain tree and return domains in canonical order
@@ -189,6 +211,7 @@ impl ExpandedManifest {
             name: self.name.clone(),
             boot: self.boot.clone(),
             domains,
+            boundaries: self.boundaries.clone(),
         })
     }
 
@@ -286,4 +309,110 @@ impl ExpandedUnit {
             depends_on: self.depends_on.clone(),
         }
     }
+}
+
+/// Owner of a boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryOwner {
+    /// Platform-owned boundary (the only owner supported in F1.5).
+    #[default]
+    Platform,
+}
+
+impl BoundaryOwner {
+    /// Stable manifest/CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Platform => "platform",
+        }
+    }
+
+    /// Whether this is the default owner.
+    pub fn is_platform(&self) -> bool {
+        *self == Self::Platform
+    }
+}
+
+/// Cross-domain ordering mode of a boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundarySync {
+    /// Boundary operations execute inline at the caller's virtual time.
+    #[default]
+    Synchronous,
+    /// Asynchronous event queue (not implemented in F1.5).
+    Event,
+    /// Request/acknowledge handshake (not implemented in F1.5).
+    Handshake,
+}
+
+impl BoundarySync {
+    /// Stable manifest/CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Synchronous => "synchronous",
+            Self::Event => "event",
+            Self::Handshake => "handshake",
+        }
+    }
+
+    /// Whether this is the default synchronous mode.
+    pub fn is_synchronous(&self) -> bool {
+        *self == Self::Synchronous
+    }
+}
+
+/// One platform-owned boundary between two domains.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundaryDesc {
+    /// Platform-unique boundary id.
+    pub id: String,
+    /// Boundary kind; F1.5 supports `channel`.
+    pub kind: BoundaryKind,
+    /// Boundary owner.
+    #[serde(default, skip_serializing_if = "BoundaryOwner::is_platform")]
+    pub owner: BoundaryOwner,
+    /// Cross-domain ordering mode.
+    #[serde(default, skip_serializing_if = "BoundarySync::is_synchronous")]
+    pub sync: BoundarySync,
+    /// Exactly two sides, in A/B order.
+    #[serde(default)]
+    pub sides: Vec<BoundarySideDesc>,
+}
+
+impl BoundaryDesc {
+    /// Default local view unit id for a side.
+    pub fn view_id(&self, side: &BoundarySideDesc) -> String {
+        side.view.clone().unwrap_or_else(|| self.id.clone())
+    }
+}
+
+/// One side of a boundary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundarySideDesc {
+    /// Domain id that hosts this side (`root` or a child id).
+    pub domain: String,
+    /// Domain-local view unit id; defaults to the boundary id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// Domain-local memory bus id; defaults to the domain's only memory bus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<String>,
+    /// Window base address in the side domain.
+    pub window_base: u64,
+    /// Window size in bytes.
+    #[serde(
+        default = "default_boundary_window_size",
+        skip_serializing_if = "boundary_window_size_is_default"
+    )]
+    pub window_size: u64,
+    /// IRQ line on this side's interrupt controller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq: Option<u32>,
+    /// Domain-local unit that exposes an `IrqSink` on this side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq_sink: Option<String>,
 }

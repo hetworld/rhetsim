@@ -86,6 +86,7 @@ fn expanded(domains: Vec<DomainDesc>) -> ExpandedManifest {
         name: "scopes".to_string(),
         boot: Default::default(),
         domains,
+        boundaries: Vec::new(),
     }
 }
 

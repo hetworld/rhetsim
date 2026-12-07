@@ -92,6 +92,12 @@ fn classify_toml(value: &toml::Value) -> OmniResult<DocumentKind> {
         }
         return Ok(DocumentKind::Expanded);
     }
+    if value.get("boundaries").is_some() {
+        return Err(OmniError::InvalidConfig(
+            "boundaries require an expanded v2 manifest (schema_version = 2 with [[domains]])"
+                .into(),
+        ));
+    }
     if layered {
         return Ok(DocumentKind::Layered);
     }
@@ -119,6 +125,11 @@ fn classify_json(value: &serde_json::Value) -> OmniResult<DocumentKind> {
             ));
         }
         return Ok(DocumentKind::Expanded);
+    }
+    if value.get("boundaries").is_some() {
+        return Err(OmniError::InvalidConfig(
+            "boundaries require an expanded v2 manifest (schema_version = 2 with domains)".into(),
+        ));
     }
     Ok(DocumentKind::Author)
 }
