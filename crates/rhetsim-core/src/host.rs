@@ -7,6 +7,21 @@
 
 use crate::error::OmniResult;
 use crate::mem::DirectMemory;
+use crate::wake::WakeHook;
+
+/// Host-side console view of a UART-like component.
+pub trait ConsoleIo: Send + Sync {
+    /// Drain bytes produced by the guest.
+    fn take_output(&self) -> Vec<u8>;
+    /// Queue bytes for the guest to read.
+    fn push_input(&self, data: &[u8]);
+    /// Whether queued input is pending.
+    fn has_input(&self) -> bool;
+    /// Mirror guest output directly to the process console.
+    fn set_console(&self, enable: bool);
+    /// Install or clear the MTTCG wake hint.
+    fn set_wake_hook(&self, hook: Option<WakeHook>);
+}
 
 /// Host-side view of a guest memory backing store.
 pub trait HostMemory: Send + Sync {

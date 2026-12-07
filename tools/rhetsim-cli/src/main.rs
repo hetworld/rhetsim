@@ -18,15 +18,17 @@ use args::ParsedArgs;
 use rhetsim_bus_pci::PciHost;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_core::bus::irq_bus::IrqRouter;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::checker::{Checker, CheckerMode, MemChecker};
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::host::HostMemory;
+use rhetsim_core::host::{ConsoleIo, HostMemory};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget, MemoryTiming};
-use rhetsim_core::unit::{Unit, UnitCaps};
+use rhetsim_core::mem_handle::UnitMemTarget;
+use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
 use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
 use rhetsim_intc_clint::{Clint, ClintLine};
@@ -1229,6 +1231,134 @@ fn next_device_deadline(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>) -> Optio
 
 type BootDram = (Arc<dyn MemTarget>, Arc<dyn HostMemory>);
 
+/// Boot-owned UART unit built through the component catalog.
+struct BootUart {
+    unit: Arc<Mutex<Box<dyn Unit>>>,
+    console: Arc<dyn ConsoleIo>,
+    target: Arc<dyn MemTarget>,
+}
+
+impl BootUart {
+    fn realize_irq(&self, sink: Arc<dyn IrqSink>, irq: u32) -> Result<(), String> {
+        realize_boot_unit(&self.unit, None, Some((sink, irq)))
+    }
+}
+
+/// Boot-owned NPU unit built through the component catalog.
+struct BootNpu {
+    unit: Arc<Mutex<Box<dyn Unit>>>,
+    target: Arc<dyn MemTarget>,
+    irq: u32,
+}
+
+/// Realize a boot-owned unit with a local IRQ router and optional DMA bus.
+fn realize_boot_unit(
+    unit: &Arc<Mutex<Box<dyn Unit>>>,
+    mem_bus: Option<Arc<MemBus>>,
+    irq: Option<(Arc<dyn IrqSink>, u32)>,
+) -> Result<(), String> {
+    let id = {
+        let guard = unit
+            .lock()
+            .map_err(|_| "boot unit mutex poisoned".to_string())?;
+        guard.id().clone()
+    };
+    let mut irq_router = IrqRouter::new();
+    if let Some((sink, irq_num)) = irq {
+        irq_router.register_line(&id, "irq", IrqLine::new(sink, irq_num));
+    }
+    let registry = rhetsim_core::registry::UnitRegistry::new();
+    let mut ctx = RealizeCtx {
+        mem_space: None,
+        mem_bus,
+        irq_router: &mut irq_router,
+        registry: &registry,
+    };
+    let mut guard = unit
+        .lock()
+        .map_err(|_| "boot unit mutex poisoned".to_string())?;
+    guard.realize(&mut ctx).map_err(|error| error.to_string())
+}
+
+/// Build a boot UART through the component catalog.
+fn build_boot_uart(id: &str, shift: u32, manifest_dir: &Path) -> Result<BootUart, String> {
+    let catalog = rhetsim_components::builtin_catalog().map_err(|error| error.to_string())?;
+    let class = catalog
+        .get("rhetsim-io-uart")
+        .ok_or_else(|| "UART class is not registered".to_string())?;
+    let rhetsim_component::ComponentFactory::Unit(factory) = &class.factory else {
+        return Err("rhetsim-io-uart is not a unit class".to_string());
+    };
+    let unit_id = UnitId::new(id);
+    let domain = rhetsim_component::DomainPath::root();
+    let config = serde_json::json!({ "reg_shift": shift });
+    let ctx = rhetsim_component::ComponentBuildCtx {
+        id: &unit_id,
+        domain: &domain,
+        kind: "rhetsim-io-uart",
+        config: &config,
+        backend: Default::default(),
+        timing: Default::default(),
+        fidelity: FidelityLevel::Functional,
+        manifest_dir,
+        mem_bus: None,
+    };
+    let unit = factory(&ctx).map_err(|error| error.to_string())?;
+    let console = unit
+        .console_io()
+        .ok_or_else(|| format!("UART '{id}' did not expose ConsoleIo"))?;
+    let unit = Arc::new(Mutex::new(unit));
+    let target: Arc<dyn MemTarget> = Arc::new(UnitMemTarget::new(Arc::clone(&unit)));
+    Ok(BootUart {
+        unit,
+        console,
+        target,
+    })
+}
+
+/// Build the boot NPU through the component catalog.
+fn build_boot_npu(
+    desc: &UnitDesc,
+    base: u64,
+    irq: u32,
+    manifest_dir: &Path,
+) -> Result<BootNpu, String> {
+    let mut desc = desc.clone();
+    if !desc.config.is_object() {
+        desc.config = serde_json::json!({});
+    }
+    desc.config["base"] = serde_json::json!(base);
+    let fidelity = desc
+        .fidelity
+        .map(FidelityRequest::level)
+        .unwrap_or_default();
+
+    let catalog = rhetsim_components::builtin_catalog().map_err(|error| error.to_string())?;
+    let class = catalog
+        .get("rhetsim-accel-npu")
+        .ok_or_else(|| "NPU class is not registered".to_string())?;
+    let rhetsim_component::ComponentFactory::Unit(factory) = &class.factory else {
+        return Err("rhetsim-accel-npu is not a unit class".to_string());
+    };
+    let unit_id = UnitId::new(desc.id.clone());
+    let domain = rhetsim_component::DomainPath::root();
+    let ctx = rhetsim_component::ComponentBuildCtx {
+        id: &unit_id,
+        domain: &domain,
+        kind: &desc.kind,
+        config: &desc.config,
+        backend: desc.backend,
+        timing: desc.timing,
+        fidelity,
+        manifest_dir,
+        mem_bus: None,
+    };
+    let unit = factory(&ctx).map_err(|error| error.to_string())?;
+    let unit = Arc::new(Mutex::new(unit));
+    let target: Arc<dyn MemTarget> = Arc::new(UnitMemTarget::new(Arc::clone(&unit)));
+    Ok(BootNpu { unit, target, irq })
+}
+
 /// Build the boot DRAM through the component catalog.
 fn build_boot_dram(
     desc: &UnitDesc,
@@ -1658,7 +1788,14 @@ pub(crate) fn boot_riscv_linux(
     // K230 UARTs use the DesignWare APB register layout (reg-shift=2,
     // reg-io-width=4); plain 16550 units keep the byte-spaced default.
     let uart_shift = find_unit_config_u64(manifest, "uart0", "reg_shift", 0) as u32;
-    let uart = Arc::new(rhetsim_io_uart::Uart::with_shift("uart0", uart_shift));
+    let boot_uart = match build_boot_uart("uart0", uart_shift, manifest_dir) {
+        Ok(uart) => uart,
+        Err(err) => {
+            error!(target: "boot", "failed to build UART0: {err}");
+            std::process::exit(1);
+        }
+    };
+    let uart = Arc::clone(&boot_uart.console);
     let uart_base = find_target_base(manifest, "uart0").unwrap_or(0x1000_0000);
     // Manifest boots may place UART0 on a non-QEMU PLIC source (the K230 uses
     // source 16). Use the manifest's IRQ connection and fall back to the QEMU
@@ -1792,7 +1929,7 @@ pub(crate) fn boot_riscv_linux(
     // Live keyboard input for the auxiliary UART. The reader opens a FIFO and
     // pushes bytes into whichever aux UART the current boot instantiated; the
     // slot is replaced on every reboot.
-    let aux_uart_slot: Arc<Mutex<Option<Arc<rhetsim_io_uart::Uart>>>> = Arc::new(Mutex::new(None));
+    let aux_uart_slot: Arc<Mutex<Option<Arc<dyn ConsoleIo>>>> = Arc::new(Mutex::new(None));
     let _aux_input_thread = match aux_uart_input_fifo {
         Some(path) => {
             if !require_fifo(&path, "--aux-uart-input-fifo") {
@@ -1896,36 +2033,35 @@ pub(crate) fn boot_riscv_linux(
             None,
         )
         .unwrap();
-        bus.map(
-            uart.clone() as Arc<dyn MemTarget>,
-            uart_base,
-            MemAttrs::rw(),
-            None,
-        )
-        .unwrap();
+        bus.map(boot_uart.target.clone(), uart_base, MemAttrs::rw(), None)
+            .unwrap();
 
         // Second UART for the big-core console (K230 uart3). It is only
         // instantiated when its output is captured, so single-console boots
         // keep the same device set.
-        let aux_uart: Option<Arc<rhetsim_io_uart::Uart>> = if aux_console_out.is_some() {
+        let aux_uart: Option<Arc<dyn ConsoleIo>> = if aux_console_out.is_some() {
             let shift = find_unit_config_u64(manifest, &aux_uart_id, "reg_shift", 0) as u32;
             let base = find_target_base(manifest, &aux_uart_id).unwrap_or(0x9140_3000);
-            let aux = Arc::new(rhetsim_io_uart::Uart::with_shift(&aux_uart_id, shift));
+            let aux = match build_boot_uart(&aux_uart_id, shift, manifest_dir) {
+                Ok(uart) => uart,
+                Err(err) => {
+                    error!(target: "boot", "failed to build {}: {err}", aux_uart_id);
+                    std::process::exit(1);
+                }
+            };
             if let Some(irq) = find_irq_number(manifest, &aux_uart_id) {
-                aux.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                if let Err(err) = aux.realize_irq(plic.clone() as Arc<dyn IrqSink>, irq) {
+                    error!(target: "boot", "failed to realize {}: {err}", aux_uart_id);
+                    std::process::exit(1);
+                }
             }
-            bus.map(
-                aux.clone() as Arc<dyn MemTarget>,
-                base,
-                MemAttrs::rw(),
-                None,
-            )
-            .unwrap();
+            bus.map(aux.target.clone(), base, MemAttrs::rw(), None)
+                .unwrap();
             info!(target: "boot", "  AUX UART @ 0x{:08X}  ({})", base, aux_uart_id);
             if let Ok(mut slot) = aux_uart_slot.lock() {
-                *slot = Some(aux.clone());
+                *slot = Some(Arc::clone(&aux.console));
             }
-            Some(aux)
+            Some(Arc::clone(&aux.console))
         } else {
             None
         };
@@ -2109,29 +2245,21 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "boot", "  REGS    @ 0x{:08X}  ({})", base, desc.id);
         }
 
-        let mut npu_unit = None;
+        let mut npu_unit: Option<BootNpu> = None;
         if let Some(desc) = npu_desc {
             let npu_base = find_target_base(manifest, &desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x1000_1000);
             let npu_irq = find_irq_number(manifest, &desc.id).unwrap_or(11);
-            let fidelity = desc
-                .fidelity
-                .map(FidelityRequest::level)
-                .unwrap_or_default();
-            let mut npu = match npu_timing(fidelity, &desc.config) {
-                Some(timing) => rhetsim_accel_npu::Npu::with_timing(&desc.id, npu_base, timing),
-                None => rhetsim_accel_npu::Npu::new(&desc.id, npu_base),
+            let npu = match build_boot_npu(desc, npu_base, npu_irq, manifest_dir) {
+                Ok(npu) => npu,
+                Err(err) => {
+                    error!(target: "boot", "failed to build NPU: {err}");
+                    std::process::exit(1);
+                }
             };
-            npu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, npu_irq));
-            let npu = Arc::new(npu);
-            bus.map(
-                npu.clone() as Arc<dyn MemTarget>,
-                npu_base,
-                MemAttrs::rw(),
-                None,
-            )
-            .unwrap();
+            bus.map(npu.target.clone(), npu_base, MemAttrs::rw(), None)
+                .unwrap();
             info!(
                 target: "boot",
                 "  NPU     @ 0x{:08X}  (IRQ {})",
@@ -2590,7 +2718,14 @@ pub(crate) fn boot_riscv_linux(
         }
         let bus = Arc::new(bus);
         if let Some(npu) = &npu_unit {
-            npu.set_bus(Arc::clone(&bus));
+            if let Err(err) = realize_boot_unit(
+                &npu.unit,
+                Some(Arc::clone(&bus)),
+                Some((plic.clone() as Arc<dyn IrqSink>, npu.irq)),
+            ) {
+                error!(target: "boot", "failed to realize NPU: {err}");
+                std::process::exit(1);
+            }
         }
         if let Some(kpu) = &kpu_unit {
             kpu.set_bus(Arc::clone(&bus));
@@ -2614,7 +2749,10 @@ pub(crate) fn boot_riscv_linux(
         // The UART IRQ comes from the manifest (QEMU virt uses source 10; the
         // K230 uses source 16). Per hart, PLIC context 2*hart is the M-mode
         // output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
-        uart.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, uart_irq));
+        if let Err(err) = boot_uart.realize_irq(plic.clone() as Arc<dyn IrqSink>, uart_irq) {
+            error!(target: "boot", "failed to realize UART0: {err}");
+            std::process::exit(1);
+        }
 
         let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);
         for (hart, desc) in cpu_descs.iter().enumerate() {
@@ -3648,7 +3786,7 @@ fn require_fifo(path: &str, flag: &str) -> bool {
 
 /// Push host bytes from an auxiliary-UART FIFO into the current boot's UART.
 /// The FIFO is opened non-blocking so startup does not wait for a writer.
-fn aux_uart_fifo_loop(path: &str, slot: Arc<Mutex<Option<Arc<rhetsim_io_uart::Uart>>>>) {
+fn aux_uart_fifo_loop(path: &str, slot: Arc<Mutex<Option<Arc<dyn ConsoleIo>>>>) {
     let Ok(c_path) = std::ffi::CString::new(path) else {
         error!(target: "console", "aux UART FIFO path contains a NUL byte");
         return;
@@ -3807,14 +3945,12 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-intc-clint",
         "rhetsim-intc-plic",
         "rhetsim-intc-gicv3",
-        "rhetsim-accel-npu",
         "rhetsim-accel-kpu",
         "rhetsim-accel-ai2d",
     ] {
         let caps = if matches!(
             kind,
-            "rhetsim-accel-npu"
-                | "rhetsim-accel-kpu"
+            "rhetsim-accel-kpu"
                 | "rhetsim-accel-ai2d"
                 | "rhetsim-io-i2c-dw"
                 | "rhetsim-io-k230-isp"
@@ -3825,11 +3961,6 @@ fn component_registry() -> ComponentRegistry {
             UnitCaps::ADDRESSABLE
         };
         let desc = ComponentDesc::new(kind, version, caps);
-        let desc = if kind == "rhetsim-accel-npu" {
-            desc.with_fidelity(&timed_fidelity)
-        } else {
-            desc
-        };
         registry.register_unit(desc, Box::new(create_unit));
     }
 
@@ -4064,15 +4195,6 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             let base = cfg_u64(&desc.config, "base", 0x9110_4000);
             Ok(Box::new(rhetsim_io_mailbox::Mailbox::new(&desc.id, base)))
         }
-        "rhetsim-accel-npu" => {
-            let base = cfg_u64(&desc.config, "base", 0x1000_1000);
-            match npu_timing(ctx.fidelity, &desc.config) {
-                Some(timing) => Ok(Box::new(rhetsim_accel_npu::Npu::with_timing(
-                    &desc.id, base, timing,
-                ))),
-                None => Ok(Box::new(rhetsim_accel_npu::Npu::new(&desc.id, base))),
-            }
-        }
         "rhetsim-accel-kpu" => {
             let base = cfg_u64(&desc.config, "base", 0x8040_0000);
             match cfg_str(&desc.config, "model", "functional") {
@@ -4291,31 +4413,6 @@ fn cfg_usize(config: &serde_json::Value, key: &str, default: usize) -> usize {
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
         .unwrap_or(default)
-}
-
-/// Analytical NPU timing for a fidelity level, with manifest config overrides.
-///
-/// `Functional` (L0) returns `None`; the other levels start from
-/// [`rhetsim_accel_npu::timing::NpuTiming::for_fidelity`] and override the
-/// model parameters under the unit's `config`.
-fn npu_timing(
-    level: FidelityLevel,
-    config: &serde_json::Value,
-) -> Option<rhetsim_accel_npu::timing::NpuTiming> {
-    let mut timing = rhetsim_accel_npu::timing::NpuTiming::for_fidelity(level)?;
-    timing.clock_hz = cfg_u64(config, "clock_hz", timing.clock_hz);
-    timing.macs_per_cycle =
-        cfg_u64(config, "macs_per_cycle", u64::from(timing.macs_per_cycle)) as u32;
-    timing.sram_bytes_per_ns = cfg_u64(config, "sram_bytes_per_ns", timing.sram_bytes_per_ns);
-    timing.dma_bytes_per_ns = cfg_u64(
-        config,
-        "dma_bytes_per_ns",
-        cfg_u64(config, "bandwidth_gbps", timing.dma_bytes_per_ns),
-    );
-    timing.dma_latency_ns = cfg_u64(config, "dma_latency_ns", timing.dma_latency_ns);
-    timing.queue_overhead_ns = cfg_u64(config, "queue_overhead_ns", timing.queue_overhead_ns);
-    timing.queue_depth = cfg_u64(config, "queue_depth", u64::from(timing.queue_depth)) as u32;
-    Some(timing)
 }
 
 // ── Raw terminal mode ─────────────────────────────────────────

@@ -8,12 +8,12 @@ use crate::{
     TIMEBASE_HZ,
 };
 use rhetsim_core::backend::execution::ExecutionBackend;
+use rhetsim_core::host::ConsoleIo;
 use rhetsim_core::time::{ClockDomain, TimelineHandle};
 use rhetsim_core::wake::WakeHook;
 use rhetsim_cpu_riscv::{csr, AtomicMonitor, RiscvCpu};
 use rhetsim_intc_clint::Clint;
 use rhetsim_intc_plic::Plic;
-use rhetsim_io_uart::Uart;
 use std::any::Any;
 use std::env;
 use std::io::Write as IoWrite;
@@ -469,7 +469,7 @@ pub(crate) fn run_mttcg_boot(
     cpus: &mut Vec<RiscvCpu>,
     clint: Arc<Clint>,
     plic: Arc<Plic>,
-    uart: Arc<Uart>,
+    uart: Arc<dyn ConsoleIo>,
     stop: Arc<AtomicBool>,
     max_steps: u64,
     interactive: bool,

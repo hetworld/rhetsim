@@ -4,6 +4,7 @@
 //! the final binary. The `pub use` lines below are intentional anchors; the
 //! CLI depends on this crate and therefore sees every built-in class.
 
+pub use rhetsim_accel_npu;
 pub use rhetsim_component;
 pub use rhetsim_io_uart;
 pub use rhetsim_mem_dram;
@@ -37,5 +38,14 @@ mod tests {
         assert!(dram
             .caps
             .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::ADDRESSABLE));
+    }
+
+    #[test]
+    fn npu_class_is_registered() {
+        let catalog = builtin_catalog().expect("built-in catalog");
+        let npu = catalog.get("rhetsim-accel-npu").expect("NPU class");
+        assert!(npu
+            .caps
+            .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::IRQ_SOURCE));
     }
 }

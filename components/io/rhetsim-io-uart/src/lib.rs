@@ -7,6 +7,7 @@ use rhetsim_component::ComponentConfig;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::diag::trace as trace_cat;
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::host::ConsoleIo;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
@@ -14,7 +15,7 @@ use rhetsim_core::wake::WakeHook;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const THR: u64 = 0x00;
 const RBR: u64 = 0x00;
@@ -255,6 +256,14 @@ impl Unit for Uart {
     }
 
     fn reset(&mut self) -> OmniResult<()> {
+        self.reset_state();
+        Ok(())
+    }
+}
+
+impl Uart {
+    /// Reset registers and queues through shared interior mutability.
+    pub fn reset_state(&self) {
         self.output.lock().expect("uart output lock").clear();
         self.input.lock().expect("uart input lock").clear();
         self.lsr.store(LSR_RESET, Ordering::Relaxed);
@@ -265,6 +274,90 @@ impl Unit for Uart {
         self.dll.store(0, Ordering::Relaxed);
         self.dlm.store(0, Ordering::Relaxed);
         self.update_irq();
+    }
+}
+
+/// Host console view over the shared UART core.
+pub struct UartConsole {
+    uart: Arc<Uart>,
+}
+
+impl ConsoleIo for UartConsole {
+    fn take_output(&self) -> Vec<u8> {
+        self.uart.take_output()
+    }
+
+    fn push_input(&self, data: &[u8]) {
+        self.uart.push_input(data);
+    }
+
+    fn has_input(&self) -> bool {
+        self.uart.has_input()
+    }
+
+    fn set_console(&self, enable: bool) {
+        self.uart.set_console(enable);
+    }
+
+    fn set_wake_hook(&self, hook: Option<WakeHook>) {
+        self.uart.set_wake_hook(hook);
+    }
+}
+
+/// Catalog-built UART unit.
+///
+/// The `Unit` view and the host `ConsoleIo` view share one `Arc<Uart>`, so the
+/// boot path can drive the same device that the guest sees on the bus.
+pub struct UartUnit {
+    uart: Arc<Uart>,
+    console: Arc<UartConsole>,
+}
+
+impl UartUnit {
+    /// Create a UART unit with the given register stride shift.
+    pub fn new(id: &str, shift: u32) -> Self {
+        let uart = Arc::new(Uart::with_shift(id, shift));
+        let console = Arc::new(UartConsole {
+            uart: Arc::clone(&uart),
+        });
+        Self { uart, console }
+    }
+}
+
+impl Unit for UartUnit {
+    fn id(&self) -> &UnitId {
+        self.uart.id()
+    }
+
+    fn kind(&self) -> &'static str {
+        "rhetsim-io-uart"
+    }
+
+    fn caps(&self) -> UnitCaps {
+        UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
+    }
+
+    fn as_mem_target(&self) -> Option<&dyn MemTarget> {
+        Some(self.uart.as_ref() as &dyn MemTarget)
+    }
+
+    fn console_io(&self) -> Option<Arc<dyn ConsoleIo>> {
+        Some(self.console.clone())
+    }
+
+    fn irq_source_descs(&self) -> &[IrqSourceDesc] {
+        self.uart.irq_source_descs()
+    }
+
+    fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
+        if let Ok(line) = ctx.irq_router.get_line(self.uart.id(), "irq") {
+            self.uart.set_irq_line(line);
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> OmniResult<()> {
+        self.uart.reset_state();
         Ok(())
     }
 }
@@ -548,10 +641,7 @@ pub fn uart_class() -> Result<ComponentClass, ComponentError> {
         .config::<UartConfig>()
         .unit_factory(|ctx| {
             let config = ctx.config::<UartConfig>()?;
-            Ok(Box::new(Uart::with_shift(
-                ctx.id.as_str(),
-                config.reg_shift,
-            )))
+            Ok(Box::new(UartUnit::new(ctx.id.as_str(), config.reg_shift)))
         })
         .build()
 }
@@ -561,6 +651,8 @@ rhetsim_component::register_component!(uart_class, UART_CLASS_REGISTRATION);
 #[cfg(test)]
 mod class_tests {
     use super::*;
+    use rhetsim_component::class::ComponentFactory;
+    use rhetsim_component::{ComponentBuildCtx, DomainPath};
 
     #[test]
     fn uart_class_metadata_and_typed_config() {
@@ -573,5 +665,51 @@ mod class_tests {
         assert!((class.validate_config)(&serde_json::json!({"reg_shift": 2})).is_ok());
         assert!((class.validate_config)(&serde_json::json!({"reg_shift": 8})).is_err());
         assert!((class.validate_config)(&serde_json::json!({"unknown": 1})).is_err());
+    }
+
+    #[test]
+    fn class_factory_builds_independent_consoles() {
+        let class = uart_class().expect("UART class");
+        let ComponentFactory::Unit(factory) = &class.factory else {
+            panic!("UART class is not a unit factory");
+        };
+        let domain = DomainPath::root();
+        let config = serde_json::json!({ "reg_shift": 0 });
+        let build = |id: &str| -> (Box<dyn Unit>, Arc<dyn ConsoleIo>) {
+            let unit_id = UnitId::new(id);
+            let ctx = ComponentBuildCtx {
+                id: &unit_id,
+                domain: &domain,
+                kind: "rhetsim-io-uart",
+                config: &config,
+                backend: Default::default(),
+                timing: Default::default(),
+                fidelity: FidelityLevel::Functional,
+                manifest_dir: std::path::Path::new("."),
+                mem_bus: None,
+            };
+            let unit = factory(&ctx).expect("UART unit");
+            let console = unit.console_io().expect("UART console");
+            (unit, console)
+        };
+
+        let (first_unit, first) = build("uart0");
+        let (second_unit, second) = build("uart1");
+        first_unit
+            .as_mem_target()
+            .expect("addressable")
+            .write(0, MemAccessSize::U8, b'A' as u64)
+            .unwrap();
+        second_unit
+            .as_mem_target()
+            .expect("addressable")
+            .write(0, MemAccessSize::U8, b'B' as u64)
+            .unwrap();
+        assert_eq!(first.take_output(), b"A");
+        assert_eq!(second.take_output(), b"B");
+
+        first.push_input(b"x");
+        assert!(first.has_input());
+        assert!(!second.has_input());
     }
 }

@@ -7,3 +7,4 @@ edition = "2021"
 rhetsim-component = { workspace = true }
 rhetsim-io-uart = { workspace = true }
 rhetsim-mem-dram = { workspace = true }
+rhetsim-accel-npu = { workspace = true }

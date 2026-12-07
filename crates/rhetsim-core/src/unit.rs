@@ -5,6 +5,7 @@ use crate::backend::timing::TimingModel;
 use crate::backend::transaction::TransactionEngine;
 use crate::dataflow::DataEndpoint;
 use crate::error::OmniResult;
+use crate::host::ConsoleIo;
 use crate::irq::{IrqSink, IrqSourceDesc};
 use crate::mem::{MemSpace, MemTarget};
 use crate::security::SecurityWorld;
@@ -183,6 +184,10 @@ pub trait Unit: Send + Sync {
     }
     /// 以中断接收端视图访问此 Unit
     fn as_irq_sink(&self) -> Option<Arc<dyn IrqSink>> {
+        None
+    }
+    /// 以宿主控制台视图访问此 Unit
+    fn console_io(&self) -> Option<Arc<dyn ConsoleIo>> {
         None
     }
     /// 以数据流端点视图访问此 Unit

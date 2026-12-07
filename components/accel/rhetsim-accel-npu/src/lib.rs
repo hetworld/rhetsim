@@ -6,6 +6,11 @@ pub mod timing;
 
 use crate::desc::{completion, dtype, opcode, Descriptor, ABI_VERSION, DESCRIPTOR_SIZE, FLAG_RELU};
 use crate::timing::{NpuTiming, TimingBreakdown};
+use rhetsim_component::class::{
+    ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+};
+use rhetsim_component::ComponentConfig;
+use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
@@ -671,5 +676,127 @@ impl MemTarget for Npu {
             }
         }
         Ok(())
+    }
+}
+
+/// Typed manifest configuration for the NPU.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NpuConfig {
+    /// MMIO base address.
+    #[serde(default)]
+    pub base: Option<u64>,
+    /// MAC clock in Hz (timed fidelities only).
+    #[serde(default)]
+    pub clock_hz: Option<u64>,
+    /// INT8 MACs per cycle.
+    #[serde(default)]
+    pub macs_per_cycle: Option<u32>,
+    /// Internal SRAM bandwidth in bytes per nanosecond.
+    #[serde(default)]
+    pub sram_bytes_per_ns: Option<u64>,
+    /// DMA bandwidth in bytes per nanosecond.
+    #[serde(default)]
+    pub dma_bytes_per_ns: Option<u64>,
+    /// DMA bandwidth in GB/s; used when `dma_bytes_per_ns` is absent.
+    #[serde(default)]
+    pub bandwidth_gbps: Option<u64>,
+    /// Fixed DMA latency in nanoseconds.
+    #[serde(default)]
+    pub dma_latency_ns: Option<u64>,
+    /// Per-descriptor queue overhead in nanoseconds.
+    #[serde(default)]
+    pub queue_overhead_ns: Option<u64>,
+    /// Outstanding descriptors before backpressure.
+    #[serde(default)]
+    pub queue_depth: Option<u32>,
+}
+
+impl NpuConfig {
+    /// Resolve the analytical timing model for a fidelity level.
+    fn timing(&self, level: FidelityLevel) -> Option<NpuTiming> {
+        let mut timing = NpuTiming::for_fidelity(level)?;
+        if let Some(value) = self.clock_hz {
+            timing.clock_hz = value;
+        }
+        if let Some(value) = self.macs_per_cycle {
+            timing.macs_per_cycle = value;
+        }
+        if let Some(value) = self.sram_bytes_per_ns {
+            timing.sram_bytes_per_ns = value;
+        }
+        if let Some(value) = self.dma_bytes_per_ns.or(self.bandwidth_gbps) {
+            timing.dma_bytes_per_ns = value;
+        }
+        if let Some(value) = self.dma_latency_ns {
+            timing.dma_latency_ns = value;
+        }
+        if let Some(value) = self.queue_overhead_ns {
+            timing.queue_overhead_ns = value;
+        }
+        if let Some(value) = self.queue_depth {
+            timing.queue_depth = value;
+        }
+        Some(timing)
+    }
+}
+
+impl ComponentConfig for NpuConfig {}
+
+/// Component class metadata and factory for the NPU.
+pub fn npu_class() -> Result<ComponentClass, ComponentError> {
+    const FIDELITIES: &[FidelityLevel] = &[
+        FidelityLevel::Functional,
+        FidelityLevel::Analytical,
+        FidelityLevel::Loose,
+        FidelityLevel::Approximate,
+    ];
+    ComponentClass::builder("rhetsim-accel-npu", ComponentCategory::Accelerator)
+        .version(env!("CARGO_PKG_VERSION"))
+        .caps(UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE)
+        .roles(&[
+            ComponentRole::MmioDevice,
+            ComponentRole::IrqSource,
+            ComponentRole::DmaInitiator,
+        ])
+        .fidelities(FIDELITIES)
+        .models(&[
+            ModelDesc::new("functional", FidelityLevel::Functional),
+            ModelDesc::new("analytical", FidelityLevel::Analytical),
+            ModelDesc::new("loose", FidelityLevel::Loose),
+            ModelDesc::new("approximate", FidelityLevel::Approximate),
+        ])
+        .config::<NpuConfig>()
+        .unit_factory(|ctx| {
+            let config = ctx.config::<NpuConfig>()?;
+            let base = config.base.unwrap_or(0);
+            let npu = match config.timing(ctx.fidelity) {
+                Some(timing) => Npu::with_timing(ctx.id.as_str(), base, timing),
+                None => Npu::new(ctx.id.as_str(), base),
+            };
+            Ok(Box::new(npu))
+        })
+        .build()
+}
+
+rhetsim_component::register_component!(npu_class, NPU_CLASS_REGISTRATION);
+
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    #[test]
+    fn npu_class_metadata_and_typed_config() {
+        let class = npu_class().expect("NPU class");
+        assert_eq!(class.kind, "rhetsim-accel-npu");
+        assert_eq!(class.category, ComponentCategory::Accelerator);
+        assert!(class.caps.contains(UnitCaps::ADDRESSABLE));
+        assert_eq!(class.default_fidelity(), FidelityLevel::Functional);
+
+        assert!((class.validate_config)(
+            &serde_json::json!({"base": 0x1000_1000, "dma_latency_ns": 50})
+        )
+        .is_ok());
+        assert!((class.validate_config)(&serde_json::json!({"unknown": 1})).is_err());
     }
 }

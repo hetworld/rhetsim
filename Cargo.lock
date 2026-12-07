@@ -635,8 +635,12 @@ dependencies = [
 name = "rhetsim-accel-npu"
 version = "0.1.0"
 dependencies = [
+ "linkme",
+ "rhetsim-component",
  "rhetsim-core",
  "rhetsim-mem-dram",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -660,7 +664,6 @@ dependencies = [
  "rhetsim-accel-ai2d",
  "rhetsim-accel-gpgpu",
  "rhetsim-accel-kpu",
- "rhetsim-accel-npu",
  "rhetsim-bus-pci",
  "rhetsim-component",
  "rhetsim-components",
@@ -680,7 +683,6 @@ dependencies = [
  "rhetsim-io-mailbox",
  "rhetsim-io-rng",
  "rhetsim-io-sdhci",
- "rhetsim-io-uart",
  "rhetsim-manifest",
  "rhetsim-mem-dram",
  "rhetsim-mem-gddr",
@@ -727,6 +729,7 @@ dependencies = [
 name = "rhetsim-components"
 version = "0.1.0"
 dependencies = [
+ "rhetsim-accel-npu",
  "rhetsim-component",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
