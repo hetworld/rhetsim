@@ -183,3 +183,69 @@ fn list_domains_rejects_conflicting_output_flags() {
     ]);
     assert_eq!(output.status.code(), Some(2));
 }
+
+const BOOT_NO_UNITS: &str = r#"
+schema_version = 2
+name = "boot-no-units"
+
+[boot]
+firmware = "missing.bin"
+
+[[domains]]
+id = "root"
+"#;
+
+const BOOT_MISSING_ASSETS: &str = r#"
+schema_version = 2
+name = "boot-missing-assets"
+
+[boot]
+firmware = "missing.bin"
+kernel = "missing.bin"
+dtb = "missing.bin"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.units]]
+id = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+"#;
+
+#[test]
+fn single_domain_boot_preflights_required_units_before_assets() {
+    let path = fixture("boot-no-units", BOOT_NO_UNITS);
+    let output = run(&[path.to_str().expect("path"), "--batch"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("boot requires a rhetsim-mem-dram unit"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
+}
+
+#[test]
+fn single_domain_boot_reaches_asset_loading_after_preflight() {
+    let path = fixture("boot-missing-assets", BOOT_MISSING_ASSETS);
+    let output = run(&[path.to_str().expect("path"), "--batch"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        !stderr.contains("boot requires a rhetsim-mem-dram unit"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Failed to read firmware"), "{stderr}");
+}

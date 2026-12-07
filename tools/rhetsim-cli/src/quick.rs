@@ -644,8 +644,12 @@ fn try_run(parsed: &ParsedArgs, diag: &crate::logging::Options) -> Result<(), St
         parsed.num("--steps", 100_000_000)
     };
     let timeline_output = crate::timeline::from_args(parsed);
+    let expanded = rhetsim_manifest::Expander::new()
+        .expand(&manifest)
+        .map_err(|error| format!("expand quick manifest: {error}"))?;
+    let view = crate::boot_view(&expanded)?;
     crate::boot_riscv_linux(
-        &manifest,
+        &view,
         Path::new("."),
         parsed,
         max_steps,

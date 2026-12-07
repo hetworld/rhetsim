@@ -7,6 +7,7 @@ pub mod loader;
 pub mod manifest;
 pub mod realizer;
 pub mod validator;
+pub mod view;
 
 pub use compat::{catalog_from_registry, extend_catalog_from_registry};
 pub use expanded::{
@@ -27,3 +28,4 @@ pub use realizer::{
     RegisteredUnit, UnitBuildCtx, UnitFactory,
 };
 pub use validator::{ValidationReport, Validator};
+pub use view::DomainView;

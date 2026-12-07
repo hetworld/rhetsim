@@ -192,7 +192,10 @@ impl ExpandedManifest {
         })
     }
 
-    /// Single-domain compatibility projection for the flat boot path.
+    /// Flat compatibility projection for `--flatten` and x86 bzImage checks.
+    ///
+    /// The RISC-V Linux boot path consumes [`crate::DomainView`] directly and
+    /// no longer uses this projection.
     pub fn root_manifest(&self) -> Option<Manifest> {
         let root = self.root()?;
         Some(Manifest {

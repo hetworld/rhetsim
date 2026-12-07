@@ -34,9 +34,10 @@ use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
 use rhetsim_fdt::{ChosenPatch, Fdt, Node, Property};
 use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
-use rhetsim_manifest::manifest::{BusDesc, Manifest, UnitDesc};
+use rhetsim_manifest::manifest::Manifest;
 use rhetsim_manifest::{
-    ComponentDesc, ComponentRegistry, FidelityRequest, ManifestDocument, Realizer, UnitBuildCtx,
+    ComponentDesc, ComponentRegistry, DomainView, ExpandedManifest, ExpandedUnit, FidelityRequest,
+    ManifestDocument, Realizer, UnitBuildCtx,
 };
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE};
 use rhetsim_runtime::scheduler::Scheduler;
@@ -408,26 +409,18 @@ fn main() {
 
     let has_boot = loaded.document.boot().firmware.is_some() || parsed.str("--firmware").is_some();
     if has_boot {
-        let boot_manifest = match &loaded.document {
-            ManifestDocument::Author(manifest) => manifest.clone(),
-            ManifestDocument::Expanded(expanded) => {
-                if expanded.domains.len() != 1 {
-                    error!(
-                        target: "cli",
-                        "multi-domain boot is not supported yet: '{}' has {} domains; \
-                         single-domain boot lands in F1.2, multi-domain in F1.3",
-                        expanded.name,
-                        expanded.domains.len()
-                    );
-                    std::process::exit(1);
-                }
-                match expanded.root_manifest() {
-                    Some(manifest) => manifest,
-                    None => {
-                        error!(target: "cli", "expanded manifest has no root domain");
-                        std::process::exit(1);
-                    }
-                }
+        let expanded = match loaded.document.to_expanded() {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let view = match boot_view(&expanded) {
+            Ok(view) => view,
+            Err(error) => {
+                error!(target: "cli", "{error}");
+                std::process::exit(1);
             }
         };
         let interactive = !parsed.flag("--batch");
@@ -437,7 +430,7 @@ fn main() {
             parsed.num("--steps", 100_000_000u64)
         };
         boot_riscv_linux(
-            &boot_manifest,
+            &view,
             manifest_dir,
             &parsed,
             max_steps,
@@ -866,13 +859,9 @@ struct VirtioBlkSpec {
 }
 
 /// Collect virtio-mmio block devices declared by manifest units.
-fn manifest_virtio_blk_specs(manifest: &Manifest, manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
+fn manifest_virtio_blk_specs(view: &DomainView<'_>, manifest_dir: &Path) -> Vec<VirtioBlkSpec> {
     let mut specs = Vec::new();
-    for unit in manifest
-        .units
-        .iter()
-        .filter(|unit| unit.kind == "rhetsim-io-virtio-blk")
-    {
+    for unit in view.units_of_kind("rhetsim-io-virtio-blk") {
         let Some(disk) = unit.config.get("disk").and_then(|value| value.as_str()) else {
             warn!(target: "platform", "virtio-blk unit '{}' has no disk path", unit.id);
             continue;
@@ -1388,7 +1377,7 @@ fn build_boot_uart(id: &str, shift: u32, manifest_dir: &Path) -> Result<BootUart
 
 /// Build the boot NPU through the component catalog.
 fn build_boot_npu(
-    desc: &UnitDesc,
+    desc: &ExpandedUnit,
     base: u64,
     irq: u32,
     manifest_dir: &Path,
@@ -1431,7 +1420,7 @@ fn build_boot_npu(
 
 /// Build the boot DRAM through the component catalog.
 fn build_boot_dram(
-    desc: &UnitDesc,
+    desc: &ExpandedUnit,
     size: usize,
     base: u64,
     manifest_dir: &Path,
@@ -1470,8 +1459,43 @@ fn build_boot_dram(
     Ok((built.target, host))
 }
 
+/// Validate that an expanded document can boot as a single domain and return
+/// a domain-scoped view of the units/buses the RISC-V boot path consumes.
+/// Runs before any firmware/kernel/DTB/initrd read.
+pub(crate) fn boot_view(expanded: &ExpandedManifest) -> Result<DomainView<'_>, String> {
+    if expanded.domains.is_empty() {
+        return Err("expanded manifest has no domains".to_string());
+    }
+    if expanded.domains.len() != 1 {
+        return Err(format!(
+            "multi-domain boot is not supported yet: '{}' has {} domains; \
+             multi-domain boot lands in F1.3",
+            expanded.name,
+            expanded.domains.len()
+        ));
+    }
+
+    let view =
+        DomainView::root(expanded).map_err(|error| format!("invalid domain tree: {error}"))?;
+
+    for kind in [
+        "rhetsim-mem-dram",
+        "rhetsim-intc-clint",
+        "rhetsim-intc-plic",
+    ] {
+        if view.first_of_kind(kind).is_none() {
+            return Err(format!("boot requires a {kind} unit"));
+        }
+    }
+    if view.units_of_kind("rhetsim-cpu-riscv").next().is_none() {
+        return Err("boot requires at least one rhetsim-cpu-riscv unit".to_string());
+    }
+
+    Ok(view)
+}
+
 pub(crate) fn boot_riscv_linux(
-    manifest: &Manifest,
+    view: &DomainView<'_>,
     manifest_dir: &Path,
     parsed: &ParsedArgs,
     max_steps: u64,
@@ -1479,7 +1503,7 @@ pub(crate) fn boot_riscv_linux(
     diag: &logging::Options,
     timeline_output: Option<&timeline::TimelineOutput>,
 ) {
-    let boot = &manifest.boot;
+    let boot = view.boot();
     let mem_dumps = parse_mem_dumps(parsed);
     let mem_bin_dumps = parse_mem_bin_dumps(parsed);
     let mttcg = match mttcg::MttcgConfig::from_args(parsed) {
@@ -1514,7 +1538,7 @@ pub(crate) fn boot_riscv_linux(
     let memory_size = memory_override_size(parsed);
     // Quick mode materializes `--virtio-blk` into manifest units; prefer the
     // manifest so a quick-mode boot does not attach every disk twice.
-    let mut devices = manifest_virtio_blk_specs(manifest, manifest_dir);
+    let mut devices = manifest_virtio_blk_specs(view, manifest_dir);
     if devices.is_empty() {
         devices = cli_virtio_blk_specs(parsed, manifest_dir);
     }
@@ -1589,30 +1613,17 @@ pub(crate) fn boot_riscv_linux(
         .or_else(|| parsed.str("-append"))
         .or_else(|| boot.append.clone());
 
-    let dram_desc = manifest
-        .units
-        .iter()
-        .find(|u| u.kind == "rhetsim-mem-dram")
-        .expect("boot requires a rhetsim-mem-dram unit");
-    let clint_desc = manifest
-        .units
-        .iter()
-        .find(|u| u.kind == "rhetsim-intc-clint")
-        .expect("boot requires a rhetsim-intc-clint unit");
-    let plic_desc = manifest
-        .units
-        .iter()
-        .find(|u| u.kind == "rhetsim-intc-plic")
-        .expect("boot requires a rhetsim-intc-plic unit");
-    let npu_desc = manifest
-        .units
-        .iter()
-        .find(|u| u.kind == "rhetsim-accel-npu");
-    let cpu_descs: Vec<&UnitDesc> = manifest
-        .units
-        .iter()
-        .filter(|u| u.kind == "rhetsim-cpu-riscv")
-        .collect();
+    let dram_desc = view
+        .first_of_kind("rhetsim-mem-dram")
+        .expect("boot_view guarantees a DRAM unit");
+    let clint_desc = view
+        .first_of_kind("rhetsim-intc-clint")
+        .expect("boot_view guarantees a CLINT unit");
+    let plic_desc = view
+        .first_of_kind("rhetsim-intc-plic")
+        .expect("boot_view guarantees a PLIC unit");
+    let npu_desc = view.first_of_kind("rhetsim-accel-npu");
+    let cpu_descs: Vec<&ExpandedUnit> = view.units_of_kind("rhetsim-cpu-riscv").collect();
     if cpu_descs.is_empty() {
         error!(target: "boot", "boot requires at least one rhetsim-cpu-riscv unit");
         std::process::exit(1);
@@ -1781,9 +1792,9 @@ pub(crate) fn boot_riscv_linux(
     // The finisher normally lives at the QEMU virt address. Platforms whose
     // memory map owns that window (the K230 IPCM sits inside DRAM at
     // 0x100000) get a relocated syscon node and MMIO window instead.
-    let test_base = if !manifest_targets_overlap(manifest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
+    let test_base = if !view.targets_overlap(SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
         SIFIVE_TEST_BASE
-    } else if !manifest_targets_overlap(manifest, SIFIVE_TEST_BASE_ALT, SIFIVE_TEST_SIZE) {
+    } else if !view.targets_overlap(SIFIVE_TEST_BASE_ALT, SIFIVE_TEST_SIZE) {
         SIFIVE_TEST_BASE_ALT
     } else {
         0
@@ -1857,7 +1868,7 @@ pub(crate) fn boot_riscv_linux(
 
     // K230 UARTs use the DesignWare APB register layout (reg-shift=2,
     // reg-io-width=4); plain 16550 units keep the byte-spaced default.
-    let uart_shift = find_unit_config_u64(manifest, "uart0", "reg_shift", 0) as u32;
+    let uart_shift = view.unit_config_u64("uart0", "reg_shift", 0) as u32;
     let boot_uart = match build_boot_uart("uart0", uart_shift, manifest_dir) {
         Ok(uart) => uart,
         Err(err) => {
@@ -1866,11 +1877,11 @@ pub(crate) fn boot_riscv_linux(
         }
     };
     let uart = Arc::clone(&boot_uart.console);
-    let uart_base = find_target_base(manifest, "uart0").unwrap_or(0x1000_0000);
+    let uart_base = view.target_base("uart0").unwrap_or(0x1000_0000);
     // Manifest boots may place UART0 on a non-QEMU PLIC source (the K230 uses
     // source 16). Use the manifest's IRQ connection and fall back to the QEMU
     // virt source 10 only when the topology does not declare one.
-    let uart_irq = find_irq_number(manifest, "uart0").unwrap_or(UART_PLIC_IRQ);
+    let uart_irq = view.irq_number("uart0").unwrap_or(UART_PLIC_IRQ);
 
     // Guest console: a data path, separate from simulator logs. In batch mode
     // stream UART bytes as they are produced (stdout or --uart-log file);
@@ -2036,7 +2047,9 @@ pub(crate) fn boot_riscv_linux(
         "boot.start",
         format!(
             "manifest={} max_steps={} harts={}",
-            manifest.name, max_steps, num_harts
+            view.name(),
+            max_steps,
+            num_harts
         ),
     );
     // Always overwritten after the first boot; the loop runs at least once.
@@ -2110,8 +2123,8 @@ pub(crate) fn boot_riscv_linux(
         // instantiated when its output is captured, so single-console boots
         // keep the same device set.
         let aux_uart: Option<Arc<dyn ConsoleIo>> = if aux_console_out.is_some() {
-            let shift = find_unit_config_u64(manifest, &aux_uart_id, "reg_shift", 0) as u32;
-            let base = find_target_base(manifest, &aux_uart_id).unwrap_or(0x9140_3000);
+            let shift = view.unit_config_u64(&aux_uart_id, "reg_shift", 0) as u32;
+            let base = view.target_base(&aux_uart_id).unwrap_or(0x9140_3000);
             let aux = match build_boot_uart(&aux_uart_id, shift, manifest_dir) {
                 Ok(uart) => uart,
                 Err(err) => {
@@ -2119,7 +2132,7 @@ pub(crate) fn boot_riscv_linux(
                     std::process::exit(1);
                 }
             };
-            if let Some(irq) = find_irq_number(manifest, &aux_uart_id) {
+            if let Some(irq) = view.irq_number(&aux_uart_id) {
                 if let Err(err) = aux.realize_irq(plic.clone() as Arc<dyn IrqSink>, irq) {
                     error!(target: "boot", "failed to realize {}: {err}", aux_uart_id);
                     std::process::exit(1);
@@ -2139,9 +2152,9 @@ pub(crate) fn boot_riscv_linux(
         // Optional SDHCI host. The SD card is backed by an in-memory copy of
         // the image passed with --sd-image (guest writes do not reach the
         // file); without the flag the slot is empty.
-        if let Some(desc) = manifest.units.iter().find(|u| u.kind == "rhetsim-io-sdhci") {
-            let sd_base = find_target_base(manifest, &desc.id).unwrap_or(0x9158_0000);
-            let sd_irq = find_irq_number(manifest, &desc.id).unwrap_or(142);
+        if let Some(desc) = view.first_of_kind("rhetsim-io-sdhci") {
+            let sd_base = view.target_base(&desc.id).unwrap_or(0x9158_0000);
+            let sd_irq = view.irq_number(&desc.id).unwrap_or(142);
             let disk: Option<Box<dyn rhetsim_disk_image::BlockDevice>> =
                 match parsed.str("--sd-image") {
                     Some(path) => match std::fs::read(&path) {
@@ -2168,16 +2181,14 @@ pub(crate) fn boot_riscv_linux(
         // ISP register file. Built before the I2C controllers so the OV5647
         // stream-enable write can be used as the synthetic frame clock.
         let mut isp_unit = None;
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-io-k230-isp")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9000_0000);
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-isp") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9000_0000);
             let isp = Arc::new(rhetsim_io_k230_media::K230Isp::new(&desc.id, base));
             isp.set_initiator(cfg_u64(&desc.config, "initiator_id", 5) as u32);
             for (port, default_irq) in [("mi", 127u32), ("fe", 128), ("irq", 129)] {
-                let irq = find_irq_number_for_port(manifest, &desc.id, port).unwrap_or(default_irq);
+                let irq = view
+                    .irq_number_for_port(&desc.id, port)
+                    .unwrap_or(default_irq);
                 isp.attach_irq_port(port, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
             }
             bus.map(
@@ -2193,16 +2204,13 @@ pub(crate) fn boot_riscv_linux(
 
         // DesignWare I2C controllers with their attached register-file
         // slaves (the media path probes OV5647 on i2c3 and LT9611 on i2c4).
-        for desc in manifest
-            .units
-            .iter()
-            .filter(|unit| unit.kind == "rhetsim-io-i2c-dw")
-        {
-            let base = find_target_base(manifest, &desc.id)
+        for desc in view.units_of_kind("rhetsim-io-i2c-dw") {
+            let base = view
+                .target_base(&desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x9140_5000);
-            let i2c = build_i2c(desc, base, isp_unit.as_ref());
-            if let Some(irq) = find_irq_number(manifest, &desc.id) {
+            let i2c = build_i2c(&desc.id, &desc.config, base, isp_unit.as_ref());
+            if let Some(irq) = view.irq_number(&desc.id) {
                 i2c.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
             }
             let i2c = Arc::new(i2c);
@@ -2217,12 +2225,8 @@ pub(crate) fn boot_riscv_linux(
         }
 
         // GPIO banks and the CMU/RMU/SYSCTL window used by the media path.
-        for desc in manifest
-            .units
-            .iter()
-            .filter(|unit| unit.kind == "rhetsim-io-gpio-k230")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9140_B000);
+        for desc in view.units_of_kind("rhetsim-io-gpio-k230") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9140_B000);
             let gpio = Arc::new(rhetsim_misc_k230::K230Gpio::new(&desc.id, base));
             bus.map(
                 gpio.clone() as Arc<dyn MemTarget>,
@@ -2233,12 +2237,8 @@ pub(crate) fn boot_riscv_linux(
             .unwrap();
             info!(target: "boot", "  GPIO    @ 0x{:08X}  ({})", base, desc.id);
         }
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-misc-k230-sysctl")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9110_0000);
+        if let Some(desc) = view.first_of_kind("rhetsim-misc-k230-sysctl") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9110_0000);
             let sysctl = Arc::new(rhetsim_misc_k230::K230Sysctl::new(&desc.id, base));
             bus.map(
                 sysctl.clone() as Arc<dyn MemTarget>,
@@ -2252,16 +2252,13 @@ pub(crate) fn boot_riscv_linux(
 
         // Optional K230 mailbox / IPCM doorbell. Four interrupt groups map to
         // PLIC sources 109..112; both cores share each group's line.
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|u| u.kind == "rhetsim-io-mailbox")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9110_4000);
+        if let Some(desc) = view.first_of_kind("rhetsim-io-mailbox") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9110_4000);
             let mailbox = Arc::new(rhetsim_io_mailbox::Mailbox::new(&desc.id, base));
             for group in 0..rhetsim_io_mailbox::MAILBOX_GROUPS {
                 let port = format!("irq{group}");
-                let irq = find_irq_number_for_port(manifest, &desc.id, &port)
+                let irq = view
+                    .irq_number_for_port(&desc.id, &port)
                     .unwrap_or(109 + group as u32);
                 mailbox.set_irq_line(group, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
             }
@@ -2281,12 +2278,8 @@ pub(crate) fn boot_riscv_linux(
 
         // K230 TRNG. The model existed but the boot path never mapped it, so
         // the kernel's hwrng read zeroes through the unmapped window.
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-io-rng")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9121_3000);
+        if let Some(desc) = view.first_of_kind("rhetsim-io-rng") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9121_3000);
             let rng = Arc::new(rhetsim_io_rng::Rng::new(&desc.id, base));
             bus.map(rng as Arc<dyn MemTarget>, base, MemAttrs::rw(), None)
                 .unwrap();
@@ -2297,12 +2290,9 @@ pub(crate) fn boot_riscv_linux(
         // WDT/tsensor, PUF/RSA, NOC, ADC, USB). Mapping them completes the
         // boot path's address map and keeps the unmapped-MMIO trace quiet;
         // the default reads as zero, matching the previous unmapped behaviour.
-        for desc in manifest
-            .units
-            .iter()
-            .filter(|unit| unit.kind == "rhetsim-misc-k230-regs")
-        {
-            let base = find_target_base(manifest, &desc.id)
+        for desc in view.units_of_kind("rhetsim-misc-k230-regs") {
+            let base = view
+                .target_base(&desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0);
             let size = cfg_u64(&desc.config, "size", 0x1000);
@@ -2317,10 +2307,11 @@ pub(crate) fn boot_riscv_linux(
 
         let mut npu_unit: Option<BootNpu> = None;
         if let Some(desc) = npu_desc {
-            let npu_base = find_target_base(manifest, &desc.id)
+            let npu_base = view
+                .target_base(&desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x1000_1000);
-            let npu_irq = find_irq_number(manifest, &desc.id).unwrap_or(11);
+            let npu_irq = view.irq_number(&desc.id).unwrap_or(11);
             let npu = match build_boot_npu(desc, npu_base, npu_irq, manifest_dir) {
                 Ok(npu) => npu,
                 Err(err) => {
@@ -2341,12 +2332,9 @@ pub(crate) fn boot_riscv_linux(
         // K230 KPU L2 and shared SRAM windows. The nncase runtime and the
         // KPU use these as work memory; they are mapped like DRAM so guest
         // `/dev/mem` mappings and device DMA both resolve.
-        for desc in manifest
-            .units
-            .iter()
-            .filter(|unit| unit.kind == "rhetsim-mem-sram")
-        {
-            let base = find_target_base(manifest, &desc.id)
+        for desc in view.units_of_kind("rhetsim-mem-sram") {
+            let base = view
+                .target_base(&desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0);
             let size = cfg_usize(&desc.config, "size", 4096);
@@ -2365,16 +2353,13 @@ pub(crate) fn boot_riscv_linux(
         // vendor kernel drivers only poll and acknowledge interrupts.
         let mut kpu_unit: Option<KpuUnit> = None;
         let mut kpu_config = serde_json::Value::Null;
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-accel-kpu")
-        {
+        if let Some(desc) = view.first_of_kind("rhetsim-accel-kpu") {
             kpu_config = desc.config.clone();
-            let base = find_target_base(manifest, &desc.id)
+            let base = view
+                .target_base(&desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x8040_0000);
-            let irq = find_irq_number(manifest, &desc.id).unwrap_or(189);
+            let irq = view.irq_number(&desc.id).unwrap_or(189);
             let model = desc
                 .config
                 .get("model")
@@ -2453,16 +2438,13 @@ pub(crate) fn boot_riscv_linux(
 
         let mut ai2d_unit: Option<Ai2dUnit> = None;
         let mut ai2d_config = serde_json::Value::Null;
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-accel-ai2d")
-        {
+        if let Some(desc) = view.first_of_kind("rhetsim-accel-ai2d") {
             ai2d_config = desc.config.clone();
-            let base = find_target_base(manifest, &desc.id)
+            let base = view
+                .target_base(&desc.id)
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x8040_0C00);
-            let irq = find_irq_number(manifest, &desc.id).unwrap_or(191);
+            let irq = view.irq_number(&desc.id).unwrap_or(191);
             let model = desc
                 .config
                 .get("model")
@@ -2545,12 +2527,8 @@ pub(crate) fn boot_riscv_linux(
         // Media pipeline: CSI/VI and ISP register files plus the DeWarp/VSE
         // frame writer. The VSE injects deterministic frames into the VB
         // buffers programmed by the kernel and raises IRQ 204.
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-io-k230-csi")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9000_9000);
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-csi") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9000_9000);
             let csi = Arc::new(rhetsim_io_k230_media::K230Csi::new(&desc.id, base));
             bus.map(
                 csi.clone() as Arc<dyn MemTarget>,
@@ -2562,16 +2540,14 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "boot", "  CSI     @ 0x{:08X}", base);
         }
         let mut vse_unit = None;
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-io-k230-vse")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9000_8000);
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-vse") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9000_8000);
             let vse = Arc::new(rhetsim_io_k230_media::K230Vse::new(&desc.id, base));
             vse.set_initiator(cfg_u64(&desc.config, "initiator_id", 4) as u32);
             for (port, default_irq) in [("dwe", 130u32), ("irq", 204)] {
-                let irq = find_irq_number_for_port(manifest, &desc.id, port).unwrap_or(default_irq);
+                let irq = view
+                    .irq_number_for_port(&desc.id, port)
+                    .unwrap_or(default_irq);
                 vse.attach_irq_port(port, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
             }
             bus.map(
@@ -2584,12 +2560,8 @@ pub(crate) fn boot_riscv_linux(
             info!(target: "boot", "  VSE     @ 0x{:08X}  (IRQ 204)", base);
             vse_unit = Some(vse);
         }
-        if let Some(desc) = manifest
-            .units
-            .iter()
-            .find(|unit| unit.kind == "rhetsim-io-k230-dsi")
-        {
-            let base = find_target_base(manifest, &desc.id).unwrap_or(0x9085_0000);
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-dsi") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9085_0000);
             let dsi = Arc::new(rhetsim_io_k230_media::K230Dsi::new(&desc.id, base));
             bus.map(
                 dsi.clone() as Arc<dyn MemTarget>,
@@ -3712,70 +3684,6 @@ fn read_required(path: &str, label: &str) -> Vec<u8> {
     }
 }
 
-fn find_irq_number(manifest: &Manifest, unit_id: &str) -> Option<u32> {
-    for bus_desc in &manifest.buses {
-        if let BusDesc::Irq { connections, .. } = bus_desc {
-            for connection in connections {
-                if connection.from == unit_id {
-                    return connection.irq;
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Find the IRQ line connected to a named port of `unit_id` (the manifest
-/// `port` field), used by units with several interrupt outputs such as the
-/// K230 mailbox.
-fn find_irq_number_for_port(manifest: &Manifest, unit_id: &str, port: &str) -> Option<u32> {
-    for bus_desc in &manifest.buses {
-        if let BusDesc::Irq { connections, .. } = bus_desc {
-            for connection in connections {
-                if connection.from == unit_id && connection.port.as_deref() == Some(port) {
-                    return connection.irq;
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Does any memory target declared by the manifest overlap `[base, base+size)`?
-/// Targets that omit a size are assumed to cover at least one page.
-fn manifest_targets_overlap(manifest: &Manifest, base: u64, size: u64) -> bool {
-    let end = base.saturating_add(size);
-    manifest.buses.iter().any(|bus_desc| match bus_desc {
-        BusDesc::Mem { targets, .. } => targets.iter().any(|target| {
-            let target_end = target.base.saturating_add(target.size.unwrap_or(0x1000));
-            target.base < end && base < target_end
-        }),
-        _ => false,
-    })
-}
-
-fn find_target_base(manifest: &Manifest, unit_id: &str) -> Option<u64> {
-    for bus_desc in &manifest.buses {
-        if let BusDesc::Mem { targets, .. } = bus_desc {
-            for t in targets {
-                if t.unit == unit_id {
-                    return Some(t.base);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn find_unit_config_u64(manifest: &Manifest, unit_id: &str, key: &str, default: u64) -> u64 {
-    manifest
-        .units
-        .iter()
-        .find(|u| u.id == unit_id)
-        .map(|u| cfg_u64(&u.config, key, default))
-        .unwrap_or(default)
-}
-
 // ── Generic scheduler path ────────────────────────────────────
 
 /// Parse repeatable `--dump-mem ADDR:LEN` options; values are hexadecimal and
@@ -4333,7 +4241,7 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         }
         "rhetsim-io-i2c-dw" => {
             let base = cfg_u64(&desc.config, "base", 0x9140_5000);
-            Ok(Box::new(build_i2c(desc, base, None)))
+            Ok(Box::new(build_i2c(&desc.id, &desc.config, base, None)))
         }
         "rhetsim-io-gpio-k230" => {
             let base = cfg_u64(&desc.config, "base", 0x9140_B000);
@@ -4540,16 +4448,13 @@ fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String
 
 /// Build a DesignWare I2C controller with the slaves named in its config.
 fn build_i2c(
-    desc: &UnitDesc,
+    id: &str,
+    config: &serde_json::Value,
     base: u64,
     isp: Option<&Arc<rhetsim_io_k230_media::K230Isp>>,
 ) -> rhetsim_io_i2c_dw::DwI2c {
-    let mut i2c = rhetsim_io_i2c_dw::DwI2c::new(&desc.id, base);
-    if let Some(devices) = desc
-        .config
-        .get("devices")
-        .and_then(|value| value.as_array())
-    {
+    let mut i2c = rhetsim_io_i2c_dw::DwI2c::new(id, base);
+    if let Some(devices) = config.get("devices").and_then(|value| value.as_array()) {
         for device in devices {
             let address = device
                 .get("address")
@@ -4579,7 +4484,7 @@ fn build_i2c(
                 }
                 other => warn!(
                     target: "boot",
-                    "i2c {}: unknown device model '{}'", desc.id, other
+                    "i2c {}: unknown device model '{}'", id, other
                 ),
             }
         }
