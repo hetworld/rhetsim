@@ -6,6 +6,7 @@ pub mod layers;
 pub mod loader;
 pub mod manifest;
 pub mod realizer;
+pub mod scope_plan;
 pub mod validator;
 pub mod view;
 
@@ -27,5 +28,7 @@ pub use realizer::{
     ChildDomains, ComponentDesc, ComponentRegistry, DomainRuntime, MemoryFactory, Platform,
     Realizer, RegisteredMemory, RegisteredUnit, UnitBuildCtx, UnitFactory,
 };
+pub use rhetsim_component::{ExecutionScope, ExecutionScopeState, ScopeId, ScopeOrigin};
+pub use scope_plan::{plan_scopes, ScopePlan, DEFAULT_ROOT_SCOPE_MODE};
 pub use validator::{ValidationReport, Validator};
 pub use view::DomainView;

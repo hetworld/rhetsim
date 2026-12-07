@@ -10,11 +10,12 @@ use crate::compat::catalog_from_registry;
 use crate::expanded::{DomainPlan, ExpandedManifest, ExpandedUnit};
 use crate::expander::Expander;
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, PcieEndpointDesc, UnitDesc};
+use crate::scope_plan::{plan_scopes, ScopePlan};
 use crate::validator::Validator;
 use rhetsim_component::class::{ComponentClass, ComponentFactory};
 use rhetsim_component::{
-    Component, ComponentBuildCtx, ComponentCatalog, DomainPath, ExecutionBinding,
-    ResolvedExecution, ScopedUnitRegistry,
+    Component, ComponentBuildCtx, ComponentCatalog, DomainPath, ExecutionBinding, ExecutionScope,
+    ResolvedExecution, ScopeId, ScopedUnitRegistry,
 };
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -300,6 +301,8 @@ pub struct DomainRuntime {
 pub struct ChildDomains {
     /// Non-root domains in canonical plan order (parents before children).
     pub domains: Vec<DomainRuntime>,
+    /// Platform-wide scope allocation for the expanded document.
+    pub scopes: Vec<ExecutionScope>,
     /// Qualified unit id -> resolved model fidelity.
     pub fidelity: BTreeMap<String, FidelityLevel>,
     /// Qualified unit id -> raw requested fidelity.
@@ -312,6 +315,8 @@ pub struct ChildDomains {
 pub struct Platform {
     pub name: String,
     pub domains: Vec<DomainRuntime>,
+    /// Execution scopes allocated at realization time, in id order.
+    pub scopes: Vec<ExecutionScope>,
     pub boot: BootDesc,
     /// Flat author input, or the root-domain projection of a v2 document.
     pub manifest: Manifest,
@@ -360,6 +365,80 @@ impl Platform {
         self.domains
             .iter()
             .filter(move |domain| domain.parent.as_ref() == Some(path))
+    }
+
+    /// Allocated execution scopes in id order.
+    pub fn scopes(&self) -> &[ExecutionScope] {
+        &self.scopes
+    }
+
+    /// Look up an execution scope by id.
+    pub fn scope(&self, id: ScopeId) -> Option<&ExecutionScope> {
+        self.scopes.get(id as usize).filter(|scope| scope.id() == id)
+    }
+
+    /// Mutable execution scope lookup.
+    pub fn scope_mut(&mut self, id: ScopeId) -> Option<&mut ExecutionScope> {
+        self.scopes
+            .get_mut(id as usize)
+            .filter(|scope| scope.id() == id)
+    }
+
+    /// Primary scope driving a domain; `None` for Passive domains.
+    pub fn scope_for_domain(&self, path: &DomainPath) -> Option<&ExecutionScope> {
+        self.domain(path)
+            .and_then(|domain| domain.execution.scope)
+            .and_then(|id| self.scope(id))
+    }
+
+    /// Domains whose primary scope is `id`.
+    pub fn domains_for_scope<'a>(
+        &'a self,
+        id: ScopeId,
+    ) -> impl Iterator<Item = &'a DomainRuntime> + 'a {
+        self.domains
+            .iter()
+            .filter(move |domain| domain.execution.scope == Some(id))
+    }
+
+    /// Effective scope for a unit (component-local scope wins).
+    pub fn scope_for_unit(&self, id: &UnitId) -> Option<&ExecutionScope> {
+        let domain = self
+            .domains
+            .iter()
+            .find(|domain| domain.units.get(id).is_some())?;
+        if let Some(component) = domain.components.iter().find(|component| &component.id == id) {
+            return component.execution.scope.and_then(|sid| self.scope(sid));
+        }
+        domain.execution.scope.and_then(|sid| self.scope(sid))
+    }
+
+    /// Start a scope (Created -> Running).
+    pub fn start_scope(&mut self, id: ScopeId) -> OmniResult<()> {
+        self.scope_mut(id)
+            .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
+            .start()
+    }
+
+    /// Pause a scope (Running -> Paused).
+    pub fn pause_scope(&mut self, id: ScopeId) -> OmniResult<()> {
+        self.scope_mut(id)
+            .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
+            .pause()
+    }
+
+    /// Resume a scope (Paused -> Running).
+    pub fn resume_scope(&mut self, id: ScopeId) -> OmniResult<()> {
+        self.scope_mut(id)
+            .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
+            .resume()
+    }
+
+    /// Stop a scope (terminal state; domains are not destroyed).
+    pub fn stop_scope(&mut self, id: ScopeId) -> OmniResult<()> {
+        self.scope_mut(id)
+            .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
+            .stop()
     }
 
     /// Root unit registry (compatibility accessor).
@@ -509,6 +588,7 @@ impl Realizer {
         fidelity: &mut BTreeMap<String, FidelityLevel>,
         requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
         warnings: &mut Vec<String>,
+        scope_plan: &ScopePlan,
     ) -> OmniResult<Vec<DomainRuntime>> {
         let mut domains = Vec::with_capacity(plans.len());
         for plan in plans {
@@ -518,6 +598,7 @@ impl Realizer {
                 fidelity,
                 requested_fidelity,
                 warnings,
+                scope_plan,
             )?);
         }
         Ok(domains)
@@ -530,16 +611,18 @@ impl Realizer {
         author: Option<&Manifest>,
     ) -> OmniResult<Platform> {
         self.check_expanded_with_catalog(expanded)?;
+        let scope_plan = plan_scopes(expanded, &self.catalog)?;
         let plans = expanded.domain_plan()?;
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
-        let mut warnings = Vec::new();
+        let mut warnings = scope_plan.warnings().to_vec();
         let domains = self.realize_plans(
             &plans,
             manifest_dir,
             &mut fidelity,
             &mut requested_fidelity,
             &mut warnings,
+            &scope_plan,
         )?;
 
         let manifest = match author {
@@ -553,6 +636,7 @@ impl Realizer {
         Ok(Platform {
             name: expanded.name.clone(),
             domains,
+            scopes: scope_plan.into_scopes(),
             boot: expanded.boot.clone(),
             manifest,
             expanded: expanded.clone(),
@@ -570,6 +654,7 @@ impl Realizer {
         fidelity: &mut BTreeMap<String, FidelityLevel>,
         requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
         warnings: &mut Vec<String>,
+        scope_plan: &ScopePlan,
     ) -> OmniResult<DomainRuntime> {
         let domain = plan.domain;
         let path = &plan.path;
@@ -844,7 +929,9 @@ impl Realizer {
             }
         }
 
-        let components = collect_components(&domain.units, &plan.execution, &self.catalog, path)?;
+        let components =
+            collect_components(&domain.units, &plan.execution, &self.catalog, path, scope_plan)?;
+        let scope = scope_plan.domain_scope(path);
         Ok(DomainRuntime {
             path: path.clone(),
             parent: plan.parent.clone(),
@@ -852,7 +939,13 @@ impl Realizer {
             buses,
             host_memory,
             irq_router,
-            execution: resolve_domain_execution(plan.execution),
+            execution: ResolvedExecution {
+                binding: plan.execution,
+                scope,
+                mode: scope
+                    .and_then(|sid| scope_plan.scope(sid))
+                    .map(|scope| scope.mode()),
+            },
             components,
         })
     }
@@ -878,6 +971,7 @@ impl Realizer {
         manifest_dir: &Path,
     ) -> OmniResult<ChildDomains> {
         self.check_expanded_with_catalog(expanded)?;
+        let scope_plan = plan_scopes(expanded, &self.catalog)?;
         let children: Vec<DomainPlan<'_>> = expanded
             .domain_plan()?
             .into_iter()
@@ -886,17 +980,19 @@ impl Realizer {
 
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
-        let mut warnings = Vec::new();
+        let mut warnings = scope_plan.warnings().to_vec();
         let domains = self.realize_plans(
             &children,
             manifest_dir,
             &mut fidelity,
             &mut requested_fidelity,
             &mut warnings,
+            &scope_plan,
         )?;
 
         Ok(ChildDomains {
             domains,
+            scopes: scope_plan.into_scopes(),
             fidelity,
             requested_fidelity,
             warnings,
@@ -977,30 +1073,12 @@ fn qualify_bus(bus: &BusDesc, path: &DomainPath) -> BusDesc {
     bus
 }
 
-fn resolve_domain_execution(binding: ExecutionBinding) -> ResolvedExecution {
-    ResolvedExecution {
-        binding,
-        scope: None,
-        mode: match binding {
-            ExecutionBinding::Local(kind) => Some(kind),
-            _ => None,
-        },
-    }
-}
-
-fn resolve_unit_execution(
-    domain: ExecutionBinding,
-    unit: Option<ExecutionBinding>,
-    class: ExecutionBinding,
-) -> ResolvedExecution {
-    resolve_domain_execution(ExecutionBinding::resolve(domain, unit, class))
-}
-
 fn collect_components(
     units: &[ExpandedUnit],
     domain_execution: &ExecutionBinding,
     catalog: &ComponentCatalog,
     path: &DomainPath,
+    scope_plan: &ScopePlan,
 ) -> OmniResult<Vec<Component>> {
     let mut components = Vec::new();
     let mut singleton_seen: BTreeMap<String, UnitId> = BTreeMap::new();
@@ -1009,9 +1087,9 @@ fn collect_components(
             continue;
         };
         let id = path.qualify(&unit.id);
-        let execution =
-            resolve_unit_execution(*domain_execution, unit.execution, class.default_execution);
-        if matches!(execution.binding, ExecutionBinding::Passive)
+        let binding =
+            ExecutionBinding::resolve(*domain_execution, unit.execution, class.default_execution);
+        if matches!(binding, ExecutionBinding::Passive)
             && class.caps.contains(UnitCaps::EXECUTABLE)
         {
             return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
@@ -1019,6 +1097,14 @@ fn collect_components(
                 id
             )));
         }
+        let scope = scope_plan.unit_scope(&id);
+        let execution = ResolvedExecution {
+            binding,
+            scope,
+            mode: scope
+                .and_then(|sid| scope_plan.scope(sid))
+                .map(|scope| scope.mode()),
+        };
         if class.singleton {
             if let Some(previous) = singleton_seen.insert(class.kind.clone(), id.clone()) {
                 return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(

@@ -68,6 +68,10 @@ pub enum OmniError {
     #[error("invalid config: {0}")]
     InvalidConfig(String),
 
+    /// 当前状态不允许该操作
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+
     /// 内部错误
     #[error("internal error: {0}")]
     Internal(String),

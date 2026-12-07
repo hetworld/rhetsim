@@ -12,6 +12,7 @@ pub mod config;
 pub mod context;
 pub mod execution;
 pub mod registry;
+pub mod scope;
 
 pub use rhetsim_core;
 
@@ -24,6 +25,7 @@ pub use config::ComponentConfig;
 pub use context::ComponentBuildCtx;
 pub use execution::{ExecutionBinding, ExecutionScopeKind, ResolvedExecution};
 pub use registry::{DomainPath, ScopedUnitRegistry};
+pub use scope::{ExecutionScope, ExecutionScopeState, ScopeId, ScopeOrigin};
 
 #[doc(hidden)]
 pub use linkme;

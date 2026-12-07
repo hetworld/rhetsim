@@ -279,7 +279,15 @@ fn execution_resolution_prefers_unit_then_class() {
         components[0].execution.binding,
         ExecutionBinding::Local(ExecutionScopeKind::HostDriven)
     );
+    assert_eq!(components[0].execution.scope, Some(1));
+    assert_eq!(
+        components[0].execution.mode,
+        Some(ExecutionScopeKind::HostDriven)
+    );
     assert_eq!(components[1].execution.binding, ExecutionBinding::Passive);
+    assert_eq!(components[1].execution.scope, None);
+    assert_eq!(platform.scopes().len(), 2);
+    assert_eq!(platform.root().execution.scope, Some(0));
 }
 
 #[test]
@@ -379,6 +387,13 @@ kind = "rhetsim-io-uart"
     assert_eq!(
         component.execution.binding,
         ExecutionBinding::Local(ExecutionScopeKind::HostDriven)
+    );
+    assert_eq!(component.execution.scope, Some(0));
+    assert_eq!(platform.scopes().len(), 1);
+    assert_eq!(platform.scope_for_domain(&DomainPath::new("dpu0.sub0")).map(|scope| scope.id()), Some(0));
+    assert_eq!(
+        platform.domains_for_scope(0).count(),
+        3
     );
 }
 

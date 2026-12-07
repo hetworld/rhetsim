@@ -1,8 +1,10 @@
-//! Execution binding metadata (A2 manifest field; runtime is A3).
+//! Execution binding metadata and resolved scope references.
 //!
-//! M2 only carries the binding through the author and expanded manifests.
-//! Scope allocation and enforcement live in the later domain runtime.
+//! M2 carries the binding through the author and expanded manifests; the
+//! Realizer allocates scope ids via `rhetsim-manifest`'s scope planner and
+//! the runtime scheduler consumes them.
 
+use crate::scope::ScopeId;
 use serde::{Deserialize, Serialize};
 
 /// A binding after inheritance and scope allocation.
@@ -10,8 +12,8 @@ use serde::{Deserialize, Serialize};
 pub struct ResolvedExecution {
     /// Effective binding.
     pub binding: ExecutionBinding,
-    /// Allocated scope id, when a local scope was created (A2 runtime).
-    pub scope: Option<u32>,
+    /// Effective execution scope, when the binding has one.
+    pub scope: Option<ScopeId>,
     /// Effective scope mode.
     pub mode: Option<ExecutionScopeKind>,
 }

@@ -126,6 +126,9 @@ fn realize_child_domains_skips_root_and_realizes_children() {
         .units
         .get(&UnitId::new("probe1"))
         .is_none());
+    assert_eq!(children.domains[0].execution.scope, None);
+    assert_eq!(children.scopes.len(), 1);
+    assert_eq!(children.scopes[0].domains().len(), 1);
 }
 
 #[test]
@@ -170,6 +173,7 @@ fn realize_child_domains_returns_empty_for_single_root() {
         .expect("child realize");
 
     assert!(children.domains.is_empty());
+    assert_eq!(children.scopes.len(), 1);
     assert!(children.fidelity.is_empty());
     assert!(children.warnings.is_empty());
     assert_eq!(counter.load(Ordering::Relaxed), 0);
