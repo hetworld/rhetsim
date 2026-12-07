@@ -17,7 +17,10 @@ pub mod scope;
 
 pub use rhetsim_core;
 
-pub use boundary::{BoundaryCapabilities, BoundaryId, BoundaryKind, BoundarySideId, BoundaryState};
+pub use boundary::{
+    Boundary, BoundaryCapabilities, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId,
+    BoundaryState, ChannelBoundary, ChannelBuild, CHANNEL_WINDOW_MIN, CHANNEL_WINDOW_SIZE,
+};
 pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};
 pub use class::{
     BuiltMemory, Component, ComponentCategory, ComponentClass, ComponentClassBuilder,

@@ -6,6 +6,7 @@
 //! registered by the composition root (the CLI), so this crate stays free of
 //! component dependencies.
 
+use crate::boundary_plan::{BoundarySet, BoundaryViewBinding};
 use crate::compat::catalog_from_registry;
 use crate::expanded::{DomainPlan, ExpandedManifest, ExpandedUnit};
 use crate::expander::Expander;
@@ -14,8 +15,8 @@ use crate::scope_plan::{plan_scopes, ScopePlan};
 use crate::validator::Validator;
 use rhetsim_component::class::{ComponentClass, ComponentFactory};
 use rhetsim_component::{
-    Component, ComponentBuildCtx, ComponentCatalog, DomainPath, ExecutionBinding, ExecutionScope,
-    ResolvedExecution, ScopeId, ScopedUnitRegistry,
+    Boundary, Component, ComponentBuildCtx, ComponentCatalog, DomainPath, ExecutionBinding,
+    ExecutionScope, ResolvedExecution, ScopeId, ScopedUnitRegistry,
 };
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -317,6 +318,8 @@ pub struct Platform {
     pub domains: Vec<DomainRuntime>,
     /// Execution scopes allocated at realization time, in id order.
     pub scopes: Vec<ExecutionScope>,
+    /// Platform-owned boundaries, in declaration order.
+    pub boundaries: Vec<Box<dyn Boundary>>,
     pub boot: BootDesc,
     /// Flat author input, or the root-domain projection of a v2 document.
     pub manifest: Manifest,
@@ -370,6 +373,27 @@ impl Platform {
     /// Allocated execution scopes in id order.
     pub fn scopes(&self) -> &[ExecutionScope] {
         &self.scopes
+    }
+
+    /// Platform-owned boundaries in declaration order.
+    pub fn boundaries(&self) -> &[Box<dyn Boundary>] {
+        &self.boundaries
+    }
+
+    /// Look up a boundary by id.
+    pub fn boundary(&self, id: &str) -> Option<&dyn Boundary> {
+        self.boundaries
+            .iter()
+            .find(|boundary| boundary.id().as_str() == id)
+            .map(|boundary| boundary.as_ref())
+    }
+
+    /// Reset all boundaries: clear shared state and deassert IRQ lines.
+    pub fn reset_boundaries(&mut self) -> OmniResult<()> {
+        for boundary in &mut self.boundaries {
+            boundary.reset()?;
+        }
+        Ok(())
     }
 
     /// Look up an execution scope by id.
@@ -587,6 +611,7 @@ impl Realizer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn realize_plans(
         &self,
         plans: &[DomainPlan<'_>],
@@ -595,6 +620,7 @@ impl Realizer {
         requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
         warnings: &mut Vec<String>,
         scope_plan: &ScopePlan,
+        boundary_set: &mut BoundarySet,
     ) -> OmniResult<Vec<DomainRuntime>> {
         let mut domains = Vec::with_capacity(plans.len());
         for plan in plans {
@@ -605,6 +631,7 @@ impl Realizer {
                 requested_fidelity,
                 warnings,
                 scope_plan,
+                boundary_set,
             )?);
         }
         Ok(domains)
@@ -619,6 +646,7 @@ impl Realizer {
         self.check_expanded_with_catalog(expanded)?;
         let scope_plan = plan_scopes(expanded, &self.catalog)?;
         let plans = expanded.domain_plan()?;
+        let mut boundary_set = BoundarySet::build(expanded, &plans)?;
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
         let mut warnings = scope_plan.warnings().to_vec();
@@ -629,7 +657,9 @@ impl Realizer {
             &mut requested_fidelity,
             &mut warnings,
             &scope_plan,
+            &mut boundary_set,
         )?;
+        boundary_set.arm()?;
 
         let manifest = match author {
             Some(manifest) => manifest.clone(),
@@ -643,6 +673,7 @@ impl Realizer {
             name: expanded.name.clone(),
             domains,
             scopes: scope_plan.into_scopes(),
+            boundaries: boundary_set.into_boundaries(),
             boot: expanded.boot.clone(),
             manifest,
             expanded: expanded.clone(),
@@ -661,9 +692,11 @@ impl Realizer {
         requested_fidelity: &mut BTreeMap<String, Option<FidelityRequest>>,
         warnings: &mut Vec<String>,
         scope_plan: &ScopePlan,
+        boundary_set: &mut BoundarySet,
     ) -> OmniResult<DomainRuntime> {
         let domain = plan.domain;
         let path = &plan.path;
+        let mut boundary_views = boundary_set.take_bindings(path);
         let buses_desc = domain
             .buses
             .iter()
@@ -753,6 +786,30 @@ impl Realizer {
             unit_reg.register(unit);
         }
 
+        // 2b. Boundary side views are runtime-only units. Register them so
+        //     the window mapping below and the realize pass can see them.
+        for binding in &mut boundary_views {
+            let Some(unit) = binding.unit.take() else {
+                continue;
+            };
+            unit_reg.try_register(unit).map_err(|error| {
+                rhetsim_core::error::OmniError::RealizeFailed(format!(
+                    "boundary view '{}': {error}",
+                    binding.view_id
+                ))
+            })?;
+            let unit = unit_reg.get(&binding.view_id).ok_or_else(|| {
+                rhetsim_core::error::OmniError::RealizeFailed(format!(
+                    "boundary view '{}' was not registered",
+                    binding.view_id
+                ))
+            })?;
+            mem_targets.insert(
+                binding.view_id.to_string(),
+                Arc::new(UnitMemTarget::new(unit)) as Arc<dyn MemTarget>,
+            );
+        }
+
         // 3. Mem 总线：内存目标和 addressable 单元句柄。
         let mut buses = BusSet::new();
         for bus_desc in &buses_desc {
@@ -785,6 +842,19 @@ impl Realizer {
                             target_desc.unit
                         )),
                     }
+                }
+                for view in boundary_views.iter().filter(|view| view.bus == *id) {
+                    let target =
+                        mem_targets
+                            .get(view.view_id.as_str())
+                            .cloned()
+                            .ok_or_else(|| {
+                                rhetsim_core::error::OmniError::RealizeFailed(format!(
+                                    "boundary view '{}': window target is missing",
+                                    view.view_id
+                                ))
+                            })?;
+                    bus.map(target, view.window_base, MemAttrs::rw(), None)?;
                 }
                 buses.mem_buses.insert(id.clone(), Arc::new(bus));
             }
@@ -914,6 +984,7 @@ impl Realizer {
             &mut irq_router,
             warnings,
         );
+        wire_boundary_irqs(&boundary_views, &unit_reg, &mut irq_router)?;
 
         // 7. 让本域的每个单元完成 realize。
         let ids = unit_reg.all_ids();
@@ -981,6 +1052,11 @@ impl Realizer {
         expanded: &ExpandedManifest,
         manifest_dir: &Path,
     ) -> OmniResult<ChildDomains> {
+        if !expanded.boundaries.is_empty() {
+            return Err(rhetsim_core::error::OmniError::NotSupported(
+                "boundaries on the child-domain boot path; use the generic platform path",
+            ));
+        }
         self.check_expanded_with_catalog(expanded)?;
         let scope_plan = plan_scopes(expanded, &self.catalog)?;
         let children: Vec<DomainPlan<'_>> = expanded
@@ -992,6 +1068,7 @@ impl Realizer {
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
         let mut warnings = scope_plan.warnings().to_vec();
+        let mut boundary_set = BoundarySet::default();
         let domains = self.realize_plans(
             &children,
             manifest_dir,
@@ -999,6 +1076,7 @@ impl Realizer {
             &mut requested_fidelity,
             &mut warnings,
             &scope_plan,
+            &mut boundary_set,
         )?;
 
         Ok(ChildDomains {
@@ -1230,6 +1308,33 @@ fn wire_irq_buses(
         }
         platform_buses.irq_buses.insert(id.clone(), bus);
     }
+}
+
+/// Register boundary side-view IRQ lines in the domain router.
+///
+/// Line-number semantics are controller-specific (PLIC starts at 1, GIC SPIs
+/// at 32), so the range is left to the sink's raise/lower implementation.
+fn wire_boundary_irqs(
+    views: &[BoundaryViewBinding],
+    unit_reg: &UnitRegistry,
+    irq_router: &mut IrqRouter,
+) -> OmniResult<()> {
+    for view in views {
+        let (Some(irq), Some(sink_id)) = (view.irq, view.irq_sink.as_ref()) else {
+            continue;
+        };
+        let sink = unit_reg
+            .get(sink_id)
+            .and_then(|unit| unit.lock().ok().and_then(|guard| guard.as_irq_sink()));
+        let Some(sink) = sink else {
+            return Err(rhetsim_core::error::OmniError::RealizeFailed(format!(
+                "boundary view '{}': irq sink '{}' is not an IrqSink",
+                view.view_id, sink_id
+            )));
+        };
+        irq_router.register_line(&view.view_id, "irq", IrqLine::new(sink, irq));
+    }
+    Ok(())
 }
 
 /// 找到某个 initiator 所属的 MemBus。

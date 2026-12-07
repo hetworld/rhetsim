@@ -17,10 +17,10 @@ use std::collections::HashMap;
 pub const EXPANDED_SCHEMA_VERSION: u32 = 2;
 
 /// Default MMIO window size of one boundary side.
-pub const DEFAULT_BOUNDARY_WINDOW_SIZE: u64 = 0x1000;
+pub const DEFAULT_BOUNDARY_WINDOW_SIZE: u64 = rhetsim_component::CHANNEL_WINDOW_SIZE;
 
 /// Minimum MMIO window size of one boundary side (the Channel register block).
-pub const MIN_BOUNDARY_WINDOW_SIZE: u64 = 0x40;
+pub const MIN_BOUNDARY_WINDOW_SIZE: u64 = rhetsim_component::CHANNEL_WINDOW_MIN;
 
 fn default_schema_version() -> u32 {
     EXPANDED_SCHEMA_VERSION

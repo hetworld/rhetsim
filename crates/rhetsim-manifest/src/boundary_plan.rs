@@ -1,0 +1,176 @@
+//! Boundary planning: turn expanded boundary declarations into runtime
+//! boundary objects and per-domain side-view bindings.
+//!
+//! Side views are runtime-only units.  They are not inserted into the
+//! expanded manifest, so `DomainView`, boot preflight and `--list-domains`
+//! keep describing the authored topology.
+
+use crate::expanded::{BoundaryDesc, BoundarySideDesc, DomainPlan, ExpandedManifest};
+use rhetsim_component::registry::DomainPath;
+use rhetsim_component::{
+    Boundary, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId, ChannelBoundary, ChannelBuild,
+};
+use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::unit::{Unit, UnitId};
+use std::collections::BTreeMap;
+
+/// Boundary runtimes plus the side views that must be installed while their
+/// domains are realized.
+#[derive(Default)]
+pub(crate) struct BoundarySet {
+    runtimes: Vec<Box<dyn Boundary>>,
+    bindings: BTreeMap<DomainPath, Vec<BoundaryViewBinding>>,
+}
+
+/// One side view to register and map in its domain.
+pub(crate) struct BoundaryViewBinding {
+    /// Qualified view unit id.
+    pub(crate) view_id: UnitId,
+    /// Domain-local memory bus id.
+    pub(crate) bus: String,
+    /// Window base in the domain.
+    pub(crate) window_base: u64,
+    /// IRQ line on this side's controller.
+    pub(crate) irq: Option<u32>,
+    /// Qualified IRQ sink unit id.
+    pub(crate) irq_sink: Option<UnitId>,
+    /// The view unit; taken once by the owning domain.
+    pub(crate) unit: Option<Box<dyn Unit>>,
+}
+
+impl BoundarySet {
+    /// Build boundary runtimes and distribute side views to their domains.
+    pub(crate) fn build(expanded: &ExpandedManifest, plans: &[DomainPlan<'_>]) -> OmniResult<Self> {
+        let mut set = Self::default();
+        for desc in &expanded.boundaries {
+            let [side_desc_a, side_desc_b] = desc.sides.as_slice() else {
+                return Err(OmniError::InvalidConfig(format!(
+                    "boundary '{}' must declare exactly two sides",
+                    desc.id
+                )));
+            };
+            let (side_a, bus_a) = resolve_side(desc, side_desc_a, BoundarySideId::A, plans)?;
+            let (side_b, bus_b) = resolve_side(desc, side_desc_b, BoundarySideId::B, plans)?;
+            match desc.kind {
+                BoundaryKind::Channel => {
+                    let ChannelBuild { boundary, views } = ChannelBoundary::build(
+                        BoundaryId::new(desc.id.clone()),
+                        [side_a.clone(), side_b.clone()],
+                    );
+                    let [view_a, view_b] = views;
+                    set.runtimes.push(Box::new(boundary));
+                    set.bindings
+                        .entry(side_a.domain.clone())
+                        .or_default()
+                        .push(binding(side_a, bus_a, view_a));
+                    set.bindings
+                        .entry(side_b.domain.clone())
+                        .or_default()
+                        .push(binding(side_b, bus_b, view_b));
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Take the side views belonging to one domain.
+    pub(crate) fn take_bindings(&mut self, path: &DomainPath) -> Vec<BoundaryViewBinding> {
+        self.bindings.remove(path).unwrap_or_default()
+    }
+
+    /// Arm every boundary after all domains have been realized.
+    pub(crate) fn arm(&mut self) -> OmniResult<()> {
+        for boundary in &mut self.runtimes {
+            boundary.arm()?;
+        }
+        Ok(())
+    }
+
+    /// Transfer ownership of the runtime boundaries to the platform.
+    pub(crate) fn into_boundaries(self) -> Vec<Box<dyn Boundary>> {
+        self.runtimes
+    }
+}
+
+fn binding(side: BoundarySide, bus: String, unit: Box<dyn Unit>) -> BoundaryViewBinding {
+    BoundaryViewBinding {
+        view_id: side.view,
+        bus,
+        window_base: side.window_base,
+        irq: side.irq,
+        irq_sink: side.irq_sink,
+        unit: Some(unit),
+    }
+}
+
+fn resolve_side(
+    boundary: &BoundaryDesc,
+    side: &BoundarySideDesc,
+    side_id: BoundarySideId,
+    plans: &[DomainPlan<'_>],
+) -> OmniResult<(BoundarySide, String)> {
+    let plan = plans
+        .iter()
+        .find(|plan| plan.domain.id == side.domain)
+        .ok_or_else(|| {
+            OmniError::InvalidConfig(format!(
+                "boundary '{}' side {}: unknown domain '{}'",
+                boundary.id,
+                side_id.name(),
+                side.domain
+            ))
+        })?;
+    let view = plan.path.qualify(&boundary.view_id(side));
+    let bus = resolve_mem_bus(boundary, side, &side_id, plan)?;
+    let irq_sink = side.irq_sink.as_deref().map(|sink| plan.path.qualify(sink));
+    let runtime = BoundarySide {
+        id: side_id,
+        domain: plan.path.clone(),
+        view,
+        window_base: side.window_base,
+        window_size: side.window_size,
+        irq: side.irq,
+        irq_sink,
+    };
+    Ok((runtime, bus))
+}
+
+fn resolve_mem_bus(
+    boundary: &BoundaryDesc,
+    side: &BoundarySideDesc,
+    side_id: &BoundarySideId,
+    plan: &DomainPlan<'_>,
+) -> OmniResult<String> {
+    let mem_buses: Vec<&str> = plan
+        .domain
+        .buses
+        .iter()
+        .filter_map(|bus| match bus {
+            crate::manifest::BusDesc::Mem { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    match side.bus.as_deref() {
+        Some(id) if mem_buses.contains(&id) => Ok(id.to_string()),
+        Some(id) => Err(OmniError::InvalidConfig(format!(
+            "boundary '{}' side {}: bus '{}' is not a memory bus in domain '{}'",
+            boundary.id,
+            side_id.name(),
+            id,
+            plan.path.as_str()
+        ))),
+        None if mem_buses.len() == 1 => Ok(mem_buses[0].to_string()),
+        None if mem_buses.is_empty() => Err(OmniError::InvalidConfig(format!(
+            "boundary '{}' side {}: domain '{}' has no memory bus for the window",
+            boundary.id,
+            side_id.name(),
+            plan.path.as_str()
+        ))),
+        None => Err(OmniError::InvalidConfig(format!(
+            "boundary '{}' side {}: domain '{}' has multiple memory buses; set `bus`",
+            boundary.id,
+            side_id.name(),
+            plan.path.as_str()
+        ))),
+    }
+}

@@ -438,13 +438,13 @@ impl Validator {
                         boundary.id
                     ));
                 }
-                if size % 4 != 0 {
+                if !size.is_multiple_of(4) {
                     report.errors.push(format!(
                         "boundary '{}' side {side_name}: window_size 0x{size:x} must be 4-byte aligned",
                         boundary.id
                     ));
                 }
-                if side.window_base % 4 != 0 {
+                if !side.window_base.is_multiple_of(4) {
                     report.errors.push(format!(
                         "boundary '{}' side {side_name}: window_base 0x{:x} must be 4-byte aligned",
                         boundary.id, side.window_base

@@ -1,3 +1,4 @@
+mod boundary_plan;
 pub mod compat;
 pub mod dtb;
 pub mod expanded;
@@ -31,8 +32,8 @@ pub use realizer::{
     Realizer, RegisteredMemory, RegisteredUnit, UnitBuildCtx, UnitFactory,
 };
 pub use rhetsim_component::{
-    BoundaryCapabilities, BoundaryId, BoundaryKind, BoundarySideId, BoundaryState, ExecutionScope,
-    ExecutionScopeState, ScopeId, ScopeOrigin,
+    Boundary, BoundaryCapabilities, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId,
+    BoundaryState, ExecutionScope, ExecutionScopeState, ScopeId, ScopeOrigin,
 };
 pub use scope_plan::{plan_scopes, ScopePlan, DEFAULT_ROOT_SCOPE_MODE};
 pub use validator::{ValidationReport, Validator};

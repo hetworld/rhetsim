@@ -232,6 +232,48 @@ irq = 2
 irq_sink = "plic1"
 "#;
 
+const BOUNDARY_BOOT: &str = r#"
+schema_version = 2
+name = "boundary-boot"
+
+[boot]
+firmware = "missing.bin"
+kernel = "missing.bin"
+dtb = "missing.bin"
+
+[[domains]]
+id = "root"
+
+[[domains.buses]]
+kind = "mem"
+id = "sys-bus"
+initiators = []
+targets = []
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+
+[[domains.buses]]
+kind = "mem"
+id = "dpu-bus"
+initiators = []
+targets = []
+
+[[boundaries]]
+id = "mbox0"
+kind = "channel"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0x10000000
+
+[[boundaries.sides]]
+domain = "dpu0"
+window_base = 0x0
+"#;
+
 #[test]
 fn list_domains_prints_v2_tree() {
     let path = fixture("two-domains", TWO_DOMAINS);
@@ -572,4 +614,17 @@ fn list_boundaries_rejects_conflicting_flags() {
         "--list-scopes",
     ]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn boot_reports_boundaries_before_assets() {
+    let path = fixture("boundary-boot", BOUNDARY_BOOT);
+    let output = run(&[path.to_str().expect("path")]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("boundaries require the generic platform path"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
 }

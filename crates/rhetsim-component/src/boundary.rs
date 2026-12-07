@@ -7,8 +7,33 @@
 //! synchronous ordering.  The capability bits for DMA and power control are
 //! reserved but not produced by any kind yet.
 
+use crate::registry::DomainPath;
+use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
+use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::{Arc, Mutex};
+
+/// Default MMIO window size of one Channel side.
+pub const CHANNEL_WINDOW_SIZE: u64 = 0x1000;
+/// Minimum MMIO window size covering the Channel register block.
+pub const CHANNEL_WINDOW_MIN: u64 = 0x40;
+/// Number of shared data registers.
+pub const CHANNEL_DATA_REGS: usize = 8;
+/// STATUS register: bit 0 is the side-local pending IRQ.
+pub const CHANNEL_REG_STATUS: u64 = 0x20;
+/// DOORBELL register: writing it raises the peer IRQ.
+pub const CHANNEL_REG_DOORBELL: u64 = 0x24;
+/// IRQ_ACK register: writing it clears the side-local IRQ.
+pub const CHANNEL_REG_IRQ_ACK: u64 = 0x28;
+/// ID/CAPS register (read-only).
+pub const CHANNEL_REG_ID: u64 = 0x2C;
+/// Status bit: the side has a pending peer doorbell.
+pub const CHANNEL_STATUS_IRQ: u32 = 1 << 0;
+/// Read-only identification value ("CHNL" little-endian).
+pub const CHANNEL_ID: u32 = 0x4348_4E4C;
 
 /// Platform-unique boundary identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -167,6 +192,359 @@ impl BoundaryState {
     }
 }
 
+/// Runtime metadata for one side of a boundary.
+#[derive(Debug, Clone)]
+pub struct BoundarySide {
+    /// Side id (A/B).
+    pub id: BoundarySideId,
+    /// Domain that hosts the side view.
+    pub domain: DomainPath,
+    /// Qualified view unit id in that domain.
+    pub view: UnitId,
+    /// Window base in the side domain.
+    pub window_base: u64,
+    /// Window size in bytes.
+    pub window_size: u64,
+    /// IRQ line on this side's controller.
+    pub irq: Option<u32>,
+    /// Qualified unit exposing the IRQ sink on this side.
+    pub irq_sink: Option<UnitId>,
+}
+
+/// A platform-owned cross-domain interaction surface.
+pub trait Boundary: Send {
+    /// Boundary id.
+    fn id(&self) -> &BoundaryId;
+    /// Boundary kind.
+    fn kind(&self) -> BoundaryKind;
+    /// Capabilities supported by this instance.
+    fn capabilities(&self) -> BoundaryCapabilities;
+    /// The two sides, in A/B order.
+    fn sides(&self) -> &[BoundarySide; 2];
+    /// Current lifecycle state.
+    fn state(&self) -> BoundaryState;
+    /// Arm the boundary after both side views are realized.
+    fn arm(&mut self) -> OmniResult<()>;
+    /// Quiesce boundary requests.
+    fn quiesce(&mut self) -> OmniResult<()>;
+    /// Clear shared state and deassert outstanding IRQ lines.
+    fn reset(&mut self) -> OmniResult<()>;
+}
+
+/// Boundary-owned Channel protocol state.  Side views only hold a handle to
+/// this single object; they do not keep independent protocol state.
+struct ChannelShared {
+    data: [u32; CHANNEL_DATA_REGS],
+    pending: [bool; 2],
+    lines: [Option<IrqLine>; 2],
+}
+
+impl ChannelShared {
+    fn new() -> Self {
+        Self {
+            data: [0; CHANNEL_DATA_REGS],
+            pending: [false; 2],
+            lines: [None, None],
+        }
+    }
+
+    fn status(&self, side: BoundarySideId) -> u32 {
+        if self.pending[side.index()] {
+            CHANNEL_STATUS_IRQ
+        } else {
+            0
+        }
+    }
+
+    fn set_line(&mut self, side: BoundarySideId, line: IrqLine) -> Option<IrqLine> {
+        let index = side.index();
+        let was_pending = self.pending[index];
+        self.lines[index] = Some(line);
+        if was_pending {
+            self.lines[index].clone()
+        } else {
+            None
+        }
+    }
+
+    fn doorbell(&mut self, side: BoundarySideId) -> Option<IrqLine> {
+        let peer = side.peer().index();
+        if self.pending[peer] {
+            return None;
+        }
+        self.pending[peer] = true;
+        self.lines[peer].clone()
+    }
+
+    fn ack(&mut self, side: BoundarySideId) -> Option<IrqLine> {
+        let index = side.index();
+        if !self.pending[index] {
+            return None;
+        }
+        self.pending[index] = false;
+        self.lines[index].clone()
+    }
+
+    fn reset(&mut self) -> Vec<IrqLine> {
+        let mut lower = Vec::new();
+        for index in 0..2 {
+            if self.pending[index] {
+                if let Some(line) = &self.lines[index] {
+                    lower.push(line.clone());
+                }
+            }
+        }
+        self.data = [0; CHANNEL_DATA_REGS];
+        self.pending = [false; 2];
+        lower
+    }
+}
+
+fn lock_shared<'a>(
+    shared: &'a Arc<Mutex<ChannelShared>>,
+) -> OmniResult<std::sync::MutexGuard<'a, ChannelShared>> {
+    shared
+        .lock()
+        .map_err(|_| OmniError::Internal("boundary shared state mutex poisoned".to_string()))
+}
+
+fn reset_shared(shared: &Arc<Mutex<ChannelShared>>) -> OmniResult<()> {
+    let lines = lock_shared(shared)?.reset();
+    let mut first_error = None;
+    for line in lines {
+        if let Err(error) = line.lower() {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Domain-local MMIO window and IRQ source of one Channel side.
+struct ChannelView {
+    id: UnitId,
+    side: BoundarySideId,
+    window_size: u64,
+    shared: Arc<Mutex<ChannelShared>>,
+}
+
+impl ChannelView {
+    fn new(
+        id: UnitId,
+        side: BoundarySideId,
+        window_size: u64,
+        shared: Arc<Mutex<ChannelShared>>,
+    ) -> Self {
+        Self {
+            id,
+            side,
+            window_size,
+            shared,
+        }
+    }
+}
+
+impl Unit for ChannelView {
+    fn id(&self) -> &UnitId {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "rhetsim-boundary-channel-view"
+    }
+
+    fn caps(&self) -> UnitCaps {
+        UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
+    }
+
+    fn as_mem_target(&self) -> Option<&dyn MemTarget> {
+        Some(self)
+    }
+
+    fn irq_source_descs(&self) -> &[IrqSourceDesc] {
+        static DESCS: std::sync::OnceLock<Vec<IrqSourceDesc>> = std::sync::OnceLock::new();
+        DESCS.get_or_init(|| {
+            vec![IrqSourceDesc {
+                name: "irq".to_string(),
+                kind: IrqKind::LevelSensitive,
+            }]
+        })
+    }
+
+    fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
+        if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {
+            let pending_line = lock_shared(&self.shared)?.set_line(self.side, line);
+            if let Some(line) = pending_line {
+                line.raise()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> OmniResult<()> {
+        reset_shared(&self.shared)
+    }
+}
+
+impl MemTarget for ChannelView {
+    fn target_id(&self) -> u32 {
+        0
+    }
+
+    fn base(&self) -> u64 {
+        0
+    }
+
+    fn size(&self) -> u64 {
+        self.window_size
+    }
+
+    fn read(&self, offset: u64, _size: MemAccessSize) -> OmniResult<u64> {
+        let data_end = CHANNEL_DATA_REGS as u64 * 4;
+        if offset < data_end {
+            if !offset.is_multiple_of(4) {
+                return Ok(0);
+            }
+            let shared = lock_shared(&self.shared)?;
+            return Ok(shared.data[(offset / 4) as usize] as u64);
+        }
+        let shared = lock_shared(&self.shared)?;
+        Ok(match offset {
+            CHANNEL_REG_STATUS => shared.status(self.side) as u64,
+            CHANNEL_REG_ID => CHANNEL_ID as u64,
+            _ => 0,
+        })
+    }
+
+    fn write(&self, offset: u64, _size: MemAccessSize, value: u64) -> OmniResult<()> {
+        let data_end = CHANNEL_DATA_REGS as u64 * 4;
+        if offset < data_end {
+            if offset.is_multiple_of(4) {
+                let mut shared = lock_shared(&self.shared)?;
+                shared.data[(offset / 4) as usize] = value as u32;
+            }
+            return Ok(());
+        }
+        match offset {
+            CHANNEL_REG_DOORBELL => {
+                let line = lock_shared(&self.shared)?.doorbell(self.side);
+                if let Some(line) = line {
+                    line.raise()?;
+                }
+            }
+            CHANNEL_REG_IRQ_ACK => {
+                let line = lock_shared(&self.shared)?.ack(self.side);
+                if let Some(line) = line {
+                    line.lower()?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The Channel reference boundary.
+pub struct ChannelBoundary {
+    id: BoundaryId,
+    sides: [BoundarySide; 2],
+    shared: Arc<Mutex<ChannelShared>>,
+    state: BoundaryState,
+}
+
+/// Runtime pieces produced by [`ChannelBoundary::build`].
+pub struct ChannelBuild {
+    /// The boundary object owned by the platform.
+    pub boundary: ChannelBoundary,
+    /// The two domain-local side views, in A/B order.
+    pub views: [Box<dyn Unit>; 2],
+}
+
+impl ChannelBoundary {
+    /// Build a Channel boundary and its two side views.
+    pub fn build(id: BoundaryId, sides: [BoundarySide; 2]) -> ChannelBuild {
+        let shared = Arc::new(Mutex::new(ChannelShared::new()));
+        let [side_a, side_b] = sides.clone();
+        let view_a: Box<dyn Unit> = Box::new(ChannelView::new(
+            side_a.view.clone(),
+            BoundarySideId::A,
+            side_a.window_size,
+            Arc::clone(&shared),
+        ));
+        let view_b: Box<dyn Unit> = Box::new(ChannelView::new(
+            side_b.view.clone(),
+            BoundarySideId::B,
+            side_b.window_size,
+            Arc::clone(&shared),
+        ));
+        ChannelBuild {
+            boundary: Self {
+                id,
+                sides,
+                shared,
+                state: BoundaryState::Created,
+            },
+            views: [view_a, view_b],
+        }
+    }
+}
+
+impl Boundary for ChannelBoundary {
+    fn id(&self) -> &BoundaryId {
+        &self.id
+    }
+
+    fn kind(&self) -> BoundaryKind {
+        BoundaryKind::Channel
+    }
+
+    fn capabilities(&self) -> BoundaryCapabilities {
+        self.kind().capabilities()
+    }
+
+    fn sides(&self) -> &[BoundarySide; 2] {
+        &self.sides
+    }
+
+    fn state(&self) -> BoundaryState {
+        self.state
+    }
+
+    fn arm(&mut self) -> OmniResult<()> {
+        match self.state {
+            BoundaryState::Created | BoundaryState::Quiesced => {
+                self.state = BoundaryState::Armed;
+                Ok(())
+            }
+            BoundaryState::Armed => Err(OmniError::InvalidState(format!(
+                "boundary '{}' is already armed",
+                self.id
+            ))),
+        }
+    }
+
+    fn quiesce(&mut self) -> OmniResult<()> {
+        match self.state {
+            BoundaryState::Armed => {
+                self.state = BoundaryState::Quiesced;
+                Ok(())
+            }
+            _ => Err(OmniError::InvalidState(format!(
+                "boundary '{}' is not armed",
+                self.id
+            ))),
+        }
+    }
+
+    fn reset(&mut self) -> OmniResult<()> {
+        reset_shared(&self.shared)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +583,210 @@ mod tests {
         assert_eq!(BoundaryState::Created.name(), "created");
         assert_eq!(BoundaryState::Armed.name(), "armed");
         assert_eq!(BoundaryState::Quiesced.name(), "quiesced");
+    }
+
+    use rhetsim_core::bus::irq_bus::IrqRouter;
+    use rhetsim_core::irq::IrqSink;
+    use rhetsim_core::registry::UnitRegistry;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        raised: Mutex<Vec<u32>>,
+        lowered: Mutex<Vec<u32>>,
+    }
+
+    impl IrqSink for RecordingSink {
+        fn raise(&self, irq_num: u32) -> OmniResult<()> {
+            self.raised.lock().expect("raised").push(irq_num);
+            Ok(())
+        }
+
+        fn lower(&self, irq_num: u32) -> OmniResult<()> {
+            self.lowered.lock().expect("lowered").push(irq_num);
+            Ok(())
+        }
+
+        fn irq_count(&self) -> u32 {
+            32
+        }
+    }
+
+    fn side(id: BoundarySideId, domain: &str, view: &str, irq_sink: Option<&str>) -> BoundarySide {
+        BoundarySide {
+            id,
+            domain: DomainPath::new(domain),
+            view: UnitId::new(view),
+            window_base: 0,
+            window_size: CHANNEL_WINDOW_SIZE,
+            irq: irq_sink.map(|_| id.index() as u32 + 1),
+            irq_sink: irq_sink.map(UnitId::new),
+        }
+    }
+
+    type RealizedChannel = (
+        ChannelBoundary,
+        [Box<dyn Unit>; 2],
+        Arc<RecordingSink>,
+        Arc<RecordingSink>,
+    );
+
+    fn realized() -> RealizedChannel {
+        let sink_a = Arc::new(RecordingSink::default());
+        let sink_b = Arc::new(RecordingSink::default());
+        let line_a: Arc<dyn IrqSink> = sink_a.clone();
+        let line_b: Arc<dyn IrqSink> = sink_b.clone();
+        let mut router = IrqRouter::new();
+        router.register_line(&UnitId::new("mbox0"), "irq", IrqLine::new(line_a, 1));
+        router.register_line(&UnitId::new("dpu0.mbox0"), "irq", IrqLine::new(line_b, 2));
+        let ChannelBuild {
+            mut boundary,
+            mut views,
+        } = ChannelBoundary::build(
+            BoundaryId::new("mbox0"),
+            [
+                side(BoundarySideId::A, "root", "mbox0", Some("plic0")),
+                side(BoundarySideId::B, "dpu0", "dpu0.mbox0", Some("plic1")),
+            ],
+        );
+        let registry = UnitRegistry::new();
+        for view in views.iter_mut() {
+            let mut ctx = RealizeCtx {
+                mem_space: None,
+                mem_bus: None,
+                irq_router: &mut router,
+                registry: &registry,
+            };
+            view.realize(&mut ctx).expect("realize view");
+        }
+        boundary.arm().expect("arm boundary");
+        (boundary, views, sink_a, sink_b)
+    }
+
+    fn target(view: &dyn Unit) -> &dyn MemTarget {
+        view.as_mem_target().expect("view is addressable")
+    }
+
+    #[test]
+    fn data_registers_are_shared() {
+        let (_boundary, views, _, _) = realized();
+        target(views[0].as_ref())
+            .write(0, MemAccessSize::U32, 0x1234_5678)
+            .expect("write data");
+        assert_eq!(
+            target(views[1].as_ref())
+                .read(0, MemAccessSize::U32)
+                .expect("read data"),
+            0x1234_5678
+        );
+        target(views[1].as_ref())
+            .write(7 * 4, MemAccessSize::U32, 0xfeed)
+            .expect("write data 7");
+        assert_eq!(
+            target(views[0].as_ref())
+                .read(7 * 4, MemAccessSize::U32)
+                .expect("read data 7"),
+            0xfeed
+        );
+        assert_eq!(
+            target(views[0].as_ref())
+                .read(CHANNEL_REG_ID, MemAccessSize::U32)
+                .expect("read id"),
+            CHANNEL_ID as u64
+        );
+    }
+
+    #[test]
+    fn doorbell_raises_peer_irq_and_ack_lowers_it() {
+        let (_boundary, views, _root_sink, child_sink) = realized();
+        target(views[0].as_ref())
+            .write(CHANNEL_REG_DOORBELL, MemAccessSize::U32, 1)
+            .expect("doorbell a");
+        assert_eq!(*child_sink.raised.lock().expect("raised"), vec![2]);
+        assert_eq!(
+            target(views[1].as_ref())
+                .read(CHANNEL_REG_STATUS, MemAccessSize::U32)
+                .expect("status b"),
+            CHANNEL_STATUS_IRQ as u64
+        );
+        target(views[1].as_ref())
+            .write(CHANNEL_REG_IRQ_ACK, MemAccessSize::U32, 1)
+            .expect("ack b");
+        assert_eq!(*child_sink.lowered.lock().expect("lowered"), vec![2]);
+        assert_eq!(
+            target(views[1].as_ref())
+                .read(CHANNEL_REG_STATUS, MemAccessSize::U32)
+                .expect("status b"),
+            0
+        );
+        target(views[0].as_ref())
+            .write(CHANNEL_REG_DOORBELL, MemAccessSize::U32, 1)
+            .expect("doorbell a again");
+        assert_eq!(*child_sink.raised.lock().expect("raised"), vec![2, 2]);
+    }
+
+    #[test]
+    fn bidirectional_doorbells_are_independent() {
+        let (_boundary, views, root_sink, child_sink) = realized();
+        target(views[1].as_ref())
+            .write(CHANNEL_REG_DOORBELL, MemAccessSize::U32, 1)
+            .expect("doorbell b");
+        assert_eq!(*root_sink.raised.lock().expect("raised"), vec![1]);
+        assert!(child_sink.raised.lock().expect("raised").is_empty());
+        target(views[0].as_ref())
+            .write(CHANNEL_REG_IRQ_ACK, MemAccessSize::U32, 1)
+            .expect("ack a");
+        assert_eq!(*root_sink.lowered.lock().expect("lowered"), vec![1]);
+    }
+
+    #[test]
+    fn reset_clears_state_and_lowers_lines() {
+        let (mut boundary, views, _root_sink, child_sink) = realized();
+        target(views[0].as_ref())
+            .write(0, MemAccessSize::U32, 0xdead_beef)
+            .expect("write data");
+        target(views[0].as_ref())
+            .write(CHANNEL_REG_DOORBELL, MemAccessSize::U32, 1)
+            .expect("doorbell a");
+        boundary.reset().expect("reset");
+        assert_eq!(*child_sink.lowered.lock().expect("lowered"), vec![2]);
+        assert_eq!(
+            target(views[0].as_ref())
+                .read(0, MemAccessSize::U32)
+                .expect("data"),
+            0
+        );
+        assert_eq!(
+            target(views[1].as_ref())
+                .read(CHANNEL_REG_STATUS, MemAccessSize::U32)
+                .expect("status"),
+            0
+        );
+    }
+
+    #[test]
+    fn lifecycle_transitions_are_enforced() {
+        let ChannelBuild {
+            mut boundary,
+            views: _,
+        } = ChannelBoundary::build(
+            BoundaryId::new("mbox0"),
+            [
+                side(BoundarySideId::A, "root", "mbox0", None),
+                side(BoundarySideId::B, "dpu0", "dpu0.mbox0", None),
+            ],
+        );
+        assert_eq!(boundary.state(), BoundaryState::Created);
+        assert!(boundary.quiesce().is_err());
+        boundary.arm().expect("arm");
+        assert_eq!(boundary.state(), BoundaryState::Armed);
+        assert!(boundary.arm().is_err());
+        boundary.quiesce().expect("quiesce");
+        assert_eq!(boundary.state(), BoundaryState::Quiesced);
+        boundary.reset().expect("reset quiesced");
+        boundary.arm().expect("re-arm");
+        assert_eq!(boundary.kind(), BoundaryKind::Channel);
+        assert_eq!(boundary.id().as_str(), "mbox0");
+        assert_eq!(boundary.sides()[0].view.as_str(), "mbox0");
+        assert_eq!(boundary.sides()[1].view.as_str(), "dpu0.mbox0");
     }
 }

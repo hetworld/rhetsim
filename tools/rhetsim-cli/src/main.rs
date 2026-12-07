@@ -596,6 +596,11 @@ fn main() {
 
         let scope_ids: Vec<ScopeId> = built.scopes.iter().map(|scope| scope.id).collect();
         info!(target: "sched", "Execution scopes: {}", built.scopes.len());
+        info!(
+            target: "sched",
+            "Boundaries: {}",
+            built.platform.boundaries().len()
+        );
         for scope in &built.scopes {
             info!(
                 target: "sched",
@@ -1602,6 +1607,13 @@ pub(crate) fn boot_plan<'a>(
         .map_err(|error| format!("invalid domain tree: {error}"))?;
     let root =
         DomainView::root(expanded).map_err(|error| format!("invalid domain tree: {error}"))?;
+    if !expanded.boundaries.is_empty() {
+        return Err(
+            "boundaries require the generic platform path; the Linux boot path does not \
+             instantiate boundaries yet (F1.5)"
+                .to_string(),
+        );
+    }
 
     for kind in [
         "rhetsim-mem-dram",
