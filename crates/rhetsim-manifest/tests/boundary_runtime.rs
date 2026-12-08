@@ -7,8 +7,8 @@ use rhetsim_core::irq::IrqSink;
 use rhetsim_core::mem::MemAccessSize;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_manifest::{
-    load_document_from_str, BoundaryCapabilities, BoundaryKind, BoundaryState, ManifestDocument,
-    Platform, Realizer,
+    load_document_from_str, BoundaryCapabilities, BoundaryKind, BoundarySideId, BoundaryState,
+    ManifestDocument, Platform, Realizer,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -302,16 +302,42 @@ fn root_bus_cannot_reach_child_view() {
 }
 
 #[test]
-fn child_domain_boot_path_rejects_boundaries() {
+fn child_domain_boot_path_retains_boundaries_and_root_views() {
     let (_platform, expanded, realizer, _, _) = realize();
-    let error = match realizer.realize_child_domains(&expanded, Path::new("")) {
-        Ok(_) => panic!("child-domain boot path must reject boundaries"),
-        Err(error) => error,
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("boundaries on the child-domain boot path"),
-        "{error}"
+    let children = realizer
+        .realize_child_domains(&expanded, Path::new(""))
+        .expect("child-domain boot path realizes boundaries");
+
+    assert_eq!(children.boundaries.len(), 1);
+    assert_eq!(children.root_views.len(), 1);
+    let root = &children.root_views[0];
+    assert_eq!(root.side, BoundarySideId::A);
+    assert_eq!(root.view_id.as_str(), "mbox0");
+    assert_eq!(root.window_base, ROOT_WINDOW);
+    assert_eq!(root.irq, Some(1));
+    assert_eq!(
+        root.irq_sink.as_ref().map(|sink| sink.as_str()),
+        Some("sink0")
+    );
+    assert!(root.unit.is_some());
+
+    let child = &children.domains[0];
+    assert!(child.units.get(&UnitId::new("dpu0.mbox0")).is_some());
+    let child_bus = child.buses.mem_buses.get("dpu-bus").expect("child bus");
+    child_bus
+        .write(CHILD_WINDOW, MemAccessSize::U32, 0x55aa, 0)
+        .expect("child window write");
+    assert_eq!(
+        child_bus
+            .read(CHILD_WINDOW, MemAccessSize::U32, 0)
+            .expect("child window read"),
+        0x55aa
+    );
+    assert_eq!(children.boundaries[0].state(), BoundaryState::Created);
+    assert_eq!(
+        children
+            .power
+            .state(&rhetsim_component::DomainPath::new("dpu0")),
+        Some(rhetsim_manifest::DomainPowerState::On)
     );
 }

@@ -306,12 +306,53 @@ pub struct ChildDomains {
     pub domains: Vec<DomainRuntime>,
     /// Platform-wide scope allocation for the expanded document.
     pub scopes: Vec<ExecutionScope>,
+    /// Root-side boundary views awaiting installation in the boot machine.
+    pub root_views: Vec<BootBoundaryView>,
+    /// Boundary runtimes; unarmed until the boot path installs root views.
+    pub boundaries: Vec<Box<dyn Boundary>>,
+    /// Power state and authorization metadata for the boot path.
+    pub power: PowerManager,
     /// Qualified unit id -> resolved model fidelity.
     pub fidelity: BTreeMap<String, FidelityLevel>,
     /// Qualified unit id -> raw requested fidelity.
     pub requested_fidelity: BTreeMap<String, Option<FidelityRequest>>,
     /// Warnings collected while realizing child domains.
     pub warnings: Vec<String>,
+}
+
+/// Root-side boundary view returned to the boot machine.
+pub struct BootBoundaryView {
+    /// Side id (A/B).
+    pub side: BoundarySideId,
+    /// Qualified view unit id.
+    pub view_id: UnitId,
+    /// Root-side resolved memory bus id (diagnostic).
+    pub bus: String,
+    /// Window base in the root domain.
+    pub window_base: u64,
+    /// Window size in bytes.
+    pub window_size: u64,
+    /// IRQ line on the root controller.
+    pub irq: Option<u32>,
+    /// Qualified root IRQ sink unit id.
+    pub irq_sink: Option<UnitId>,
+    /// The view unit; the boot machine takes it once.
+    pub unit: Option<Box<dyn Unit>>,
+}
+
+impl BootBoundaryView {
+    fn from_binding(binding: BoundaryViewBinding) -> Self {
+        Self {
+            side: binding.side,
+            view_id: binding.view_id,
+            bus: binding.bus,
+            window_base: binding.window_base,
+            window_size: binding.window_size,
+            irq: binding.irq,
+            irq_sink: binding.irq_sink,
+            unit: binding.unit,
+        }
+    }
 }
 
 /// 运行时平台 — realize 的产物
@@ -1211,33 +1252,27 @@ impl Realizer {
     /// catalog first, so Passive domains with executable units and
     /// cross-domain references fail here. Root units are never built; the
     /// boot path owns the root runtime through [`crate::DomainView`].
+    /// Boundary side views in child domains are registered normally; root
+    /// side views and the boundary/PowerManager metadata are returned for
+    /// the boot machine to install.
     pub fn realize_child_domains(
         &self,
         expanded: &ExpandedManifest,
         manifest_dir: &Path,
     ) -> OmniResult<ChildDomains> {
-        if !expanded.boundaries.is_empty() {
-            return Err(rhetsim_core::error::OmniError::NotSupported(
-                "boundaries on the child-domain boot path; use the generic platform path",
-            ));
-        }
-        if !expanded.power_grants.is_empty() {
-            return Err(rhetsim_core::error::OmniError::NotSupported(
-                "power grants on the child-domain boot path; use the generic platform path",
-            ));
-        }
         self.check_expanded_with_catalog(expanded)?;
         let scope_plan = plan_scopes(expanded, &self.catalog)?;
-        let children: Vec<DomainPlan<'_>> = expanded
-            .domain_plan()?
-            .into_iter()
+        let plans = expanded.domain_plan()?;
+        let mut boundary_set = BoundarySet::build(expanded, &plans)?;
+        let children: Vec<DomainPlan<'_>> = plans
+            .iter()
             .filter(|plan| !plan.path.is_root())
+            .cloned()
             .collect();
 
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
         let mut warnings = scope_plan.warnings().to_vec();
-        let mut boundary_set = BoundarySet::default();
         let domains = self.realize_plans(
             &children,
             manifest_dir,
@@ -1247,10 +1282,20 @@ impl Realizer {
             &scope_plan,
             &mut boundary_set,
         )?;
+        let root_views = boundary_set
+            .take_bindings(&DomainPath::root())
+            .into_iter()
+            .map(BootBoundaryView::from_binding)
+            .collect();
+        let boundaries = boundary_set.into_boundaries();
+        let power = build_power_manager(expanded, &plans)?;
 
         Ok(ChildDomains {
             domains,
             scopes: scope_plan.into_scopes(),
+            root_views,
+            boundaries,
+            power,
             fidelity,
             requested_fidelity,
             warnings,

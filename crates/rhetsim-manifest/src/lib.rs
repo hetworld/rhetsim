@@ -29,8 +29,8 @@ pub use manifest::{
     BootDesc, BusDesc, FidelityRequest, IrqConnectionDesc, Manifest, MemTargetDesc, UnitDesc,
 };
 pub use realizer::{
-    ChildDomains, ComponentDesc, ComponentRegistry, DomainRuntime, MemoryFactory, Platform,
-    Realizer, RegisteredMemory, RegisteredUnit, UnitBuildCtx, UnitFactory,
+    BootBoundaryView, ChildDomains, ComponentDesc, ComponentRegistry, DomainRuntime, MemoryFactory,
+    Platform, Realizer, RegisteredMemory, RegisteredUnit, UnitBuildCtx, UnitFactory,
 };
 pub use rhetsim_component::{
     Boundary, BoundaryCapabilities, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId,

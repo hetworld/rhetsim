@@ -100,7 +100,7 @@ pub struct PowerTransition {
 }
 
 /// Platform-owned power state and authorization authority.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PowerManager {
     states: BTreeMap<DomainPath, DomainPowerState>,
     always_on: BTreeSet<DomainPath>,

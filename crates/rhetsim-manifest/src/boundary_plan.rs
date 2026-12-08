@@ -24,12 +24,16 @@ pub(crate) struct BoundarySet {
 
 /// One side view to register and map in its domain.
 pub(crate) struct BoundaryViewBinding {
+    /// Side id (A/B).
+    pub(crate) side: BoundarySideId,
     /// Qualified view unit id.
     pub(crate) view_id: UnitId,
     /// Domain-local memory bus id.
     pub(crate) bus: String,
     /// Window base in the domain.
     pub(crate) window_base: u64,
+    /// Window size in bytes.
+    pub(crate) window_size: u64,
     /// IRQ line on this side's controller.
     pub(crate) irq: Option<u32>,
     /// Qualified IRQ sink unit id.
@@ -94,9 +98,11 @@ impl BoundarySet {
 
 fn binding(side: BoundarySide, bus: String, unit: Box<dyn Unit>) -> BoundaryViewBinding {
     BoundaryViewBinding {
+        side: side.id,
         view_id: side.view,
         bus,
         window_base: side.window_base,
+        window_size: side.window_size,
         irq: side.irq,
         irq_sink: side.irq_sink,
         unit: Some(unit),

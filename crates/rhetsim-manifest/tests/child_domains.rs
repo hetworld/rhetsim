@@ -113,6 +113,9 @@ fn realize_child_domains_skips_root_and_realizes_children() {
 
     assert_eq!(counter.load(Ordering::Relaxed), 1);
     assert_eq!(children.domains.len(), 1);
+    assert!(children.root_views.is_empty());
+    assert!(children.boundaries.is_empty());
+    assert!(children.power.grants().is_empty());
     assert_eq!(children.domains[0].path.as_str(), "dpu0");
     assert_eq!(
         children.domains[0]

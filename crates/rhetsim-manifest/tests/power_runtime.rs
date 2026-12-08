@@ -439,6 +439,27 @@ fn power_updates_component_scopes() {
 }
 
 #[test]
+fn child_domain_boot_returns_power_and_root_views() {
+    let loaded = load_document_from_str(POWER_RUNTIME).expect("load fixture");
+    let ManifestDocument::Expanded(expanded) = loaded.document else {
+        panic!("expected expanded manifest");
+    };
+    let realizer = Realizer::with_catalog(Arc::new(ComponentCatalog::new()));
+    let children = realizer
+        .realize_child_domains(&expanded, Path::new(""))
+        .expect("realize child boot domains");
+    assert_eq!(children.root_views.len(), 1);
+    assert_eq!(children.boundaries.len(), 1);
+    assert_eq!(children.boundaries[0].state(), BoundaryState::Created);
+    assert_eq!(children.power.state(&dpu()), Some(DomainPowerState::On));
+    assert_eq!(children.power.grants().len(), 1);
+    assert!(children.domains[0]
+        .units
+        .get(&UnitId::new("dpu0.mbox0"))
+        .is_some());
+}
+
+#[test]
 fn shared_scope_power_transition_is_rejected() {
     let mut platform = realize(POWER_SHARED_SCOPE, ComponentCatalog::new());
     start_all_scopes(&mut platform);
