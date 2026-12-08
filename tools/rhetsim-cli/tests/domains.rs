@@ -244,6 +244,22 @@ dtb = "missing.bin"
 [[domains]]
 id = "root"
 
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.units]]
+id = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+
 [[domains.buses]]
 kind = "mem"
 id = "sys-bus"
@@ -254,6 +270,11 @@ targets = []
 id = "dpu0"
 parent = "root"
 execution = "passive"
+always_on = true
+
+[[domains.units]]
+id = "plic1"
+kind = "rhetsim-intc-plic"
 
 [[domains.buses]]
 kind = "mem"
@@ -268,10 +289,20 @@ kind = "channel"
 [[boundaries.sides]]
 domain = "root"
 window_base = 0x10000000
+irq = 1
+irq_sink = "plic0"
 
 [[boundaries.sides]]
 domain = "dpu0"
 window_base = 0x0
+irq = 2
+irq_sink = "plic1"
+
+[[power_grants]]
+boundary = "mbox0"
+side = "a"
+target = "dpu0"
+actions = ["on", "reset"]
 "#;
 
 const POWER_DOMAINS: &str = r#"
@@ -661,16 +692,21 @@ fn list_boundaries_rejects_conflicting_flags() {
 }
 
 #[test]
-fn boot_reports_boundaries_before_assets() {
+fn boot_wires_boundaries_before_assets() {
     let path = fixture("boundary-boot", BOUNDARY_BOOT);
     let output = run(&[path.to_str().expect("path")]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("boundaries require the generic platform path"),
+        stderr.contains("boundaries: 1 (1 root side views)"),
         "{stderr}"
     );
-    assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
+    assert!(stderr.contains("Power: 1 grants, 1 always_on"), "{stderr}");
+    assert!(stderr.contains("Failed to read firmware"), "{stderr}");
+    assert!(
+        !stderr.contains("boundaries require the generic platform path"),
+        "{stderr}"
+    );
 }
 
 #[test]

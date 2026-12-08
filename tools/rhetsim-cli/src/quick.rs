@@ -647,9 +647,9 @@ fn try_run(parsed: &ParsedArgs, diag: &crate::logging::Options) -> Result<(), St
     let expanded = rhetsim_manifest::Expander::new()
         .expand(&manifest)
         .map_err(|error| format!("expand quick manifest: {error}"))?;
-    let plan = crate::boot_plan(&expanded, Path::new("."))?;
+    let mut plan = crate::boot_plan(&expanded, Path::new("."))?;
     crate::boot_riscv_linux(
-        &plan,
+        &mut plan,
         Path::new("."),
         parsed,
         max_steps,

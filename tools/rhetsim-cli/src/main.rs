@@ -36,8 +36,9 @@ use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::Manifest;
 use rhetsim_manifest::{
-    ChildDomains, ComponentDesc, ComponentRegistry, DomainView, ExpandedManifest, ExpandedUnit,
-    FidelityRequest, ManifestDocument, Realizer, UnitBuildCtx,
+    BootBoundaryView, Boundary, BoundaryState, ChildDomains, ComponentDesc, ComponentRegistry,
+    DomainView, ExpandedManifest, ExpandedUnit, FidelityRequest, ManifestDocument, Realizer,
+    UnitBuildCtx,
 };
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE};
 use rhetsim_runtime::scheduler::Scheduler;
@@ -557,7 +558,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let plan = match boot_plan(&expanded, manifest_dir) {
+        let mut plan = match boot_plan(&expanded, manifest_dir) {
             Ok(plan) => plan,
             Err(error) => {
                 error!(target: "cli", "{error}");
@@ -571,7 +572,7 @@ fn main() {
             parsed.num("--steps", 100_000_000u64)
         };
         boot_riscv_linux(
-            &plan,
+            &mut plan,
             manifest_dir,
             &parsed,
             max_steps,
@@ -1655,6 +1656,103 @@ pub(crate) struct BootPlan<'a> {
     pub(crate) children: ChildDomains,
 }
 
+/// Root-side boundary view prepared for the boot machine.
+struct BootRootBoundaryView {
+    view_id: UnitId,
+    window_base: u64,
+    window_size: u64,
+    irq: Option<u32>,
+    irq_sink: Option<UnitId>,
+    unit: Arc<Mutex<Box<dyn Unit>>>,
+}
+
+fn prepare_root_boundary_views(views: Vec<BootBoundaryView>) -> Vec<BootRootBoundaryView> {
+    views
+        .into_iter()
+        .map(|view| BootRootBoundaryView {
+            view_id: view.view_id,
+            window_base: view.window_base,
+            window_size: view.window_size,
+            irq: view.irq,
+            irq_sink: view.irq_sink,
+            unit: Arc::new(Mutex::new(
+                view.unit.expect("root boundary view unit is present"),
+            )),
+        })
+        .collect()
+}
+
+fn install_root_boundary_views(
+    views: &[BootRootBoundaryView],
+    bus: &mut MemBus,
+    plic: Arc<rhetsim_intc_plic::Plic>,
+    plic_id: &str,
+    dram_base: u64,
+    dram_size: u64,
+) -> Result<(), String> {
+    let dram_end = dram_base.saturating_add(dram_size);
+    for view in views {
+        let end = view
+            .window_base
+            .checked_add(view.window_size)
+            .ok_or_else(|| format!("boundary view '{}' window overflows u64", view.view_id))?;
+        if view.window_base < dram_end && dram_base < end {
+            return Err(format!(
+                "boundary view '{}' window [0x{:x}..0x{end:x}) overlaps DRAM",
+                view.view_id, view.window_base
+            ));
+        }
+        let irq = match (view.irq, view.irq_sink.as_ref()) {
+            (Some(line), Some(sink)) => {
+                if sink.as_str() != plic_id {
+                    return Err(format!(
+                        "boundary view '{}': irq sink '{}' must be the boot PLIC '{}'",
+                        view.view_id, sink, plic_id
+                    ));
+                }
+                Some((Arc::clone(&plic) as Arc<dyn IrqSink>, line))
+            }
+            (Some(_), None) => {
+                return Err(format!(
+                    "boundary view '{}' has an IRQ line but no sink",
+                    view.view_id
+                ));
+            }
+            _ => None,
+        };
+        realize_boot_unit(&view.unit, None, irq)?;
+        let target: Arc<dyn MemTarget> = Arc::new(UnitMemTarget::new(Arc::clone(&view.unit)));
+        bus.map(target, view.window_base, MemAttrs::rw(), None)
+            .map_err(|error| {
+                format!(
+                    "boundary view '{}': map at 0x{:x}: {error}",
+                    view.view_id, view.window_base
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn reset_boot_boundaries(boundaries: &mut [Box<dyn Boundary>]) -> Result<(), String> {
+    for boundary in boundaries {
+        boundary
+            .reset()
+            .map_err(|error| format!("boundary '{}': {error}", boundary.id()))?;
+    }
+    Ok(())
+}
+
+fn arm_boot_boundaries(boundaries: &mut [Box<dyn Boundary>]) -> Result<(), String> {
+    for boundary in boundaries {
+        if boundary.state() == BoundaryState::Created {
+            boundary
+                .arm()
+                .map_err(|error| format!("boundary '{}': {error}", boundary.id()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Validate an expanded document for multi-domain boot and realize passive
 /// child domains. Runs before any firmware/kernel/DTB/initrd read.
 pub(crate) fn boot_plan<'a>(
@@ -1671,18 +1769,16 @@ pub(crate) fn boot_plan<'a>(
     let root =
         DomainView::root(expanded).map_err(|error| format!("invalid domain tree: {error}"))?;
     if !expanded.boundaries.is_empty() {
-        return Err(
-            "boundaries require the generic platform path; the Linux boot path does not \
-             instantiate boundaries yet (F1.5)"
-                .to_string(),
-        );
-    }
-    if !expanded.power_grants.is_empty() {
-        return Err(
-            "power grants require the generic platform path; the Linux boot path does not \
-             instantiate PowerManager yet (F1.6)"
-                .to_string(),
-        );
+        let mem_buses = root
+            .buses()
+            .iter()
+            .filter(|bus| matches!(bus, rhetsim_manifest::BusDesc::Mem { .. }))
+            .count();
+        if mem_buses != 1 {
+            return Err(
+                "boundaries on the boot path require exactly one root memory bus".to_string(),
+            );
+        }
     }
 
     for kind in [
@@ -1736,7 +1832,7 @@ pub(crate) fn boot_plan<'a>(
 }
 
 pub(crate) fn boot_riscv_linux(
-    plan: &BootPlan<'_>,
+    plan: &mut BootPlan<'_>,
     manifest_dir: &Path,
     parsed: &ParsedArgs,
     max_steps: u64,
@@ -1744,7 +1840,39 @@ pub(crate) fn boot_riscv_linux(
     diag: &logging::Options,
     timeline_output: Option<&timeline::TimelineOutput>,
 ) {
+    let root_views = prepare_root_boundary_views(std::mem::take(&mut plan.children.root_views));
+    let mut boundaries = std::mem::take(&mut plan.children.boundaries);
+    let power = std::mem::take(&mut plan.children.power);
+
     let view = &plan.root;
+    if !boundaries.is_empty() {
+        info!(
+            target: "boot",
+            "boundaries: {} ({} root side views)",
+            boundaries.len(),
+            root_views.len()
+        );
+        for boundary in &boundaries {
+            info!(
+                target: "boot",
+                "  {} kind={} state={} sides={}",
+                boundary.id(),
+                boundary.kind().name(),
+                boundary.state().name(),
+                boundary.sides().len()
+            );
+        }
+    }
+    let mut always_on = usize::from(power.is_always_on(&rhetsim_component::DomainPath::root()));
+    for child in &plan.child_views {
+        always_on += usize::from(power.is_always_on(child.path()));
+    }
+    info!(
+        target: "boot",
+        "Power: {} grants, {} always_on",
+        power.grants().len(),
+        always_on
+    );
     if !plan.child_views.is_empty() {
         info!(
             target: "boot",
@@ -2328,6 +2456,10 @@ pub(crate) fn boot_riscv_linux(
     let mut dump_base = 0u64;
 
     loop {
+        if let Err(error) = reset_boot_boundaries(&mut boundaries) {
+            error!(target: "boot", "{error}");
+            std::process::exit(1);
+        }
         let boot_stop = Arc::new(AtomicBool::new(false));
         if interactive {
             if let Ok(mut slot) = stop_slot.lock() {
@@ -3018,6 +3150,21 @@ pub(crate) fn boot_riscv_linux(
             )
             .unwrap();
             pci_host = Some(pci);
+        }
+        if let Err(error) = install_root_boundary_views(
+            &root_views,
+            &mut bus,
+            Arc::clone(&plic),
+            &plic_desc.id,
+            dram_base,
+            dram_size as u64,
+        ) {
+            error!(target: "boot", "{error}");
+            std::process::exit(1);
+        }
+        if let Err(error) = arm_boot_boundaries(&mut boundaries) {
+            error!(target: "boot", "{error}");
+            std::process::exit(1);
         }
         let bus = Arc::new(bus);
         if let Some(npu) = &npu_unit {
@@ -4187,7 +4334,9 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-accel-kpu",
         "rhetsim-accel-ai2d",
     ] {
-        let caps = if matches!(
+        let caps = if matches!(kind, "rhetsim-intc-plic" | "rhetsim-intc-gicv3") {
+            UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SINK
+        } else if matches!(
             kind,
             "rhetsim-accel-kpu"
                 | "rhetsim-accel-ai2d"
@@ -5234,6 +5383,12 @@ kind = "rhetsim-intc-plic"
 [[domains.units]]
 id = "rv-core0"
 kind = "rhetsim-cpu-riscv"
+
+[[domains.buses]]
+kind = "mem"
+id = "sys-bus"
+initiators = []
+targets = []
 "#;
 
     fn manifest_of(child: &str) -> ExpandedManifest {
@@ -5289,6 +5444,87 @@ kind = "rhetsim-io-uart"
         assert_eq!(plan.child_views.len(), 1);
         assert_eq!(plan.children.domains.len(), 1);
         assert_eq!(plan.children.domains[0].path.as_str(), "dpu0");
+    }
+
+    #[test]
+    fn boundary_boot_retains_root_views_and_power() {
+        let expanded = manifest_of(
+            r#"
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = "passive"
+always_on = true
+
+[[domains.units]]
+id = "plic1"
+kind = "rhetsim-intc-plic"
+
+[[domains.buses]]
+kind = "mem"
+id = "dpu-bus"
+initiators = []
+targets = []
+
+[[boundaries]]
+id = "mbox0"
+kind = "channel"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0x10000000
+irq = 1
+irq_sink = "plic0"
+
+[[boundaries.sides]]
+domain = "dpu0"
+window_base = 0x0
+irq = 2
+irq_sink = "plic1"
+
+[[power_grants]]
+boundary = "mbox0"
+side = "a"
+target = "dpu0"
+actions = ["on", "reset"]
+"#,
+        );
+        let mut plan = boot_plan(&expanded, Path::new("")).expect("boundary boot plan");
+        assert_eq!(plan.children.root_views.len(), 1);
+        assert_eq!(plan.children.boundaries.len(), 1);
+        assert_eq!(plan.children.power.grants().len(), 1);
+        assert!(plan
+            .children
+            .power
+            .is_always_on(&rhetsim_component::DomainPath::new("dpu0")));
+        assert_eq!(plan.children.root_views[0].window_base, 0x1000_0000);
+        assert_eq!(plan.children.root_views[0].irq, Some(1));
+        assert_eq!(plan.children.boundaries[0].state(), BoundaryState::Created);
+
+        let views = prepare_root_boundary_views(std::mem::take(&mut plan.children.root_views));
+        let plic = Arc::new(rhetsim_intc_plic::Plic::new("plic0", 64, 2, 0x0C00_0000));
+        let mut bus = MemBus::new("sys-bus");
+        install_root_boundary_views(
+            &views,
+            &mut bus,
+            Arc::clone(&plic),
+            "plic0",
+            0x8000_0000,
+            0x1000_0000,
+        )
+        .expect("install root boundary views");
+        assert_eq!(
+            bus.read(0x1000_0000 + 0x2C, MemAccessSize::U32, 0)
+                .expect("read channel id"),
+            0x4348_4E4C
+        );
+        bus.write(0x1000_0000, MemAccessSize::U32, 0x1234_5678, 0)
+            .expect("write boundary data");
+        assert_eq!(
+            bus.read(0x1000_0000, MemAccessSize::U32, 0)
+                .expect("read boundary data"),
+            0x1234_5678
+        );
     }
 
     #[test]
