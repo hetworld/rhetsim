@@ -2679,6 +2679,30 @@ pub(crate) fn boot_riscv_linux(
     // hands the tty to the shell, so login and commands must arrive separately.
     let timed_uart_inputs = parse_timed_uart_inputs(parsed, "--uart-input-at", timebase_hz);
     let timed_aux_inputs = parse_timed_uart_inputs(parsed, "--aux-uart-input-at", timebase_hz);
+    let child_paths: Vec<rhetsim_component::DomainPath> = active_children
+        .iter()
+        .map(|child| child.path.clone())
+        .collect();
+    let child_uart_inputs = match parse_child_uart_inputs(parsed, timebase_hz, &child_paths) {
+        Ok(specs) => specs
+            .into_iter()
+            .map(|spec| {
+                let data = read_input(&spec.path.to_string_lossy());
+                (spec.child, spec.at_ticks, data)
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            error!(target: "console", "{error}");
+            std::process::exit(2);
+        }
+    };
+    let child_stop_markers = match parse_child_stop_markers(parsed, &child_paths) {
+        Ok(markers) => markers,
+        Err(error) => {
+            error!(target: "console", "{error}");
+            std::process::exit(2);
+        }
+    };
     let dump_at_ticks = parsed.str("--dump-mem-at-ms").map(|value| {
         let millis: u64 = value.trim().parse().unwrap_or_else(|_| {
             error!(target: "boot", "invalid --dump-mem-at-ms '{value}'");
@@ -2763,6 +2787,9 @@ pub(crate) fn boot_riscv_linux(
     // loop completes its pinned workload, which is before Linux reaches its
     // init process; the media chain is that run's success criterion.
     let mut media_chain_completed = false;
+    // With --child-stop-marker the run succeeds only when every configured
+    // child marker was reached; root termination is not the success signal.
+    let mut child_stop_completed = false;
     // Always overwritten after the first boot; the loop runs at least once.
     #[allow(unused_assignments)]
     let mut exit_time_ns = 0u64;
@@ -3795,6 +3822,15 @@ pub(crate) fn boot_riscv_linux(
             let mut media_limit_steps: Option<u64> = None;
             let mut aux_tail: Vec<u8> = Vec::new();
             let mut ai_done_seen = false;
+            let mut child_input_sent = vec![false; child_uart_inputs.len()];
+            let mut child_marker_seen = vec![false; child_stop_markers.len()];
+            let mut child_tails: Vec<Vec<u8>> = vec![Vec::new(); child_machines.len()];
+            let child_tail_len = child_stop_markers
+                .iter()
+                .map(|(_, marker)| marker.len())
+                .max()
+                .unwrap_or(0)
+                .max(64);
 
             while cpus.iter().any(|c| !c.is_halted())
                 && boot_steps < max_steps
@@ -3900,6 +3936,20 @@ pub(crate) fn boot_riscv_linux(
                         }
                     }
                 }
+                for (index, (child, at, bytes)) in child_uart_inputs.iter().enumerate() {
+                    if child_input_sent[index] || now < *at {
+                        continue;
+                    }
+                    let Some(machine) = child_machines
+                        .get_mut(*child)
+                        .and_then(|machine| machine.as_mut())
+                    else {
+                        // A powered-off child keeps the chunk pending until On.
+                        continue;
+                    };
+                    machine.uart.console.push_input(bytes);
+                    child_input_sent[index] = true;
+                }
                 if !dump_done {
                     if let Some(at) = dump_at_ticks {
                         if now >= at {
@@ -3939,6 +3989,19 @@ pub(crate) fn boot_riscv_linux(
                                 idle_deadline.map_or(deadline, |current| current.min(deadline)),
                             );
                         }
+                    }
+                    // Do not jump past a pending child UART input in batch mode.
+                    for (index, (child, at, _)) in child_uart_inputs.iter().enumerate() {
+                        if child_input_sent[index] || *at <= mtime_before {
+                            continue;
+                        }
+                        if child_machines
+                            .get(*child)
+                            .is_none_or(|machine| machine.is_none())
+                        {
+                            continue;
+                        }
+                        idle_deadline = Some(idle_deadline.map_or(*at, |current| current.min(*at)));
                     }
                     let outcome = idle_wait(&clint, &mut cpus, interactive, idle_deadline);
                     let mtime_after = clint.mtime();
@@ -4112,6 +4175,40 @@ pub(crate) fn boot_riscv_linux(
                         });
                         let _ = file.flush();
                     }
+                    if child_stop_markers.is_empty() {
+                        continue;
+                    }
+                    let tail = &mut child_tails[index];
+                    tail.extend_from_slice(&out);
+                    for (marker_index, (child, marker)) in child_stop_markers.iter().enumerate() {
+                        if *child != index || child_marker_seen[marker_index] {
+                            continue;
+                        }
+                        if tail_has_marker_line(tail, marker) {
+                            child_marker_seen[marker_index] = true;
+                            info!(
+                                target: "boot",
+                                "child '{}' marker '{}' reached",
+                                machine.path.as_str(),
+                                String::from_utf8_lossy(marker)
+                            );
+                        }
+                    }
+                    if tail.len() > child_tail_len {
+                        let excess = tail.len() - child_tail_len;
+                        tail.drain(..excess);
+                    }
+                }
+                if !child_stop_markers.is_empty()
+                    && !child_stop_completed
+                    && child_marker_seen.iter().all(|seen| *seen)
+                {
+                    child_stop_completed = true;
+                    info!(
+                        target: "boot",
+                        "child stop marker(s) reached; stopping (steps={boot_steps})"
+                    );
+                    boot_stop.store(true, Ordering::Relaxed);
                 }
                 if k230_ai_stop_at_done && !boot_stop.load(Ordering::Relaxed) {
                     let ai_done = ai_done_seen;
@@ -4136,6 +4233,7 @@ pub(crate) fn boot_riscv_linux(
                     }
                 }
                 if !interactive
+                    && child_stop_markers.is_empty()
                     && all_output[output_base..]
                         .windows(INIT_OK_MARKER.len())
                         .any(|w| w == INIT_OK_MARKER)
@@ -4456,6 +4554,19 @@ pub(crate) fn boot_riscv_linux(
         if guest_failure {
             std::process::exit(1);
         }
+        if !child_stop_markers.is_empty() {
+            if child_stop_completed {
+                info!(target: "boot", "Boot SUCCESS: child stop marker(s) reached");
+                return;
+            }
+            warn!(
+                target: "boot",
+                "Boot INCOMPLETE: child stop markers were not reached ({} bytes output in {} steps)",
+                all_output.len(),
+                steps_total
+            );
+            std::process::exit(1);
+        }
         if poweroff {
             info!(target: "boot", "Boot SUCCESS: guest powered off");
             return;
@@ -4552,6 +4663,80 @@ fn parse_mem_bin_dumps(parsed: &ParsedArgs) -> Vec<(u64, usize, String)> {
             (addr, len, path.to_string())
         })
         .collect()
+}
+
+/// One `--child-uart-input-at` chunk resolved to an active child index.
+#[derive(Debug)]
+struct ChildUartInputSpec {
+    child: usize,
+    at_ticks: u64,
+    path: std::path::PathBuf,
+}
+
+/// Resolve a child domain name to its active-child index.
+fn child_index(children: &[rhetsim_component::DomainPath], domain: &str) -> Option<usize> {
+    children.iter().position(|path| path.as_str() == domain)
+}
+
+/// Parse repeatable `--child-uart-input-at DOMAIN:MS:PATH` chunks. Input files
+/// are read by the caller so parse errors stay separate from read errors.
+fn parse_child_uart_inputs(
+    parsed: &ParsedArgs,
+    timebase_hz: u64,
+    children: &[rhetsim_component::DomainPath],
+) -> Result<Vec<ChildUartInputSpec>, String> {
+    let mut specs = Vec::new();
+    for spec in parsed.str_all("--child-uart-input-at") {
+        let mut parts = spec.splitn(3, ':');
+        let (Some(domain), Some(millis), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "invalid --child-uart-input-at '{spec}' (want DOMAIN:MS:PATH)"
+            ));
+        };
+        let child = child_index(children, domain).ok_or_else(|| {
+            format!("--child-uart-input-at: '{domain}' is not an active child domain")
+        })?;
+        let millis: u64 = millis.trim().parse().map_err(|_| {
+            format!("invalid child input delay '{millis}' in --child-uart-input-at")
+        })?;
+        specs.push(ChildUartInputSpec {
+            child,
+            at_ticks: millis.saturating_mul(timebase_hz / 1000),
+            path: std::path::PathBuf::from(path),
+        });
+    }
+    Ok(specs)
+}
+
+/// Parse repeatable `--child-stop-marker DOMAIN:MARKER` options. A marker must
+/// match a complete child UART output line.
+fn parse_child_stop_markers(
+    parsed: &ParsedArgs,
+    children: &[rhetsim_component::DomainPath],
+) -> Result<Vec<(usize, Vec<u8>)>, String> {
+    let mut markers = Vec::new();
+    for spec in parsed.str_all("--child-stop-marker") {
+        let Some((domain, marker)) = spec.split_once(':') else {
+            return Err(format!(
+                "invalid --child-stop-marker '{spec}' (want DOMAIN:MARKER)"
+            ));
+        };
+        if marker.is_empty() {
+            return Err(format!("--child-stop-marker '{spec}' has an empty marker"));
+        }
+        let child = child_index(children, domain).ok_or_else(|| {
+            format!("--child-stop-marker: '{domain}' is not an active child domain")
+        })?;
+        markers.push((child, marker.as_bytes().to_vec()));
+    }
+    Ok(markers)
+}
+
+/// Whether the tail contains `marker` as a complete line (ignoring `\r`).
+fn tail_has_marker_line(tail: &[u8], marker: &[u8]) -> bool {
+    tail.split(|byte| *byte == b'\n')
+        .any(|line| line.strip_suffix(b"\r".as_slice()).unwrap_or(line) == marker)
 }
 
 /// Parse repeatable `--uart-input-at MS:PATH` chunks; `MS` is guest time in
@@ -5700,6 +5885,8 @@ mod options_tests {
             "--print-expanded",
             "--list-domains",
             "--list-scopes",
+            "--child-uart-input-at <domain>:<ms>:<path>",
+            "--child-stop-marker <domain>:<marker>",
         ] {
             assert!(text.contains(needle), "usage is missing {needle:?}");
         }
@@ -5811,6 +5998,91 @@ mod options_tests {
         assert_eq!(parsed.str("--manifest-out").as_deref(), Some("a.toml"));
         assert_eq!(parsed.str_last("--manifest-out").as_deref(), Some("b.toml"));
         assert_eq!(parsed.str_all("--virtio-blk"), vec!["disk.raw"]);
+    }
+
+    #[test]
+    fn child_input_specs_resolve_domains_and_times() {
+        let parsed = super::args::ParsedArgs::parse(&args(&[
+            "rhetsim-cli",
+            "--child-uart-input-at",
+            "dpu0:1500:/tmp/a:b.txt",
+            "--child-uart-input-at=dpu1:2500:/tmp/c.txt",
+        ]))
+        .expect("parse");
+        let children = vec![
+            rhetsim_component::DomainPath::new("dpu0"),
+            rhetsim_component::DomainPath::new("dpu1"),
+        ];
+        let specs = super::parse_child_uart_inputs(&parsed, 10_000_000, &children)
+            .expect("child input specs");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].child, 0);
+        assert_eq!(specs[0].at_ticks, 15_000_000);
+        assert_eq!(specs[0].path, std::path::PathBuf::from("/tmp/a:b.txt"));
+        assert_eq!(specs[1].child, 1);
+        assert_eq!(specs[1].at_ticks, 25_000_000);
+    }
+
+    #[test]
+    fn child_input_specs_reject_bad_specs() {
+        let children = vec![rhetsim_component::DomainPath::new("dpu0")];
+        for (spec, needle) in [
+            ("dpu0:not-a-number:/tmp/x", "invalid child input delay"),
+            ("dpu0:/tmp/x", "want DOMAIN:MS:PATH"),
+            ("ghost:100:/tmp/x", "not an active child"),
+        ] {
+            let parsed = super::args::ParsedArgs::parse(&args(&[
+                "rhetsim-cli",
+                "--child-uart-input-at",
+                spec,
+            ]))
+            .expect("parse");
+            let error = super::parse_child_uart_inputs(&parsed, 10_000_000, &children)
+                .expect_err("bad child input accepted");
+            assert!(error.contains(needle), "{error}");
+        }
+    }
+
+    #[test]
+    fn child_stop_markers_parse_and_validate() {
+        let children = vec![rhetsim_component::DomainPath::new("dpu0")];
+        let parsed = super::args::ParsedArgs::parse(&args(&[
+            "rhetsim-cli",
+            "--child-stop-marker",
+            "dpu0:CHILD:OK",
+        ]))
+        .expect("parse");
+        let markers = super::parse_child_stop_markers(&parsed, &children).expect("markers");
+        assert_eq!(markers, vec![(0, b"CHILD:OK".to_vec())]);
+        for (spec, needle) in [
+            ("dpu0:", "empty marker"),
+            ("dpu0", "want DOMAIN:MARKER"),
+            ("ghost:MARK", "not an active child"),
+        ] {
+            let parsed = super::args::ParsedArgs::parse(&args(&[
+                "rhetsim-cli",
+                "--child-stop-marker",
+                spec,
+            ]))
+            .expect("parse");
+            let error = super::parse_child_stop_markers(&parsed, &children)
+                .expect_err("bad stop marker accepted");
+            assert!(error.contains(needle), "{error}");
+        }
+    }
+
+    #[test]
+    fn marker_matching_requires_a_complete_line() {
+        assert!(!super::tail_has_marker_line(
+            b"~ # echo CHILD_OK\r\n",
+            b"CHILD_OK"
+        ));
+        assert!(super::tail_has_marker_line(
+            b"boot\r\nCHILD_OK\r\n",
+            b"CHILD_OK"
+        ));
+        assert!(super::tail_has_marker_line(b"CHILD_OK", b"CHILD_OK"));
+        assert!(!super::tail_has_marker_line(b"CHILD_O", b"CHILD_OK"));
     }
 
     #[test]

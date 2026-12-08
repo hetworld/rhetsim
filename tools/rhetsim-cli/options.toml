@@ -318,6 +318,20 @@ help_section = "Manifest options"
 repeatable = true
 
 [[option]]
+name = "--child-uart-input-at"
+arg = "<domain>:<ms>:<path>"
+help = "Queue input for an active child UART at a guest-time ms (repeatable)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
+name = "--child-stop-marker"
+arg = "<domain>:<marker>"
+help = "Stop successfully when a child UART prints <marker> on its own line (batch, repeatable)"
+help_section = "Manifest options"
+repeatable = true
+
+[[option]]
 name = "--dump-mem"
 arg = "<addr:len>"
 help = "Hex-dump guest DRAM at exit (hex, repeatable)"
