@@ -1,6 +1,7 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
 mod args;
+mod boot_power;
 mod child_boot;
 mod logging;
 mod mttcg;
@@ -1758,13 +1759,13 @@ pub(crate) struct BootPlan<'a> {
 }
 
 /// An active child domain prepared once before the reboot loop.
-struct ActiveChildSpec<'a> {
-    path: rhetsim_component::DomainPath,
-    view: DomainView<'a>,
-    boot: rhetsim_manifest::BootDesc,
-    scope: ScopeId,
-    firmware: Vec<u8>,
-    views: Vec<BootBoundaryViewHandle>,
+pub(crate) struct ActiveChildSpec<'a> {
+    pub(crate) path: rhetsim_component::DomainPath,
+    pub(crate) view: DomainView<'a>,
+    pub(crate) boot: rhetsim_manifest::BootDesc,
+    pub(crate) scope: ScopeId,
+    pub(crate) firmware: Vec<u8>,
+    pub(crate) views: Vec<BootBoundaryViewHandle>,
 }
 
 /// Root- or child-side boundary view prepared for a boot machine.
@@ -1869,20 +1870,6 @@ fn arm_boot_boundaries(boundaries: &mut [Box<dyn Boundary>]) -> Result<(), Strin
         }
     }
     Ok(())
-}
-
-/// Start an active child scope on first boot, restart it on reboot.
-fn boot_child_scope(
-    scope: &mut rhetsim_component::ExecutionScope,
-    rebooting: bool,
-) -> Result<(), String> {
-    if !rebooting {
-        return scope.start().map_err(|error| error.to_string());
-    }
-    if scope.state() != rhetsim_component::ExecutionScopeState::Stopped {
-        scope.stop().map_err(|error| error.to_string())?;
-    }
-    scope.restart().map_err(|error| error.to_string())
 }
 
 /// Whether the child's dedicated scope is currently executing.
@@ -2034,7 +2021,7 @@ pub(crate) fn boot_riscv_linux(
 ) {
     let root_views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
     let mut boundaries = std::mem::take(&mut plan.children.boundaries);
-    let power = std::mem::take(&mut plan.children.power);
+    let mut power = std::mem::take(&mut plan.children.power);
     let mut child_scopes = std::mem::take(&mut plan.children.scopes);
     let mut boot_domains = std::mem::take(&mut plan.children.boot_domains);
 
@@ -2819,36 +2806,7 @@ pub(crate) fn boot_riscv_linux(
             error!(target: "boot", "{error}");
             std::process::exit(1);
         }
-        for child in &active_children {
-            let Some(scope) = child_scopes
-                .iter_mut()
-                .find(|scope| scope.id() == child.scope)
-            else {
-                error!(
-                    target: "boot",
-                    "active child '{}' scope {} is missing",
-                    child.path.as_str(),
-                    child.scope
-                );
-                std::process::exit(1);
-            };
-            if let Err(error) = boot_child_scope(scope, reboots > 0) {
-                error!(
-                    target: "boot",
-                    "active child '{}' scope {}: {error}",
-                    child.path.as_str(),
-                    child.scope
-                );
-                std::process::exit(1);
-            }
-            info!(
-                target: "boot",
-                "active child '{}' scope {} state={}",
-                child.path.as_str(),
-                child.scope,
-                scope.state().name()
-            );
-        }
+        boot_power::publish_power_states(&mut boundaries, &power);
         let boot_stop = Arc::new(AtomicBool::new(false));
         if interactive {
             if let Ok(mut slot) = stop_slot.lock() {
@@ -3565,41 +3523,20 @@ pub(crate) fn boot_riscv_linux(
             error!(target: "boot", "{error}");
             std::process::exit(1);
         }
-        let mut child_machines = Vec::with_capacity(active_children.len());
-        for child in &active_children {
-            let mut machine = match child_boot::ChildMachine::build(
-                &child.view,
-                &child.boot,
-                &child.views,
-                child.scope,
-                manifest_dir,
-                !jit_disabled,
-            ) {
-                Ok(machine) => machine,
-                Err(error) => {
-                    error!(
-                        target: "boot",
-                        "cannot build active child '{}': {error}",
-                        child.path.as_str()
-                    );
-                    std::process::exit(1);
-                }
-            };
-            match machine.load_firmware(&child.firmware, child.boot.firmware_addr) {
-                Ok(entry) => info!(
-                    target: "boot",
-                    "active child '{}' entry 0x{:08X} in scope {}",
-                    child.path.as_str(),
-                    entry,
-                    child.scope
-                ),
-                Err(error) => {
-                    error!(target: "boot", "{error}");
-                    std::process::exit(1);
-                }
+        let mut child_machines = match boot_power::prepare_boot_children(
+            &active_children,
+            &mut child_scopes,
+            &power,
+            manifest_dir,
+            !jit_disabled,
+            reboots > 0,
+        ) {
+            Ok(machines) => machines,
+            Err(error) => {
+                error!(target: "boot", "{error}");
+                std::process::exit(1);
             }
-            child_machines.push(machine);
-        }
+        };
         let bus = Arc::new(bus);
         if let Some(npu) = &npu_unit {
             if let Err(err) = realize_boot_unit(
@@ -3868,6 +3805,15 @@ pub(crate) fn boot_riscv_linux(
                 && boot_steps < max_steps
                 && !boot_stop.load(Ordering::Relaxed)
             {
+                boot_power::service_power_requests(
+                    &mut boundaries,
+                    &mut power,
+                    &active_children,
+                    &mut child_machines,
+                    &mut child_scopes,
+                    manifest_dir,
+                    !jit_disabled,
+                );
                 // Complete any modeled acceleration job whose deadline has
                 // arrived before the stop hook reads jobs().
                 if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), clint.mtime()) {
@@ -3976,8 +3922,11 @@ pub(crate) fn boot_riscv_linux(
                 let root_idle = cpus
                     .iter()
                     .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
-                let child_idle = child_machines.iter().all(|machine| {
-                    !child_scope_runs(&child_scopes, machine.scope) || machine.is_idle()
+                let child_idle = child_machines.iter().all(|machine| match machine {
+                    None => true,
+                    Some(machine) => {
+                        !child_scope_runs(&child_scopes, machine.scope) || machine.is_idle()
+                    }
                 });
                 let all_idle = root_idle && child_idle;
                 let mut tick_time = true;
@@ -3985,7 +3934,7 @@ pub(crate) fn boot_riscv_linux(
                     let mtime_before = clint.mtime();
                     let mut idle_deadline =
                         next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref());
-                    for machine in &child_machines {
+                    for machine in child_machines.iter().flatten() {
                         if !child_scope_runs(&child_scopes, machine.scope) {
                             continue;
                         }
@@ -3999,7 +3948,7 @@ pub(crate) fn boot_riscv_linux(
                     let outcome = idle_wait(&clint, &mut cpus, interactive, idle_deadline);
                     let mtime_after = clint.mtime();
                     let idle_delta = mtime_after - mtime_before;
-                    for machine in &mut child_machines {
+                    for machine in child_machines.iter_mut().flatten() {
                         machine.tick(idle_delta);
                         machine.wake_idle_harts(idle_delta);
                     }
@@ -4075,7 +4024,7 @@ pub(crate) fn boot_riscv_linux(
                             cpu.wake_from_wfi();
                         }
                     }
-                    for machine in &mut child_machines {
+                    for machine in child_machines.iter_mut().flatten() {
                         machine.tick(step);
                         machine.wake_idle_harts(step);
                     }
@@ -4088,7 +4037,7 @@ pub(crate) fn boot_riscv_linux(
                     }
                     iter_steps += cpu.exec(step).unwrap();
                 }
-                for machine in &mut child_machines {
+                for machine in child_machines.iter_mut().flatten() {
                     if !child_scope_runs(&child_scopes, machine.scope) {
                         continue;
                     }
@@ -4151,6 +4100,9 @@ pub(crate) fn boot_riscv_linux(
                     }
                 }
                 for (index, machine) in child_machines.iter_mut().enumerate() {
+                    let Some(machine) = machine.as_mut() else {
+                        continue;
+                    };
                     let out = machine.drain_uart();
                     if out.is_empty() {
                         continue;
@@ -6206,14 +6158,17 @@ kind = "rhetsim-cpu-riscv"
             rhetsim_component::ScopeOrigin::Domain(rhetsim_component::DomainPath::new("dpu0")),
         );
         assert!(!child_scope_runs(std::slice::from_ref(&scope), 3));
-        boot_child_scope(&mut scope, false).expect("first start");
+        boot_power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, false)
+            .expect("first start");
         assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
 
-        boot_child_scope(&mut scope, true).expect("restart from running");
+        boot_power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, true)
+            .expect("restart from running");
         assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
 
         scope.stop().expect("stop");
-        boot_child_scope(&mut scope, true).expect("restart from stopped");
+        boot_power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, true)
+            .expect("restart from stopped");
         assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
     }
 
