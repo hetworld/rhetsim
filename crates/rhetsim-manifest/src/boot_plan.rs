@@ -94,6 +94,8 @@ pub struct DomainBootPlan {
     pub boot_source: Option<BootDescSource>,
     /// Declared assets in firmware/kernel/initrd/dtb order.
     pub assets: Vec<DomainBootAsset>,
+    /// Whether the child DTB is generated from the domain view.
+    pub dtb_generated: bool,
     /// Whether this milestone can boot/execute the domain.
     pub runnable: bool,
     /// Why the domain is not runnable.
@@ -187,6 +189,8 @@ pub fn plan_boot_assets(
             execution: plan.execution,
             boot_source: source,
             assets,
+            dtb_generated: role == BootDomainRole::ActiveChild
+                && boot.is_some_and(|boot| boot.kernel.is_some() && boot.dtb.is_none()),
             runnable,
             reason,
         });
@@ -270,7 +274,7 @@ fn default_offset(kind: BootAssetKind) -> u64 {
 }
 
 /// DRAM base and size for a domain.
-fn domain_dram(view: &DomainView<'_>) -> (u64, u64) {
+pub fn domain_dram(view: &DomainView<'_>) -> (u64, u64) {
     let Some(dram) = view.first_of_kind("rhetsim-mem-dram") else {
         return (DEFAULT_DRAM_BASE, DEFAULT_DRAM_SIZE);
     };
@@ -322,17 +326,27 @@ fn active_child_reason(
     if boot.firmware.as_deref().is_none_or(str::is_empty) {
         return Some("active child boot requires a firmware path".to_string());
     }
-    if boot.kernel.is_some()
-        || boot.initrd.is_some()
-        || boot.dtb.is_some()
-        || boot.append.is_some()
-        || boot.kernel_addr.is_some()
-        || boot.initrd_addr.is_some()
-        || boot.dtb_addr.is_some()
-    {
-        return Some(
-            "active child boot supports firmware only (no kernel/initrd/dtb/append)".to_string(),
-        );
+    for (kind, path) in [
+        ("kernel", &boot.kernel),
+        ("initrd", &boot.initrd),
+        ("dtb", &boot.dtb),
+    ] {
+        if path.as_deref().is_some_and(str::is_empty) {
+            return Some(format!("active child {kind} path is empty"));
+        }
+    }
+    if boot.kernel.is_none() {
+        if boot.kernel_addr.is_some() {
+            return Some("active child kernel_addr requires a kernel".to_string());
+        }
+        if boot.initrd.is_some() || boot.initrd_addr.is_some() {
+            return Some("active child initrd requires a kernel".to_string());
+        }
+        if boot.append.is_some() {
+            return Some("active child append requires a kernel".to_string());
+        }
+    } else if boot.initrd_addr.is_some() && boot.initrd.is_none() {
+        return Some("active child initrd_addr requires an initrd".to_string());
     }
 
     let units = view.units();
@@ -404,12 +418,66 @@ fn active_child_reason(
         }
     }
 
-    let firmware_addr = boot.firmware_addr.unwrap_or(dram_base);
+    if boot.kernel.is_some() {
+        let uart = view
+            .first_of_kind("rhetsim-io-uart")
+            .expect("unit counts were checked above");
+        let uart_irq = view.irq_number(&uart.id).unwrap_or(10) as u64;
+        let plic = view
+            .first_of_kind("rhetsim-intc-plic")
+            .expect("unit counts were checked above");
+        let sources = plic
+            .config
+            .get("num_sources")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(64);
+        let contexts = plic
+            .config
+            .get("num_contexts")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(2);
+        if uart_irq >= sources {
+            return Some(format!(
+                "active child UART IRQ {uart_irq} is outside PLIC sources 1..{sources}"
+            ));
+        }
+        if contexts < 2 {
+            return Some(format!(
+                "active child Linux requires at least 2 PLIC contexts (found {contexts})"
+            ));
+        }
+    }
+
     let dram_end = dram_base.saturating_add(dram_size);
-    if dram_size == 0 || firmware_addr < dram_base || firmware_addr >= dram_end {
-        return Some(format!(
-            "child firmware address 0x{firmware_addr:x} is outside child DRAM 0x{dram_base:x}..0x{dram_end:x}"
+    if dram_size == 0 {
+        return Some("active child DRAM size must be positive".to_string());
+    }
+    let mut assets = vec![("firmware", boot.firmware_addr.unwrap_or(dram_base))];
+    if boot.kernel.is_some() {
+        assets.push((
+            "kernel",
+            boot.kernel_addr
+                .unwrap_or(dram_base.saturating_add(DEFAULT_KERNEL_OFFSET)),
         ));
+        assets.push((
+            "dtb",
+            boot.dtb_addr
+                .unwrap_or(dram_base.saturating_add(DEFAULT_DTB_OFFSET)),
+        ));
+    }
+    if boot.initrd.is_some() {
+        assets.push((
+            "initrd",
+            boot.initrd_addr
+                .unwrap_or(dram_base.saturating_add(DEFAULT_INITRD_OFFSET)),
+        ));
+    }
+    for (kind, addr) in assets {
+        if addr < dram_base || addr >= dram_end {
+            return Some(format!(
+                "child {kind} address 0x{addr:x} is outside child DRAM 0x{dram_base:x}..0x{dram_end:x}"
+            ));
+        }
     }
     None
 }

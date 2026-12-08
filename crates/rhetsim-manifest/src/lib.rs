@@ -15,7 +15,7 @@ pub mod validator;
 pub mod view;
 
 pub use boot_plan::{
-    plan_boot_assets, BootAssetPlan, BootDescSource, BootDomainRole, DomainBootAsset,
+    domain_dram, plan_boot_assets, BootAssetPlan, BootDescSource, BootDomainRole, DomainBootAsset,
     DomainBootPlan, DEFAULT_DRAM_BASE, DEFAULT_DRAM_SIZE, DEFAULT_DTB_OFFSET,
     DEFAULT_FIRMWARE_OFFSET, DEFAULT_INITRD_OFFSET, DEFAULT_KERNEL_OFFSET,
 };

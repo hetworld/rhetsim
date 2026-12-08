@@ -6,7 +6,7 @@
 //! rule that cross-domain references must go through a Boundary.
 
 use crate::expanded::{DomainPlan, ExpandedManifest, ExpandedUnit};
-use crate::manifest::{BootDesc, BusDesc};
+use crate::manifest::{BootDesc, BusDesc, Manifest};
 use rhetsim_component::registry::DomainPath;
 use rhetsim_core::error::{OmniError, OmniResult};
 
@@ -65,6 +65,23 @@ impl<'a> DomainView<'a> {
     /// Domain path.
     pub fn path(&self) -> &DomainPath {
         &self.plan.path
+    }
+
+    /// Project this domain into the flat manifest used by legacy builders
+    /// such as `DtbBuilder`. The projection never falls back to a sibling or
+    /// parent domain.
+    pub fn to_manifest(&self) -> Manifest {
+        Manifest {
+            name: self.name().to_string(),
+            templates: Vec::new(),
+            units: self
+                .units()
+                .iter()
+                .map(ExpandedUnit::to_unit_desc)
+                .collect(),
+            buses: self.buses().to_vec(),
+            boot: self.boot().cloned().unwrap_or_default(),
+        }
     }
 
     /// Units declared in this domain, in declaration order.

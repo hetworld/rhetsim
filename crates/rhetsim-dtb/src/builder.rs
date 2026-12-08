@@ -61,6 +61,8 @@ pub struct DtbOptions {
     pub timebase_frequency: u32,
     pub uart_clock_frequency: u32,
     pub uart_irq: u32,
+    /// Emit the SiFive test/poweroff/reboot syscon nodes (root platforms).
+    pub include_test: bool,
     /// Placement hint for the caller; not encoded in the DTB.
     pub dtb_addr: Option<u64>,
 }
@@ -75,6 +77,7 @@ impl Default for DtbOptions {
             timebase_frequency: 10_000_000,
             uart_clock_frequency: 3_686_400,
             uart_irq: 10,
+            include_test: true,
             dtb_addr: None,
         }
     }
@@ -300,32 +303,34 @@ impl<'a> DtbBuilder<'a> {
 
         root.add_child(soc);
 
-        let test_phandle = alloc_phandle()?;
-        let mut test = Node::new(format!("test@{SIFIVE_TEST_BASE:x}"));
-        test.set_property(Property::strings(
-            "compatible",
-            &["sifive,test1", "sifive,test0", "syscon"],
-        ));
-        test.set_property(Property::cells(
-            "reg",
-            &reg_cells(SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE),
-        ));
-        test.set_property(Property::cells("phandle", &[test_phandle]));
-        root.add_child(test);
+        if self.options.include_test {
+            let test_phandle = alloc_phandle()?;
+            let mut test = Node::new(format!("test@{SIFIVE_TEST_BASE:x}"));
+            test.set_property(Property::strings(
+                "compatible",
+                &["sifive,test1", "sifive,test0", "syscon"],
+            ));
+            test.set_property(Property::cells(
+                "reg",
+                &reg_cells(SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE),
+            ));
+            test.set_property(Property::cells("phandle", &[test_phandle]));
+            root.add_child(test);
 
-        let mut poweroff = Node::new("poweroff");
-        poweroff.set_property(Property::string("compatible", "syscon-poweroff"));
-        poweroff.set_property(Property::cells("regmap", &[test_phandle]));
-        poweroff.set_property(Property::cells("offset", &[0]));
-        poweroff.set_property(Property::cells("value", &[SIFIVE_TEST_POWEROFF]));
-        root.add_child(poweroff);
+            let mut poweroff = Node::new("poweroff");
+            poweroff.set_property(Property::string("compatible", "syscon-poweroff"));
+            poweroff.set_property(Property::cells("regmap", &[test_phandle]));
+            poweroff.set_property(Property::cells("offset", &[0]));
+            poweroff.set_property(Property::cells("value", &[SIFIVE_TEST_POWEROFF]));
+            root.add_child(poweroff);
 
-        let mut reboot = Node::new("reboot");
-        reboot.set_property(Property::string("compatible", "syscon-reboot"));
-        reboot.set_property(Property::cells("regmap", &[test_phandle]));
-        reboot.set_property(Property::cells("offset", &[0]));
-        reboot.set_property(Property::cells("value", &[SIFIVE_TEST_REBOOT]));
-        root.add_child(reboot);
+            let mut reboot = Node::new("reboot");
+            reboot.set_property(Property::string("compatible", "syscon-reboot"));
+            reboot.set_property(Property::cells("regmap", &[test_phandle]));
+            reboot.set_property(Property::cells("offset", &[0]));
+            reboot.set_property(Property::cells("value", &[SIFIVE_TEST_REBOOT]));
+            root.add_child(reboot);
+        }
 
         Ok(Fdt { root })
     }
@@ -600,6 +605,33 @@ mod tests {
         let serial = fdt.find("/soc/serial@10000000").expect("serial");
         let plic_phandle = plic.cells("phandle").expect("plic phandle")[0];
         assert_eq!(serial.cells("interrupt-parent"), Some(vec![plic_phandle]));
+    }
+
+    #[test]
+    fn include_test_false_omits_syscon_nodes() {
+        let manifest =
+            load_from_file(&reference("embedded/riscv-virt/machine.toml")).expect("load manifest");
+        let default = DtbBuilder::new(&manifest, &RiscvProfileSource)
+            .expect("builder")
+            .build()
+            .expect("default DTB");
+        let default = Fdt::parse(&default).expect("parse default");
+        assert!(default.find("/test@100000").is_some());
+
+        let options = DtbOptions {
+            include_test: false,
+            ..DtbOptions::default()
+        };
+        let bytes = DtbBuilder::new(&manifest, &RiscvProfileSource)
+            .expect("builder")
+            .options(options)
+            .build()
+            .expect("child DTB");
+        let fdt = Fdt::parse(&bytes).expect("parse child DTB");
+        assert!(fdt.find("/cpus/cpu@0").is_some());
+        assert!(fdt.find("/test@100000").is_none());
+        assert!(fdt.find("/poweroff").is_none());
+        assert!(fdt.find("/reboot").is_none());
     }
 
     #[test]

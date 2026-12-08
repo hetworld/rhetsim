@@ -237,7 +237,7 @@ firmware_addr = 0x90000000
 }
 
 #[test]
-fn active_child_supports_firmware_only() {
+fn active_child_accepts_kernel_and_initrd() {
     let expanded = load(
         "",
         &active_child(
@@ -246,6 +246,86 @@ fn active_child_supports_firmware_only() {
 [domains.boot]
 firmware = "dpu.bin"
 kernel = "Image"
+initrd = "initramfs.cpio"
+append = "console=ttyS0"
+firmware_addr = 0x90000000
+kernel_addr = 0x90080000
+dtb_addr = 0x900C0000
+initrd_addr = 0x900E0000
+"#,
+            CHILD_UNITS,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(child.runnable, "{:?}", child.reason);
+    assert!(child.dtb_generated);
+    assert!(child.asset(BootAssetKind::Kernel).is_some());
+    assert!(child.asset(BootAssetKind::Initrd).is_some());
+    let dtb = child.asset(BootAssetKind::Dtb).expect("dtb placement");
+    assert!(dtb.declared_path.is_none());
+    assert_eq!(dtb.addr, Some(0x900C_0000));
+}
+
+#[test]
+fn active_child_accepts_explicit_dtb() {
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+firmware = "dpu.bin"
+kernel = "Image"
+dtb = "child.dtb"
+firmware_addr = 0x90000000
+kernel_addr = 0x90080000
+dtb_addr = 0x900C0000
+"#,
+            CHILD_UNITS,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(child.runnable, "{:?}", child.reason);
+    assert!(!child.dtb_generated);
+    assert!(child.asset(BootAssetKind::Dtb).is_some());
+}
+
+#[test]
+fn active_child_kernel_requires_firmware() {
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+kernel = "Image"
+kernel_addr = 0x90080000
+"#,
+            CHILD_UNITS,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(!child.runnable);
+    assert!(child
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("firmware path"));
+}
+
+#[test]
+fn active_child_initrd_requires_kernel() {
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+firmware = "dpu.bin"
+initrd = "initramfs.cpio"
 firmware_addr = 0x90000000
 "#,
             CHILD_UNITS,
@@ -258,7 +338,33 @@ firmware_addr = 0x90000000
         .reason
         .as_deref()
         .unwrap_or("")
-        .contains("firmware only"));
+        .contains("initrd requires a kernel"));
+}
+
+#[test]
+fn active_child_asset_outside_dram_is_rejected() {
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+firmware = "dpu.bin"
+kernel = "Image"
+firmware_addr = 0x90000000
+kernel_addr = 0x91000000
+"#,
+            CHILD_UNITS,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(!child.runnable);
+    assert!(child
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("outside child DRAM"));
 }
 
 #[test]

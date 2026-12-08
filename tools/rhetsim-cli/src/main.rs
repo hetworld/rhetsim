@@ -5039,6 +5039,9 @@ fn print_boot_plan(plan: &rhetsim_manifest::BootAssetPlan, name: &str) {
                 ),
             }
         }
+        if domain.dtb_generated {
+            println!("    dtb  generated from the domain view");
+        }
     }
     for warning in &plan.warnings {
         println!("  warning: {warning}");

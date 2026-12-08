@@ -141,6 +141,23 @@ fn root_view_scopes_units_and_buses_to_root() {
 }
 
 #[test]
+fn to_manifest_projects_the_selected_domain() {
+    let manifest = expanded(vec![domain(
+        "root",
+        None,
+        vec![unit("uart0", "rhetsim-io-uart", serde_json::Value::Null)],
+        vec![mem_bus("bus0", "uart0", 0x1000, None)],
+    )]);
+    let view = DomainView::root(&manifest).expect("root view");
+    let flat = view.to_manifest();
+    assert_eq!(flat.name, "view-test");
+    assert_eq!(flat.units.len(), 1);
+    assert_eq!(flat.units[0].id, "uart0");
+    assert_eq!(flat.buses.len(), 1);
+    assert!(flat.boot.firmware.is_none());
+}
+
+#[test]
 fn bus_lookups_keep_first_match_semantics() {
     let manifest = expanded(vec![domain(
         "root",
