@@ -16,7 +16,6 @@ use rhetsim_component::registry::DomainPath;
 use rhetsim_component::ScopeId;
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
-use rhetsim_core::host::ConsoleIo;
 use rhetsim_core::irq::IrqSink;
 use rhetsim_core::mem::{MemAttrs, MemTarget};
 use rhetsim_core::mem_handle::UnitMemTarget;
@@ -28,7 +27,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// One bare-metal active child machine.
-#[allow(dead_code)] // Wired into the Linux boot loop by F1.9.2b.
 pub(crate) struct ChildMachine {
     /// Child domain path.
     pub(crate) path: DomainPath,
@@ -38,12 +36,8 @@ pub(crate) struct ChildMachine {
     pub(crate) cpus: Vec<RiscvCpu>,
     /// Child CLINT.
     pub(crate) clint: Arc<Clint>,
-    /// Child PLIC.
-    pub(crate) plic: Arc<Plic>,
     /// Child console UART.
     pub(crate) uart: BootUart,
-    /// Child memory bus.
-    pub(crate) bus: Arc<MemBus>,
     /// Retired instructions since this machine was built.
     pub(crate) steps: u64,
     dram_base: u64,
@@ -51,7 +45,6 @@ pub(crate) struct ChildMachine {
     halted_logged: bool,
 }
 
-#[allow(dead_code)] // Wired into the Linux boot loop by F1.9.2b.
 impl ChildMachine {
     /// Build the fixed child machine: CPU, DRAM, CLINT, PLIC, UART and the
     /// domain's child-side boundary views.
@@ -294,9 +287,7 @@ impl ChildMachine {
             scope,
             cpus: vec![cpu],
             clint,
-            plic,
             uart,
-            bus,
             steps: 0,
             dram_base,
             dram_size,
@@ -405,6 +396,13 @@ impl ChildMachine {
         self.uart.console.take_output()
     }
 
+    /// Whether every child hart is halted or parked in WFI.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.cpus
+            .iter()
+            .all(|cpu| cpu.is_halted() || cpu.is_waiting_for_interrupt())
+    }
+
     /// Whether every child hart is halted.
     pub(crate) fn all_halted(&self) -> bool {
         self.cpus.iter().all(RiscvCpu::is_halted)
@@ -421,11 +419,6 @@ impl ChildMachine {
                 self.steps
             );
         }
-    }
-
-    /// Console handle for interactive mirroring.
-    pub(crate) fn console(&self) -> Arc<dyn ConsoleIo> {
-        Arc::clone(&self.uart.console)
     }
 }
 
@@ -535,9 +528,6 @@ targets = [
         assert!(machine.all_halted());
         machine.log_halt_if_needed();
         assert_eq!(machine.drain_uart(), b"Hello from RhetSim!\n");
-        let _ = machine.console();
-        let _ = &machine.bus;
-        let _ = &machine.plic;
 
         machine.tick(10);
         machine.wake_idle_harts(10);

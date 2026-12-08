@@ -191,6 +191,12 @@ help = "Write a second UART's output to a file (batch mode)"
 help_section = "Manifest options"
 
 [[option]]
+name = "--child-uart-log"
+arg = "<dir>"
+help = "Write each active child domain's UART output to <dir>/<domain>.log"
+help_section = "Manifest options"
+
+[[option]]
 name = "--k230-media-frames"
 arg = "<N>"
 help = "Stop after N synthetic media frames (ISP/VSE)"

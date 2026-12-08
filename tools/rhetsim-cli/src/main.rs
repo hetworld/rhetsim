@@ -1757,6 +1757,16 @@ pub(crate) struct BootPlan<'a> {
     pub(crate) boot_assets: rhetsim_manifest::BootAssetPlan,
 }
 
+/// An active child domain prepared once before the reboot loop.
+struct ActiveChildSpec<'a> {
+    path: rhetsim_component::DomainPath,
+    view: DomainView<'a>,
+    boot: rhetsim_manifest::BootDesc,
+    scope: ScopeId,
+    firmware: Vec<u8>,
+    views: Vec<BootBoundaryViewHandle>,
+}
+
 /// Root- or child-side boundary view prepared for a boot machine.
 pub(crate) struct BootBoundaryViewHandle {
     pub(crate) boundary_id: String,
@@ -1859,6 +1869,28 @@ fn arm_boot_boundaries(boundaries: &mut [Box<dyn Boundary>]) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// Start an active child scope on first boot, restart it on reboot.
+fn boot_child_scope(
+    scope: &mut rhetsim_component::ExecutionScope,
+    rebooting: bool,
+) -> Result<(), String> {
+    if !rebooting {
+        return scope.start().map_err(|error| error.to_string());
+    }
+    if scope.state() != rhetsim_component::ExecutionScopeState::Stopped {
+        scope.stop().map_err(|error| error.to_string())?;
+    }
+    scope.restart().map_err(|error| error.to_string())
+}
+
+/// Whether the child's dedicated scope is currently executing.
+fn child_scope_runs(scopes: &[rhetsim_component::ExecutionScope], id: ScopeId) -> bool {
+    scopes
+        .iter()
+        .find(|scope| scope.id() == id)
+        .is_some_and(|scope| scope.is_running())
 }
 
 /// Validate an expanded document for multi-domain boot and realize passive
@@ -2003,15 +2035,10 @@ pub(crate) fn boot_riscv_linux(
     let root_views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
     let mut boundaries = std::mem::take(&mut plan.children.boundaries);
     let power = std::mem::take(&mut plan.children.power);
+    let mut child_scopes = std::mem::take(&mut plan.children.scopes);
+    let mut boot_domains = std::mem::take(&mut plan.children.boot_domains);
 
     let view = &plan.root;
-    if !plan.children.boot_domains.is_empty() {
-        error!(
-            target: "boot",
-            "active child domain execution is not implemented until F1.9.2"
-        );
-        std::process::exit(1);
-    }
     info!(
         target: "boot",
         "boot asset plan: {} domain(s)",
@@ -2045,18 +2072,42 @@ pub(crate) fn boot_riscv_linux(
         power.grants().len(),
         always_on
     );
-    if !plan.child_views.is_empty() {
+    let passive_children: Vec<_> = plan
+        .child_views
+        .iter()
+        .filter(|child| {
+            !boot_domains
+                .iter()
+                .any(|booted| &booted.path == child.path())
+        })
+        .collect();
+    if !passive_children.is_empty() {
         info!(
             target: "boot",
             "passive child domains: {} (realized, not executed)",
-            plan.child_views.len()
+            passive_children.len()
         );
-        for child in &plan.child_views {
+        for child in passive_children {
             info!(
                 target: "boot",
                 "  {}  units={}  boot=passive",
                 child.path().as_str(),
                 child.units().len()
+            );
+        }
+    }
+    if !boot_domains.is_empty() {
+        info!(
+            target: "boot",
+            "active child domains: {} (executed in dedicated scopes)",
+            boot_domains.len()
+        );
+        for child in &boot_domains {
+            info!(
+                target: "boot",
+                "  {}  scope={}",
+                child.path.as_str(),
+                child.execution.scope.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string())
             );
         }
     }
@@ -2096,6 +2147,119 @@ pub(crate) fn boot_riscv_linux(
         .map(u64::from)
         .unwrap_or(TIMEBASE_HZ);
     let initrd_data = initrd_path.as_deref().map(|p| read_required(p, "initrd"));
+
+    // F1.9.2: active child domains boot bare-metal firmware alongside the
+    // root Linux boot. Assets are read once, before the reboot loop.
+    let child_uart_log_dir = parsed.str("--child-uart-log").map(std::path::PathBuf::from);
+    if let Some(dir) = &child_uart_log_dir {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            error!(
+                target: "boot",
+                "cannot create --child-uart-log dir '{}': {error}",
+                dir.display()
+            );
+            std::process::exit(1);
+        }
+    }
+    let mut active_children = Vec::with_capacity(boot_domains.len());
+    let mut child_logs: Vec<Option<std::fs::File>> = Vec::with_capacity(boot_domains.len());
+    for domain in &mut boot_domains {
+        let child_view = match plan
+            .child_views
+            .iter()
+            .find(|child| child.path() == &domain.path)
+        {
+            Some(child) => child.clone(),
+            None => {
+                error!(
+                    target: "boot",
+                    "active child '{}' has no domain view",
+                    domain.path.as_str()
+                );
+                std::process::exit(1);
+            }
+        };
+        let boot = match child_view.boot() {
+            Some(boot) => boot.clone(),
+            None => {
+                error!(
+                    target: "boot",
+                    "active child '{}' has no boot description",
+                    domain.path.as_str()
+                );
+                std::process::exit(1);
+            }
+        };
+        let firmware_path = plan
+            .boot_assets
+            .domain(&domain.path)
+            .and_then(|plan| plan.asset(rhetsim_manifest::BootAssetKind::Firmware))
+            .and_then(|asset| asset.resolved_path.clone());
+        let Some(firmware_path) = firmware_path else {
+            error!(
+                target: "boot",
+                "active child '{}' has no resolved firmware path",
+                domain.path.as_str()
+            );
+            std::process::exit(1);
+        };
+        let firmware = match std::fs::read(&firmware_path) {
+            Ok(data) => data,
+            Err(error) => {
+                error!(
+                    target: "boot",
+                    "Failed to read child firmware '{}': {error}",
+                    firmware_path.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        let scope = match domain.execution.scope {
+            Some(scope) => scope,
+            None => {
+                error!(
+                    target: "boot",
+                    "active child '{}' has no execution scope",
+                    domain.path.as_str()
+                );
+                std::process::exit(1);
+            }
+        };
+        let views = prepare_boundary_views(std::mem::take(&mut domain.boundary_views));
+        if let Some(dir) = &child_uart_log_dir {
+            let name = domain.path.as_str().replace('.', "_");
+            let path = dir.join(format!("{name}.log"));
+            match std::fs::File::create(&path) {
+                Ok(file) => {
+                    child_logs.push(Some(file));
+                    info!(
+                        target: "boot",
+                        "child {} UART log: {}",
+                        domain.path.as_str(),
+                        path.display()
+                    );
+                }
+                Err(error) => {
+                    error!(
+                        target: "boot",
+                        "cannot create child UART log '{}': {error}",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            child_logs.push(None);
+        }
+        active_children.push(ActiveChildSpec {
+            path: domain.path.clone(),
+            view: child_view,
+            boot,
+            scope,
+            firmware,
+            views,
+        });
+    }
     let memory_size = memory_override_size(parsed);
     // Quick mode materializes `--virtio-blk` into manifest units; prefer the
     // manifest so a quick-mode boot does not attach every disk twice.
@@ -2423,6 +2587,7 @@ pub(crate) fn boot_riscv_linux(
         || parsed.flag("--no-jit");
     let mttcg_active = mttcg.enabled
         && num_harts > 1
+        && active_children.is_empty()
         && parsed.str("--aux-uart-log").is_none()
         && parsed.str("--uart-input").is_none()
         && parsed.str("--aux-uart-input").is_none()
@@ -2430,6 +2595,12 @@ pub(crate) fn boot_riscv_linux(
         && parsed.str_all("--aux-uart-input-at").is_empty()
         && !diag.trace_enabled(TraceCategory::Exec)
         && !diag.trace_enabled(TraceCategory::Cpu);
+    if mttcg.enabled && !active_children.is_empty() {
+        warn!(
+            target: "boot",
+            "active child domains force the sequential boot loop; MTTCG disabled"
+        );
+    }
     if mttcg.enabled && !mttcg_active {
         warn!(
             target: "boot",
@@ -2647,6 +2818,36 @@ pub(crate) fn boot_riscv_linux(
         if let Err(error) = reset_boot_boundaries(&mut boundaries) {
             error!(target: "boot", "{error}");
             std::process::exit(1);
+        }
+        for child in &active_children {
+            let Some(scope) = child_scopes
+                .iter_mut()
+                .find(|scope| scope.id() == child.scope)
+            else {
+                error!(
+                    target: "boot",
+                    "active child '{}' scope {} is missing",
+                    child.path.as_str(),
+                    child.scope
+                );
+                std::process::exit(1);
+            };
+            if let Err(error) = boot_child_scope(scope, reboots > 0) {
+                error!(
+                    target: "boot",
+                    "active child '{}' scope {}: {error}",
+                    child.path.as_str(),
+                    child.scope
+                );
+                std::process::exit(1);
+            }
+            info!(
+                target: "boot",
+                "active child '{}' scope {} state={}",
+                child.path.as_str(),
+                child.scope,
+                scope.state().name()
+            );
         }
         let boot_stop = Arc::new(AtomicBool::new(false));
         if interactive {
@@ -3364,6 +3565,41 @@ pub(crate) fn boot_riscv_linux(
             error!(target: "boot", "{error}");
             std::process::exit(1);
         }
+        let mut child_machines = Vec::with_capacity(active_children.len());
+        for child in &active_children {
+            let mut machine = match child_boot::ChildMachine::build(
+                &child.view,
+                &child.boot,
+                &child.views,
+                child.scope,
+                manifest_dir,
+                !jit_disabled,
+            ) {
+                Ok(machine) => machine,
+                Err(error) => {
+                    error!(
+                        target: "boot",
+                        "cannot build active child '{}': {error}",
+                        child.path.as_str()
+                    );
+                    std::process::exit(1);
+                }
+            };
+            match machine.load_firmware(&child.firmware, child.boot.firmware_addr) {
+                Ok(entry) => info!(
+                    target: "boot",
+                    "active child '{}' entry 0x{:08X} in scope {}",
+                    child.path.as_str(),
+                    entry,
+                    child.scope
+                ),
+                Err(error) => {
+                    error!(target: "boot", "{error}");
+                    std::process::exit(1);
+                }
+            }
+            child_machines.push(machine);
+        }
         let bus = Arc::new(bus);
         if let Some(npu) = &npu_unit {
             if let Err(err) = realize_boot_unit(
@@ -3737,19 +3973,36 @@ pub(crate) fn boot_riscv_linux(
                 // Parked harts must not execute the guest idle loop. When every
                 // non-halted hart is parked, advance virtual time to the next timer
                 // deadline (paced to real time interactively) or wait for input.
-                let all_idle = cpus
+                let root_idle = cpus
                     .iter()
                     .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
+                let child_idle = child_machines.iter().all(|machine| {
+                    !child_scope_runs(&child_scopes, machine.scope) || machine.is_idle()
+                });
+                let all_idle = root_idle && child_idle;
                 let mut tick_time = true;
                 if all_idle {
                     let mtime_before = clint.mtime();
-                    let outcome = idle_wait(
-                        &clint,
-                        &mut cpus,
-                        interactive,
-                        next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref()),
-                    );
+                    let mut idle_deadline =
+                        next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref());
+                    for machine in &child_machines {
+                        if !child_scope_runs(&child_scopes, machine.scope) {
+                            continue;
+                        }
+                        if let Some(delta) = machine.next_timer_delta() {
+                            let deadline = mtime_before.saturating_add(delta);
+                            idle_deadline = Some(
+                                idle_deadline.map_or(deadline, |current| current.min(deadline)),
+                            );
+                        }
+                    }
+                    let outcome = idle_wait(&clint, &mut cpus, interactive, idle_deadline);
                     let mtime_after = clint.mtime();
+                    let idle_delta = mtime_after - mtime_before;
+                    for machine in &mut child_machines {
+                        machine.tick(idle_delta);
+                        machine.wake_idle_harts(idle_delta);
+                    }
                     if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), mtime_after) {
                         for cpu in cpus.iter_mut() {
                             if !cpu.is_halted() {
@@ -3822,6 +4075,10 @@ pub(crate) fn boot_riscv_linux(
                             cpu.wake_from_wfi();
                         }
                     }
+                    for machine in &mut child_machines {
+                        machine.tick(step);
+                        machine.wake_idle_harts(step);
+                    }
                 }
 
                 let mut iter_steps = 0u64;
@@ -3830,6 +4087,19 @@ pub(crate) fn boot_riscv_linux(
                         continue;
                     }
                     iter_steps += cpu.exec(step).unwrap();
+                }
+                for machine in &mut child_machines {
+                    if !child_scope_runs(&child_scopes, machine.scope) {
+                        continue;
+                    }
+                    match machine.exec(step) {
+                        Ok(retired) => iter_steps += retired,
+                        Err(error) => {
+                            error!(target: "boot", "{error}");
+                            std::process::exit(1);
+                        }
+                    }
+                    machine.log_halt_if_needed();
                 }
                 boot_steps += iter_steps;
                 idle_rounds = 0;
@@ -3878,6 +4148,22 @@ pub(crate) fn boot_riscv_linux(
                             let excess = aux_tail.len() - 64;
                             aux_tail.drain(..excess);
                         }
+                    }
+                }
+                for (index, machine) in child_machines.iter_mut().enumerate() {
+                    let out = machine.drain_uart();
+                    if out.is_empty() {
+                        continue;
+                    }
+                    if let Some(Some(file)) = child_logs.get_mut(index) {
+                        file.write_all(&out).unwrap_or_else(|error| {
+                            error!(
+                                target: "console",
+                                "Failed to write child UART output: {error}"
+                            );
+                            std::process::exit(1);
+                        });
+                        let _ = file.flush();
                     }
                 }
                 if k230_ai_stop_at_done && !boot_stop.load(Ordering::Relaxed) {
@@ -5910,6 +6196,25 @@ kind = "rhetsim-cpu-riscv"
             error.contains("is Passive but contains executable unit"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn child_scope_starts_then_restarts_across_reboots() {
+        let mut scope = rhetsim_component::ExecutionScope::new(
+            3,
+            ExecutionScopeKind::Deterministic,
+            rhetsim_component::ScopeOrigin::Domain(rhetsim_component::DomainPath::new("dpu0")),
+        );
+        assert!(!child_scope_runs(std::slice::from_ref(&scope), 3));
+        boot_child_scope(&mut scope, false).expect("first start");
+        assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
+
+        boot_child_scope(&mut scope, true).expect("restart from running");
+        assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
+
+        scope.stop().expect("stop");
+        boot_child_scope(&mut scope, true).expect("restart from stopped");
+        assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
     }
 
     #[test]

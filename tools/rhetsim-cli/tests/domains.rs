@@ -516,16 +516,13 @@ fn print_boot_plan_rejects_conflicting_flags() {
 }
 
 #[test]
-fn active_child_boot_reports_f1_9_2_guard_before_assets() {
+fn active_child_boot_reaches_asset_loading() {
     let path = fixture("active-child-boot", ACTIVE_CHILD_BOOT);
     let output = run(&[path.to_str().expect("path"), "--batch"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert!(
-        stderr.contains("active child domain execution is not implemented until F1.9.2"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
+    assert!(!stderr.contains("not implemented until F1.9.2"), "{stderr}");
+    assert!(stderr.contains("Failed to read firmware"), "{stderr}");
 }
 
 #[test]
