@@ -73,6 +73,35 @@ impl ExpandedManifest {
         self.domains.iter().find(|domain| domain.parent.is_none())
     }
 
+    /// Effective root boot description.
+    ///
+    /// A root domain may declare [`DomainDesc::boot`]; otherwise the
+    /// top-level `[boot]` table applies. Non-root domains never inherit it.
+    pub fn root_boot(&self) -> Option<&BootDesc> {
+        let root = self.root()?;
+        if let Some(boot) = &root.boot {
+            return Some(boot);
+        }
+        if self.boot.is_empty() {
+            None
+        } else {
+            Some(&self.boot)
+        }
+    }
+
+    /// Reject two authorities for the root boot assets.
+    pub fn check_boot_selection(&self) -> OmniResult<()> {
+        let Some(root) = self.root() else {
+            return Ok(());
+        };
+        if root.boot.is_some() && !self.boot.is_empty() {
+            return Err(OmniError::InvalidConfig(
+                "root domain declares [domains.boot] while the top-level [boot] table is also non-empty; declare root boot assets in exactly one place".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Look up a declared boundary by id.
     pub fn boundary(&self, id: &str) -> Option<&BoundaryDesc> {
         self.boundaries.iter().find(|boundary| boundary.id == id)
@@ -234,7 +263,7 @@ impl ExpandedManifest {
             templates: Vec::new(),
             units: root.units.iter().map(ExpandedUnit::to_unit_desc).collect(),
             buses: root.buses.clone(),
-            boot: self.boot.clone(),
+            boot: self.root_boot().cloned().unwrap_or_default(),
         })
     }
 }
@@ -267,6 +296,9 @@ pub struct DomainDesc {
     /// Domain must never be powered off by a peer.
     #[serde(default, skip_serializing_if = "is_false")]
     pub always_on: bool,
+    /// Boot assets owned by this domain; non-root domains never inherit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootDesc>,
     /// Expanded units.
     #[serde(default)]
     pub units: Vec<ExpandedUnit>,

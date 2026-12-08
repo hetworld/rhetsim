@@ -14,7 +14,7 @@ use crate::expanded::{
 };
 use crate::expander::Expander;
 use crate::layers::ResolvedLayers;
-use crate::manifest::{BusDesc, Manifest, UnitDesc};
+use crate::manifest::{BootDesc, BusDesc, Manifest, UnitDesc};
 use rhetsim_component::catalog::ComponentCatalog;
 use rhetsim_component::registry::DomainPath;
 use rhetsim_component::{BoundaryCapabilities, ExecutionBinding, PowerAction};
@@ -105,6 +105,21 @@ impl Validator {
                 return Ok(report);
             }
         };
+
+        if let Err(error) = manifest.check_boot_selection() {
+            report.errors.push(error.to_string());
+        }
+        self.check_boot_desc(&manifest.boot, "boot", &mut report, false);
+        for plan in &plans {
+            if let Some(boot) = &plan.domain.boot {
+                self.check_boot_desc(
+                    boot,
+                    &format!("domain '{}' boot", plan.path.as_str()),
+                    &mut report,
+                    true,
+                );
+            }
+        }
 
         let domain_ids: Vec<(DomainPath, HashSet<String>)> = plans
             .iter()
@@ -297,6 +312,50 @@ impl Validator {
         }
 
         Ok(report)
+    }
+
+    /// Validate one boot description without touching the filesystem.
+    fn check_boot_desc(
+        &self,
+        boot: &BootDesc,
+        label: &str,
+        report: &mut ValidationReport,
+        warn_empty: bool,
+    ) {
+        for (field, value) in [
+            ("firmware", &boot.firmware),
+            ("kernel", &boot.kernel),
+            ("initrd", &boot.initrd),
+            ("dtb", &boot.dtb),
+        ] {
+            if value.as_deref().is_some_and(str::is_empty) {
+                report
+                    .errors
+                    .push(format!("{label}: {field} path is empty"));
+            }
+        }
+        if boot.kernel.is_none() {
+            if boot.initrd.is_some() || boot.initrd_addr.is_some() {
+                report
+                    .warnings
+                    .push(format!("{label}: initrd is declared without a kernel"));
+            }
+            if boot.append.is_some() {
+                report
+                    .warnings
+                    .push(format!("{label}: append is declared without a kernel"));
+            }
+        }
+        if !boot.sequence.is_empty() {
+            report.warnings.push(format!(
+                "{label}: sequence is declared but is not interpreted yet"
+            ));
+        }
+        if warn_empty && boot.is_empty() {
+            report
+                .warnings
+                .push(format!("{label}: boot description is empty"));
+        }
     }
 
     /// Validate platform-owned boundaries: two distinct side domains, local

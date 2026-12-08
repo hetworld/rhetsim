@@ -86,6 +86,7 @@ fn domain(
             ExecutionBinding::Passive
         },
         always_on: false,
+        boot: None,
         units,
         buses,
     }

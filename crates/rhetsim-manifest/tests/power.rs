@@ -22,6 +22,7 @@ fn domain(id: &str, parent: Option<&str>, always_on: bool) -> DomainDesc {
         parent: parent.map(str::to_string),
         execution: ExecutionBinding::Inherit,
         always_on,
+        boot: None,
         units: Vec::new(),
         buses: vec![mem_bus(&format!("{id}-bus"))],
     }

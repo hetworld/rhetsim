@@ -50,9 +50,16 @@ impl<'a> DomainView<'a> {
         &self.manifest.name
     }
 
-    /// Boot description.
-    pub fn boot(&self) -> &'a BootDesc {
-        &self.manifest.boot
+    /// Effective boot description for this domain.
+    ///
+    /// Root falls back to the top-level `[boot]` table; child domains only
+    /// see their own `[domains.boot]` declaration.
+    pub fn boot(&self) -> Option<&'a BootDesc> {
+        if self.plan.path.is_root() {
+            self.manifest.root_boot()
+        } else {
+            self.plan.domain.boot.as_ref()
+        }
     }
 
     /// Domain path.

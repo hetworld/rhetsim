@@ -221,7 +221,44 @@ pub struct PowerConnectionDesc {
     pub domain: String,
 }
 
+/// One boot asset a [`BootDesc`] can declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootAssetKind {
+    /// Boot firmware (for example OpenSBI).
+    Firmware,
+    /// Kernel image.
+    Kernel,
+    /// Initial ramdisk.
+    Initrd,
+    /// Device tree blob.
+    Dtb,
+}
+
+impl BootAssetKind {
+    /// Stable manifest/CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Firmware => "firmware",
+            Self::Kernel => "kernel",
+            Self::Initrd => "initrd",
+            Self::Dtb => "dtb",
+        }
+    }
+}
+
+/// Borrowed declaration of one boot asset.
+#[derive(Debug, Clone, Copy)]
+pub struct BootAssetRef<'a> {
+    /// Asset kind.
+    pub kind: BootAssetKind,
+    /// Declared path, if any.
+    pub path: Option<&'a str>,
+    /// Declared load address, if any.
+    pub addr: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct BootDesc {
     #[serde(default)]
     pub firmware: Option<String>,
@@ -243,4 +280,46 @@ pub struct BootDesc {
     pub append: Option<String>,
     #[serde(default)]
     pub sequence: Vec<serde_json::Value>,
+}
+
+impl BootDesc {
+    /// Whether no asset, address, append string or sequence is declared.
+    pub fn is_empty(&self) -> bool {
+        self.firmware.is_none()
+            && self.firmware_addr.is_none()
+            && self.kernel.is_none()
+            && self.kernel_addr.is_none()
+            && self.initrd.is_none()
+            && self.initrd_addr.is_none()
+            && self.dtb.is_none()
+            && self.dtb_addr.is_none()
+            && self.append.is_none()
+            && self.sequence.is_empty()
+    }
+
+    /// Declared assets in firmware/kernel/initrd/dtb order.
+    pub fn assets(&self) -> [BootAssetRef<'_>; 4] {
+        [
+            BootAssetRef {
+                kind: BootAssetKind::Firmware,
+                path: self.firmware.as_deref(),
+                addr: self.firmware_addr,
+            },
+            BootAssetRef {
+                kind: BootAssetKind::Kernel,
+                path: self.kernel.as_deref(),
+                addr: self.kernel_addr,
+            },
+            BootAssetRef {
+                kind: BootAssetKind::Initrd,
+                path: self.initrd.as_deref(),
+                addr: self.initrd_addr,
+            },
+            BootAssetRef {
+                kind: BootAssetKind::Dtb,
+                path: self.dtb.as_deref(),
+                addr: self.dtb_addr,
+            },
+        ]
+    }
 }

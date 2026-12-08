@@ -26,7 +26,8 @@ pub use loader::{
     load_from_str, LoadedDocument, ManifestDocument,
 };
 pub use manifest::{
-    BootDesc, BusDesc, FidelityRequest, IrqConnectionDesc, Manifest, MemTargetDesc, UnitDesc,
+    BootAssetKind, BootAssetRef, BootDesc, BusDesc, FidelityRequest, IrqConnectionDesc, Manifest,
+    MemTargetDesc, UnitDesc,
 };
 pub use realizer::{
     BootBoundaryView, ChildDomains, ComponentDesc, ComponentRegistry, DomainRuntime, MemoryFactory,

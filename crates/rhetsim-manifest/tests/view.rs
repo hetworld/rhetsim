@@ -30,6 +30,7 @@ fn domain(
         parent: parent.map(str::to_string),
         execution: ExecutionBinding::Inherit,
         always_on: false,
+        boot: None,
         units,
         buses,
     }
@@ -97,7 +98,7 @@ fn root_selects_root_plan_from_unordered_tree() {
     assert_eq!(view.name(), "view-test");
     assert_eq!(view.units().len(), 1);
     assert_eq!(view.units()[0].id, "uart0");
-    assert_eq!(view.boot().firmware, None);
+    assert!(view.boot().is_none());
 }
 
 #[test]

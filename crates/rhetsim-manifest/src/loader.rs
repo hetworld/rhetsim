@@ -26,11 +26,11 @@ impl ManifestDocument {
         }
     }
 
-    /// Boot description.
-    pub fn boot(&self) -> &BootDesc {
+    /// Effective boot description.
+    pub fn boot(&self) -> Option<&BootDesc> {
         match self {
-            Self::Author(manifest) => &manifest.boot,
-            Self::Expanded(manifest) => &manifest.boot,
+            Self::Author(manifest) => Some(&manifest.boot),
+            Self::Expanded(manifest) => manifest.root_boot(),
         }
     }
 

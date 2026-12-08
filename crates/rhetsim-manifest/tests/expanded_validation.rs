@@ -65,6 +65,7 @@ fn domain(
         parent: parent.map(str::to_string),
         execution,
         always_on: false,
+        boot: None,
         units,
         buses: Vec::new(),
     }

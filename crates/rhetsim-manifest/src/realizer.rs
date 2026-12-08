@@ -882,7 +882,7 @@ impl Realizer {
             scopes: scope_plan.into_scopes(),
             boundaries: boundary_set.into_boundaries(),
             power,
-            boot: expanded.boot.clone(),
+            boot: expanded.root_boot().cloned().unwrap_or_default(),
             manifest,
             expanded: expanded.clone(),
             fidelity,

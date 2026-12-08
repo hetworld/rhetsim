@@ -549,7 +549,11 @@ fn main() {
 
     let timeline_output = timeline::from_args(&parsed);
 
-    let has_boot = loaded.document.boot().firmware.is_some() || parsed.str("--firmware").is_some();
+    let has_boot = loaded
+        .document
+        .boot()
+        .is_some_and(|boot| boot.firmware.is_some())
+        || parsed.str("--firmware").is_some();
     if has_boot {
         let expanded = match loaded.document.to_expanded() {
             Ok(expanded) => expanded,
@@ -1950,7 +1954,7 @@ pub(crate) fn boot_riscv_linux(
         warn!(target: "boot", "child domain warning: {warning}");
     }
 
-    let boot = view.boot();
+    let boot = view.boot().cloned().unwrap_or_default();
     let mem_dumps = parse_mem_dumps(parsed);
     let mem_bin_dumps = parse_mem_bin_dumps(parsed);
     let mttcg = match mttcg::MttcgConfig::from_args(parsed) {

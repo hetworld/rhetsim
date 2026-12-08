@@ -65,6 +65,7 @@ impl Expander {
                 parent: None,
                 execution: ExecutionBinding::Inherit,
                 always_on: false,
+                boot: None,
                 units,
                 buses,
             }],
