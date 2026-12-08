@@ -304,6 +304,8 @@ pub struct DomainRuntime {
 pub struct ChildDomains {
     /// Non-root domains in canonical plan order (parents before children).
     pub domains: Vec<DomainRuntime>,
+    /// Non-root domains reserved for the boot machine (F1.9).
+    pub boot_domains: Vec<ChildBootDomain>,
     /// Platform-wide scope allocation for the expanded document.
     pub scopes: Vec<ExecutionScope>,
     /// Root-side boundary views awaiting installation in the boot machine.
@@ -318,6 +320,26 @@ pub struct ChildDomains {
     pub requested_fidelity: BTreeMap<String, Option<FidelityRequest>>,
     /// Warnings collected while realizing child domains.
     pub warnings: Vec<String>,
+}
+
+impl ChildDomains {
+    /// Look up an allocated execution scope.
+    pub fn scope(&self, id: ScopeId) -> Option<&ExecutionScope> {
+        self.scopes.iter().find(|scope| scope.id() == id)
+    }
+}
+
+/// One non-root domain whose units are built by the boot machine instead of
+/// the generic Realizer (F1.9 active child).
+pub struct ChildBootDomain {
+    /// Domain path.
+    pub path: DomainPath,
+    /// Parent domain path.
+    pub parent: Option<DomainPath>,
+    /// Resolved execution binding, scope and mode.
+    pub execution: ResolvedExecution,
+    /// Child-side boundary views; the boot machine owns the units.
+    pub boundary_views: Vec<BootBoundaryView>,
 }
 
 /// Root-side boundary view returned to the boot machine.
@@ -1263,13 +1285,37 @@ impl Realizer {
         expanded: &ExpandedManifest,
         manifest_dir: &Path,
     ) -> OmniResult<ChildDomains> {
+        self.realize_child_domains_for_boot(expanded, manifest_dir, &[])
+    }
+
+    /// Realize child domains while reserving `booted` domains for the boot
+    /// machine (F1.9).
+    ///
+    /// Booted domains are validated but not built. Their child-side boundary
+    /// views are taken out of the boundary set and returned in
+    /// [`ChildDomains::boot_domains`], so the boot machine can install them
+    /// without realizing the domain twice.
+    pub fn realize_child_domains_for_boot(
+        &self,
+        expanded: &ExpandedManifest,
+        manifest_dir: &Path,
+        booted: &[DomainPath],
+    ) -> OmniResult<ChildDomains> {
         self.check_expanded_with_catalog(expanded)?;
         let scope_plan = plan_scopes(expanded, &self.catalog)?;
         let plans = expanded.domain_plan()?;
+        for path in booted {
+            if path.is_root() || !plans.iter().any(|plan| &plan.path == path) {
+                return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
+                    "booted child domain '{}' is not a non-root domain",
+                    path.as_str()
+                )));
+            }
+        }
         let mut boundary_set = BoundarySet::build(expanded, &plans)?;
-        let children: Vec<DomainPlan<'_>> = plans
+        let realized: Vec<DomainPlan<'_>> = plans
             .iter()
-            .filter(|plan| !plan.path.is_root())
+            .filter(|plan| !plan.path.is_root() && !booted.contains(&plan.path))
             .cloned()
             .collect();
 
@@ -1277,7 +1323,7 @@ impl Realizer {
         let mut requested_fidelity = BTreeMap::new();
         let mut warnings = scope_plan.warnings().to_vec();
         let domains = self.realize_plans(
-            &children,
+            &realized,
             manifest_dir,
             &mut fidelity,
             &mut requested_fidelity,
@@ -1285,6 +1331,29 @@ impl Realizer {
             &scope_plan,
             &mut boundary_set,
         )?;
+
+        let mut boot_domains = Vec::new();
+        for plan in plans.iter().filter(|plan| booted.contains(&plan.path)) {
+            let boundary_views = boundary_set
+                .take_bindings(&plan.path)
+                .into_iter()
+                .map(BootBoundaryView::from_binding)
+                .collect();
+            let scope = scope_plan.domain_scope(&plan.path);
+            boot_domains.push(ChildBootDomain {
+                path: plan.path.clone(),
+                parent: plan.parent.clone(),
+                execution: ResolvedExecution {
+                    binding: plan.execution,
+                    scope,
+                    mode: scope
+                        .and_then(|id| scope_plan.scope(id))
+                        .map(|scope| scope.mode()),
+                },
+                boundary_views,
+            });
+        }
+
         let root_views = boundary_set
             .take_bindings(&DomainPath::root())
             .into_iter()
@@ -1295,6 +1364,7 @@ impl Realizer {
 
         Ok(ChildDomains {
             domains,
+            boot_domains,
             scopes: scope_plan.into_scopes(),
             root_views,
             boundaries,

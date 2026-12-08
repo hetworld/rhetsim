@@ -183,6 +183,94 @@ id = "cpu0"
 kind = "rhetsim-cpu-riscv"
 "#;
 
+const ACTIVE_CHILD_BOOT: &str = r#"
+schema_version = 2
+name = "active-child-boot"
+
+[boot]
+firmware = "missing.bin"
+kernel = "missing.bin"
+dtb = "missing.bin"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+
+[[domains.units]]
+id = "rv-core0"
+kind = "rhetsim-cpu-riscv"
+
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = { local = "deterministic" }
+
+[domains.boot]
+firmware = "child.bin"
+firmware_addr = 0x90000000
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+[domains.units.config]
+base = 0x90000000
+size_mb = 1
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+[domains.units.config]
+base = 0x94000000
+num_harts = 1
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+[domains.units.config]
+base = 0x95000000
+num_sources = 8
+num_contexts = 2
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+[domains.units.config]
+base = 0x96000000
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
+[domains.units.config]
+mem_base = 0x90000000
+
+[[domains.buses]]
+kind = "mem"
+id = "dpu-bus"
+initiators = ["cpu0"]
+targets = [
+  { unit = "dram0", base = 0x90000000, size = 1048576 },
+  { unit = "clint0", base = 0x94000000, size = 65536 },
+  { unit = "plic0", base = 0x95000000, size = 4194304 },
+  { unit = "uart0", base = 0x96000000, size = 4096 },
+]
+
+[[domains.buses]]
+kind = "irq"
+id = "dpu-irq"
+connections = [{ from = "uart0", to = "plic0", irq = 1 }]
+"#;
+
 const BOUNDARY_DOMAINS: &str = r#"
 schema_version = 2
 name = "boundary-domains"
@@ -366,7 +454,7 @@ fn list_domains_prints_v2_tree() {
         stdout.contains("dpu0  parent=root  execution=local(host_driven)"),
         "{stdout}"
     );
-    assert!(stdout.contains("boot=active(F1.4)"), "{stdout}");
+    assert!(stdout.contains("boot=active"), "{stdout}");
     assert!(
         stdout.contains("dpu1  parent=root  execution=passive"),
         "{stdout}"
@@ -387,6 +475,57 @@ fn list_domains_expands_author_machine() {
     assert!(stdout.contains("Domains (1) for 'riscv-virt'"), "{stdout}");
     assert!(stdout.contains("root  parent=-"), "{stdout}");
     assert!(stdout.contains("boot=root"), "{stdout}");
+}
+
+#[test]
+fn print_boot_plan_reports_root_and_active_child() {
+    let path = fixture("active-child-boot", ACTIVE_CHILD_BOOT);
+    let output = run(&[path.to_str().expect("path"), "--print-boot-plan"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("Boot asset plan for 'active-child-boot'"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("root  role=root"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "dpu0  role=active  execution=local(deterministic)  boot=domain  runnable=yes"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("manifest=\"child.bin\""), "{stdout}");
+    assert!(stdout.contains("addr=0x90000000"), "{stdout}");
+}
+
+#[test]
+fn print_boot_plan_rejects_conflicting_flags() {
+    let path = fixture("active-child-boot", ACTIVE_CHILD_BOOT);
+    let output = run(&[
+        path.to_str().expect("path"),
+        "--print-boot-plan",
+        "--list-domains",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot be combined"), "{stderr}");
+}
+
+#[test]
+fn active_child_boot_reports_f1_9_2_guard_before_assets() {
+    let path = fixture("active-child-boot", ACTIVE_CHILD_BOOT);
+    let output = run(&[path.to_str().expect("path"), "--batch"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("active child domain execution is not implemented until F1.9.2"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
 }
 
 #[test]
@@ -428,16 +567,16 @@ fn flatten_single_domain_v2() {
 }
 
 #[test]
-fn active_child_boot_reports_f1_4_before_assets() {
+fn active_child_without_boot_reports_policy_before_assets() {
     let path = fixture("multi-boot", MULTI_BOOT);
     let output = run(&[path.to_str().expect("path"), "--batch"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(
-        stderr.contains("child domain 'dpu0' is not Passive"),
+        stderr.contains("child domain 'dpu0'")
+            && stderr.contains("requires a local execution scope"),
         "{stderr}"
     );
-    assert!(stderr.contains("ExecutionScope (F1.4)"), "{stderr}");
     assert!(!stderr.contains("Failed to read firmware"), "{stderr}");
 }
 

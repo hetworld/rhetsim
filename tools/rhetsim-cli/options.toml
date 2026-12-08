@@ -116,6 +116,11 @@ help = "List domain power metadata (always_on, initial scope) and power grants, 
 help_section = "Manifest options"
 
 [[option]]
+name = "--print-boot-plan"
+help = "Print per-domain boot assets, roles, resolved paths/addresses and runnable state, then exit"
+help_section = "Manifest options"
+
+[[option]]
 name = "--flatten"
 help = "Print the resolved flat manifest (single-domain only) and exit"
 help_section = "Manifest options"

@@ -309,10 +309,11 @@ fn main() {
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
+            || parsed.flag("--print-boot-plan")
         {
             eprintln!(
                 "rhetsim-cli: --list-domains cannot be combined with \
-                 --list-scopes/--list-boundaries/--list-power/--print-expanded/--flatten/--manifest-out"
+                 --list-scopes/--list-boundaries/--list-power/--print-expanded/--print-boot-plan/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -355,10 +356,11 @@ fn main() {
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
+            || parsed.flag("--print-boot-plan")
         {
             eprintln!(
                 "rhetsim-cli: --list-scopes cannot be combined with \
-                 --list-domains/--list-boundaries/--list-power/--print-expanded/--flatten/--manifest-out"
+                 --list-domains/--list-boundaries/--list-power/--print-expanded/--print-boot-plan/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -401,10 +403,11 @@ fn main() {
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
+            || parsed.flag("--print-boot-plan")
         {
             eprintln!(
                 "rhetsim-cli: --list-boundaries cannot be combined with \
-                 --list-domains/--list-scopes/--list-power/--print-expanded/--flatten/--manifest-out"
+                 --list-domains/--list-scopes/--list-power/--print-expanded/--print-boot-plan/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -433,10 +436,11 @@ fn main() {
             || parsed.flag("--flatten")
             || parsed.flag("--manifest-out")
             || parsed.flag("--print-expanded")
+            || parsed.flag("--print-boot-plan")
         {
             eprintln!(
                 "rhetsim-cli: --list-power cannot be combined with \
-                 --list-domains/--list-scopes/--list-boundaries/--print-expanded/--flatten/--manifest-out"
+                 --list-domains/--list-scopes/--list-boundaries/--print-expanded/--print-boot-plan/--flatten/--manifest-out"
             );
             std::process::exit(2);
         }
@@ -469,6 +473,39 @@ fn main() {
             }
         };
         print_power(&expanded, &plans, &scope_plan);
+        return;
+    }
+
+    if parsed.flag("--print-boot-plan") {
+        if parsed.flag("--list-domains")
+            || parsed.flag("--list-scopes")
+            || parsed.flag("--list-boundaries")
+            || parsed.flag("--list-power")
+            || parsed.flag("--flatten")
+            || parsed.flag("--manifest-out")
+            || parsed.flag("--print-expanded")
+        {
+            eprintln!(
+                "rhetsim-cli: --print-boot-plan cannot be combined with \
+                 --list-domains/--list-scopes/--list-boundaries/--list-power/--print-expanded/--flatten/--manifest-out"
+            );
+            std::process::exit(2);
+        }
+        let expanded = match loaded.document.to_expanded() {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                error!(target: "cli", "Error expanding manifest: {error}");
+                std::process::exit(1);
+            }
+        };
+        let plan = match rhetsim_manifest::plan_boot_assets(&expanded, manifest_dir) {
+            Ok(plan) => plan,
+            Err(error) => {
+                error!(target: "cli", "Error planning boot assets: {error}");
+                std::process::exit(1);
+            }
+        };
+        print_boot_plan(&plan, &expanded.name);
         return;
     }
 
@@ -1712,6 +1749,7 @@ pub(crate) struct BootPlan<'a> {
     pub(crate) root: DomainView<'a>,
     pub(crate) child_views: Vec<DomainView<'a>>,
     pub(crate) children: ChildDomains,
+    pub(crate) boot_assets: rhetsim_manifest::BootAssetPlan,
 }
 
 /// Root-side boundary view prepared for the boot machine.
@@ -1856,16 +1894,30 @@ pub(crate) fn boot_plan<'a>(
         return Err("boot requires at least one rhetsim-cpu-riscv unit".to_string());
     }
 
+    let boot_assets = rhetsim_manifest::plan_boot_assets(expanded, manifest_dir)
+        .map_err(|error| format!("invalid boot assets: {error}"))?;
+
     let child_plans: Vec<&rhetsim_manifest::DomainPlan<'_>> =
         plans.iter().filter(|plan| !plan.path.is_root()).collect();
+    let mut booted = Vec::new();
     for plan in &child_plans {
-        if plan.execution != ExecutionBinding::Passive {
-            return Err(format!(
-                "child domain '{}' is not Passive; active child domain boot \
-                 requires ExecutionScope (F1.4)",
+        if plan.execution == ExecutionBinding::Passive {
+            continue;
+        }
+        let child = boot_assets.domain(&plan.path).ok_or_else(|| {
+            format!(
+                "child domain '{}' is missing from the boot asset plan",
                 plan.path.as_str()
+            )
+        })?;
+        if !child.runnable {
+            return Err(format!(
+                "child domain '{}': {}",
+                plan.path.as_str(),
+                child.reason.as_deref().unwrap_or("not bootable")
             ));
         }
+        booted.push(plan.path.clone());
     }
 
     let mut child_views = Vec::with_capacity(child_plans.len());
@@ -1876,20 +1928,58 @@ pub(crate) fn boot_plan<'a>(
         );
     }
 
-    let children = if child_views.is_empty() {
+    let mut children = if child_views.is_empty() {
         ChildDomains::default()
     } else {
         let (catalog, registry) = catalog_and_registry()?;
         let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
         realizer
-            .realize_child_domains(expanded, manifest_dir)
+            .realize_child_domains_for_boot(expanded, manifest_dir, &booted)
             .map_err(|error| error.to_string())?
     };
+
+    for path in &booted {
+        let child = children
+            .boot_domains
+            .iter()
+            .find(|child| &child.path == path)
+            .ok_or_else(|| {
+                format!(
+                    "child domain '{}': boot runtime was not reserved",
+                    path.as_str()
+                )
+            })?;
+        let scope_id = child.execution.scope.ok_or_else(|| {
+            format!(
+                "active child domain '{}' must own a dedicated execution scope; \
+                 use execution = {{ local = \"deterministic\" }}",
+                path.as_str()
+            )
+        })?;
+        let scope = children.scope(scope_id).ok_or_else(|| {
+            format!(
+                "child domain '{}': execution scope {scope_id} is missing",
+                path.as_str()
+            )
+        })?;
+        if scope.domains().len() != 1 || &scope.domains()[0] != path {
+            return Err(format!(
+                "active child domain '{}' must own a dedicated execution scope; \
+                 use execution = {{ local = \"deterministic\" }}",
+                path.as_str()
+            ));
+        }
+    }
+
+    children
+        .warnings
+        .extend(boot_assets.warnings.iter().cloned());
 
     Ok(BootPlan {
         root,
         child_views,
         children,
+        boot_assets,
     })
 }
 
@@ -1907,6 +1997,18 @@ pub(crate) fn boot_riscv_linux(
     let power = std::mem::take(&mut plan.children.power);
 
     let view = &plan.root;
+    if !plan.children.boot_domains.is_empty() {
+        error!(
+            target: "boot",
+            "active child domain execution is not implemented until F1.9.2"
+        );
+        std::process::exit(1);
+    }
+    info!(
+        target: "boot",
+        "boot asset plan: {} domain(s)",
+        plan.boot_assets.domains.len()
+    );
     if !boundaries.is_empty() {
         info!(
             target: "boot",
@@ -4468,7 +4570,7 @@ fn boot_role(plan: &rhetsim_manifest::DomainPlan<'_>) -> &'static str {
     } else if plan.execution == ExecutionBinding::Passive {
         "passive"
     } else {
-        "active(F1.4)"
+        "active"
     }
 }
 
@@ -4641,6 +4743,54 @@ fn print_power(
             grant.side.name(),
             grant.target
         );
+    }
+}
+
+fn print_boot_plan(plan: &rhetsim_manifest::BootAssetPlan, name: &str) {
+    println!("Boot asset plan for '{name}':");
+    for domain in &plan.domains {
+        let source = domain
+            .boot_source
+            .map(|source| source.name())
+            .unwrap_or("-");
+        println!(
+            "  {}  role={}  execution={}  boot={source}  runnable={}",
+            domain.path.as_str(),
+            domain.role.name(),
+            execution_binding_name(domain.execution),
+            if domain.runnable { "yes" } else { "no" }
+        );
+        if let Some(reason) = &domain.reason {
+            println!("    reason: {reason}");
+        }
+        for asset in &domain.assets {
+            match (&asset.declared_path, &asset.resolved_path) {
+                (Some(declared), Some(resolved)) => println!(
+                    "    {}  manifest=\"{declared}\"  path=\"{}\"  addr=0x{:x}",
+                    asset.kind.name(),
+                    resolved.display(),
+                    asset.addr.unwrap_or(0)
+                ),
+                _ => println!(
+                    "    {}  addr=0x{:x} (address-only hint)",
+                    asset.kind.name(),
+                    asset.addr.unwrap_or(0)
+                ),
+            }
+        }
+    }
+    for warning in &plan.warnings {
+        println!("  warning: {warning}");
+    }
+}
+
+fn execution_binding_name(binding: rhetsim_component::ExecutionBinding) -> String {
+    match binding {
+        rhetsim_component::ExecutionBinding::Inherit => "inherit".to_string(),
+        rhetsim_component::ExecutionBinding::Passive => "passive".to_string(),
+        rhetsim_component::ExecutionBinding::Local(kind) => {
+            format!("local({})", kind.name())
+        }
     }
 }
 
@@ -5618,7 +5768,7 @@ execution = "passive"
     }
 
     #[test]
-    fn active_child_is_rejected() {
+    fn active_child_without_boot_is_rejected() {
         let expanded = manifest_of(
             r#"
 [[domains]]
@@ -5629,10 +5779,93 @@ execution = { local = "host_driven" }
         );
         let error = plan_error(&expanded);
         assert!(
-            error.contains("child domain 'dpu0' is not Passive"),
+            error.contains("child domain 'dpu0'") && error.contains("no [domains.boot] firmware"),
             "{error}"
         );
-        assert!(error.contains("ExecutionScope (F1.4)"), "{error}");
+    }
+
+    #[test]
+    fn active_child_with_boot_assets_is_reserved() {
+        let expanded = manifest_of(
+            r#"
+[[domains]]
+id = "dpu0"
+parent = "root"
+execution = { local = "deterministic" }
+
+[domains.boot]
+firmware = "dpu.bin"
+firmware_addr = 0x90000000
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+[domains.units.config]
+base = 0x90000000
+size_mb = 1
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+[domains.units.config]
+base = 0x94000000
+num_harts = 1
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+[domains.units.config]
+base = 0x95000000
+num_sources = 8
+num_contexts = 2
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+[domains.units.config]
+base = 0x96000000
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
+[domains.units.config]
+mem_base = 0x90000000
+
+[[domains.buses]]
+kind = "mem"
+id = "dpu-bus"
+initiators = ["cpu0"]
+targets = [
+  { unit = "dram0", base = 0x90000000, size = 1048576 },
+  { unit = "clint0", base = 0x94000000, size = 65536 },
+  { unit = "plic0", base = 0x95000000, size = 4194304 },
+  { unit = "uart0", base = 0x96000000, size = 4096 },
+]
+
+[[domains.buses]]
+kind = "irq"
+id = "dpu-irq"
+connections = [{ from = "uart0", to = "plic0", irq = 1 }]
+"#,
+        );
+        let plan = boot_plan(&expanded, Path::new("")).expect("active child plan");
+        assert!(plan.children.domains.is_empty());
+        assert_eq!(plan.children.boot_domains.len(), 1);
+        let child = &plan.children.boot_domains[0];
+        assert_eq!(child.path.as_str(), "dpu0");
+        assert!(child.execution.scope.is_some());
+
+        let child_plan = plan
+            .boot_assets
+            .domain(&rhetsim_component::DomainPath::new("dpu0"))
+            .expect("child boot plan");
+        assert!(child_plan.runnable, "{:?}", child_plan.reason);
+        assert_eq!(
+            child_plan
+                .asset(rhetsim_manifest::BootAssetKind::Firmware)
+                .and_then(|asset| asset.addr),
+            Some(0x9000_0000)
+        );
     }
 
     #[test]

@@ -1,11 +1,14 @@
 //! F1.3 — child-domain-only realization for passive multi-domain boot.
 
-use rhetsim_component::{ComponentCatalog, ComponentCategory, ComponentClass, ExecutionBinding};
+use rhetsim_component::registry::DomainPath;
+use rhetsim_component::{
+    ComponentCatalog, ComponentCategory, ComponentClass, ExecutionBinding, ExecutionScopeKind,
+};
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_manifest::{
-    ChildDomains, DomainDesc, ExpandedManifest, ExpandedUnit, FidelityRequest, Realizer,
+    BootDesc, ChildDomains, DomainDesc, ExpandedManifest, ExpandedUnit, FidelityRequest, Realizer,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -136,6 +139,46 @@ fn realize_child_domains_skips_root_and_realizes_children() {
     assert_eq!(children.domains[0].execution.scope, None);
     assert_eq!(children.scopes.len(), 1);
     assert_eq!(children.scopes[0].domains().len(), 1);
+}
+
+#[test]
+fn realize_child_domains_for_boot_reserves_booted_domain() {
+    let counter = Arc::new(AtomicU32::new(0));
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(probe_class("probe", UnitCaps::ADDRESSABLE, counter.clone()))
+        .expect("insert probe");
+    let mut booted = domain(
+        "dpu0",
+        Some("root"),
+        ExecutionBinding::Local(ExecutionScopeKind::Deterministic),
+        vec![unit("probe0", "probe")],
+    );
+    booted.boot = Some(BootDesc {
+        firmware: Some("dpu.bin".to_string()),
+        firmware_addr: Some(0x9000_0000),
+        ..Default::default()
+    });
+    let manifest = expanded(vec![
+        root(Vec::new()),
+        passive("dpu1", "root", vec![unit("probe1", "probe")]),
+        booted,
+    ]);
+
+    let children = realizer(catalog)
+        .realize_child_domains_for_boot(&manifest, Path::new(""), &[DomainPath::new("dpu0")])
+        .expect("filtered child realize");
+
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    assert_eq!(children.domains.len(), 1);
+    assert_eq!(children.domains[0].path.as_str(), "dpu1");
+    assert_eq!(children.boot_domains.len(), 1);
+    let booted = &children.boot_domains[0];
+    assert_eq!(booted.path.as_str(), "dpu0");
+    let scope = children
+        .scope(booted.execution.scope.expect("scope"))
+        .expect("allocated scope");
+    assert_eq!(scope.domains().to_vec(), vec![DomainPath::new("dpu0")]);
 }
 
 #[test]
