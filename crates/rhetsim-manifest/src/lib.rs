@@ -8,6 +8,7 @@ pub mod layers;
 pub mod loader;
 pub mod manifest;
 mod power_plan;
+pub mod power_runtime;
 pub mod realizer;
 pub mod scope_plan;
 pub mod validator;
@@ -35,6 +36,7 @@ pub use manifest::{
     BootAssetKind, BootAssetRef, BootDesc, BusDesc, FidelityRequest, IrqConnectionDesc, Manifest,
     MemTargetDesc, UnitDesc,
 };
+pub use power_runtime::{apply_scope_power, reset_boundaries_touching};
 pub use realizer::{
     BootBoundaryView, ChildBootDomain, ChildDomains, ComponentDesc, ComponentRegistry,
     DomainRuntime, MemoryFactory, Platform, Realizer, RegisteredMemory, RegisteredUnit,

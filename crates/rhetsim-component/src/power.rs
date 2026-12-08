@@ -40,6 +40,18 @@ impl DomainPowerState {
             Self::Error => "error",
         }
     }
+
+    /// Stable 3-bit code used by the guest power-state register.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::On => 1,
+            Self::Suspended => 2,
+            Self::Resetting => 3,
+            Self::Transitioning => 4,
+            Self::Error => 5,
+        }
+    }
 }
 
 /// Power action requested by a boundary or the host platform.
@@ -67,6 +79,29 @@ impl PowerAction {
             Self::Suspend => "suspend",
             Self::Resume => "resume",
             Self::Reset => "reset",
+        }
+    }
+
+    /// Stable 3-bit code used by the guest power-request register.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::On => 0,
+            Self::Off => 1,
+            Self::Suspend => 2,
+            Self::Resume => 3,
+            Self::Reset => 4,
+        }
+    }
+
+    /// Decode a guest power-request action code.
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::On),
+            1 => Some(Self::Off),
+            2 => Some(Self::Suspend),
+            3 => Some(Self::Resume),
+            4 => Some(Self::Reset),
+            _ => None,
         }
     }
 }
@@ -377,5 +412,30 @@ mod tests {
         assert_eq!(DomainPowerState::Resetting.name(), "resetting");
         assert_eq!(DomainPowerState::Transitioning.name(), "transitioning");
         assert_eq!(DomainPowerState::Error.name(), "error");
+    }
+
+    #[test]
+    fn guest_action_and_state_codes_are_stable() {
+        for (action, code) in [
+            (PowerAction::On, 0),
+            (PowerAction::Off, 1),
+            (PowerAction::Suspend, 2),
+            (PowerAction::Resume, 3),
+            (PowerAction::Reset, 4),
+        ] {
+            assert_eq!(action.code(), code);
+            assert_eq!(PowerAction::from_code(code), Some(action));
+        }
+        assert_eq!(PowerAction::from_code(5), None);
+        for (state, code) in [
+            (DomainPowerState::Off, 0),
+            (DomainPowerState::On, 1),
+            (DomainPowerState::Suspended, 2),
+            (DomainPowerState::Resetting, 3),
+            (DomainPowerState::Transitioning, 4),
+            (DomainPowerState::Error, 5),
+        ] {
+            assert_eq!(state.code(), code);
+        }
     }
 }

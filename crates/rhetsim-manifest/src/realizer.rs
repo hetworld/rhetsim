@@ -16,9 +16,9 @@ use crate::scope_plan::{plan_scopes, ScopePlan};
 use crate::validator::Validator;
 use rhetsim_component::class::{ComponentClass, ComponentFactory};
 use rhetsim_component::{
-    Boundary, BoundaryCapabilities, BoundarySideId, BoundaryState, Component, ComponentBuildCtx,
-    ComponentCatalog, DomainPath, DomainPowerState, ExecutionBinding, ExecutionScope, PowerAction,
-    PowerGrant, PowerManager, ResolvedExecution, ScopeId, ScopeOrigin, ScopedUnitRegistry,
+    Boundary, BoundaryCapabilities, BoundarySideId, Component, ComponentBuildCtx, ComponentCatalog,
+    DomainPath, DomainPowerState, ExecutionBinding, ExecutionScope, PowerAction, PowerGrant,
+    PowerManager, ResolvedExecution, ScopeId, ScopeOrigin, ScopedUnitRegistry,
 };
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -637,66 +637,15 @@ impl Platform {
         let transition = self.power.begin(target, action)?;
         let result = (|| {
             if action == PowerAction::Reset {
-                self.reset_boundaries_touching(target)?;
+                crate::power_runtime::reset_boundaries_touching(&mut self.boundaries, target)?;
             }
             for scope in self.scopes_for_domain(target) {
-                self.apply_scope_power(scope, action)?;
+                crate::power_runtime::apply_scope_power(&mut self.scopes, scope, action)?;
             }
             Ok(())
         })();
         self.power.finish(&transition, result.is_ok());
         result
-    }
-
-    fn reset_boundaries_touching(&mut self, target: &DomainPath) -> OmniResult<()> {
-        for boundary in &mut self.boundaries {
-            if !boundary.sides().iter().any(|side| &side.domain == target) {
-                continue;
-            }
-            if boundary.state() == BoundaryState::Armed {
-                boundary.quiesce()?;
-            }
-            boundary.reset()?;
-            boundary.arm()?;
-        }
-        Ok(())
-    }
-
-    fn apply_scope_power(&mut self, id: ScopeId, action: PowerAction) -> OmniResult<()> {
-        let state = self
-            .scope(id)
-            .ok_or_else(|| rhetsim_core::error::OmniError::UnitNotFound(format!("scope {id}")))?
-            .state();
-        match action {
-            PowerAction::Off => {
-                if state != rhetsim_component::ExecutionScopeState::Stopped {
-                    self.stop_scope(id)?;
-                }
-            }
-            PowerAction::On => match state {
-                rhetsim_component::ExecutionScopeState::Stopped => self.restart_scope(id)?,
-                rhetsim_component::ExecutionScopeState::Created => self.start_scope(id)?,
-                rhetsim_component::ExecutionScopeState::Paused => self.resume_scope(id)?,
-                rhetsim_component::ExecutionScopeState::Running => {}
-            },
-            PowerAction::Suspend => {
-                if state == rhetsim_component::ExecutionScopeState::Running {
-                    self.pause_scope(id)?;
-                }
-            }
-            PowerAction::Resume => {
-                if state == rhetsim_component::ExecutionScopeState::Paused {
-                    self.resume_scope(id)?;
-                }
-            }
-            PowerAction::Reset => {
-                if state != rhetsim_component::ExecutionScopeState::Stopped {
-                    self.stop_scope(id)?;
-                }
-                self.restart_scope(id)?;
-            }
-        }
-        Ok(())
     }
 
     /// Root unit registry (compatibility accessor).

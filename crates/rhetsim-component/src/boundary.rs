@@ -7,6 +7,7 @@
 //! synchronous ordering; F1.6 adds power-control requests through the
 //! platform PowerManager.  The DMA capability bit is reserved.
 
+use crate::power::{DomainPowerState, PowerAction};
 use crate::registry::DomainPath;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
@@ -30,10 +31,126 @@ pub const CHANNEL_REG_DOORBELL: u64 = 0x24;
 pub const CHANNEL_REG_IRQ_ACK: u64 = 0x28;
 /// ID/CAPS register (read-only).
 pub const CHANNEL_REG_ID: u64 = 0x2C;
+/// Power request register (write-only, side-local).
+pub const CHANNEL_REG_POWER_REQ: u64 = 0x30;
+/// Power completion status register (read-only, side-local).
+pub const CHANNEL_REG_POWER_STATUS: u64 = 0x34;
+/// Power status acknowledge register (write-only).
+pub const CHANNEL_REG_POWER_ACK: u64 = 0x38;
+/// Peer-domain power state register (read-only).
+pub const CHANNEL_REG_POWER_STATE: u64 = 0x3C;
 /// Status bit: the side has a pending peer doorbell.
 pub const CHANNEL_STATUS_IRQ: u32 = 1 << 0;
 /// Read-only identification value ("CHNL" little-endian).
 pub const CHANNEL_ID: u32 = 0x4348_4E4C;
+
+/// Phase of the side-local guest power-request mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryPowerPhase {
+    /// No request or completion is latched.
+    Idle,
+    /// The request has been queued and not yet serviced.
+    Pending,
+    /// The request completed; the result is latched until ACK.
+    Done,
+}
+
+impl BoundaryPowerPhase {
+    /// Stable 2-bit code used by the guest status register.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Pending => 1,
+            Self::Done => 2,
+        }
+    }
+}
+
+/// Result of a guest power request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryPowerResult {
+    /// The transition completed.
+    Ok,
+    /// The PowerGrant did not authorize the request.
+    Denied,
+    /// A transition is already in progress.
+    Busy,
+    /// The requested transition is invalid from the current state.
+    InvalidState,
+    /// The boot path does not support this target or action.
+    NotSupported,
+    /// The target domain could not be resolved.
+    BadTarget,
+    /// Applying the transition failed.
+    Error,
+}
+
+impl BoundaryPowerResult {
+    /// Stable 3-bit code used by the guest status register.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Denied => 1,
+            Self::Busy => 2,
+            Self::InvalidState => 3,
+            Self::NotSupported => 4,
+            Self::BadTarget => 5,
+            Self::Error => 6,
+        }
+    }
+
+    /// Stable lower-case name used by logs.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Denied => "denied",
+            Self::Busy => "busy",
+            Self::InvalidState => "invalid_state",
+            Self::NotSupported => "not_supported",
+            Self::BadTarget => "bad_target",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// A guest power request drained from a boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundaryPowerRequest {
+    /// Boundary that carries the request.
+    pub boundary: BoundaryId,
+    /// Side that wrote the request.
+    pub side: BoundarySideId,
+    /// Requested action.
+    pub action: PowerAction,
+    /// Guest sequence echoed in the completion.
+    pub sequence: u8,
+}
+
+/// Completion written back into a boundary's side-local status latch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryPowerCompletion {
+    /// Side that issued the request.
+    pub side: BoundarySideId,
+    /// Raw action code, including invalid codes 5..7.
+    pub action_code: u8,
+    /// Guest sequence.
+    pub sequence: u8,
+    /// Completion result.
+    pub result: BoundaryPowerResult,
+}
+
+/// Encode the guest-visible POWER_STATUS word.
+pub fn encode_power_status(
+    phase: BoundaryPowerPhase,
+    result: BoundaryPowerResult,
+    action_code: u8,
+    sequence: u8,
+) -> u32 {
+    (phase.code() as u32)
+        | ((result.code() as u32) << 2)
+        | ((action_code as u32) << 5)
+        | ((sequence as u32) << 8)
+}
 
 /// Platform-unique boundary identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -231,6 +348,33 @@ pub trait Boundary: Send {
     fn quiesce(&mut self) -> OmniResult<()>;
     /// Clear shared state and deassert outstanding IRQ lines.
     fn reset(&mut self) -> OmniResult<()>;
+
+    /// Drain guest power requests; boundary kinds without a power mailbox
+    /// return an empty list.
+    fn take_power_requests(&mut self) -> OmniResult<Vec<BoundaryPowerRequest>> {
+        Ok(Vec::new())
+    }
+
+    /// Latch a power completion into the requesting side's status register.
+    fn complete_power_request(&mut self, _completion: BoundaryPowerCompletion) -> OmniResult<()> {
+        Err(OmniError::NotSupported("boundary power completion"))
+    }
+
+    /// Publish the peer domain's power state for `side`'s POWER_STATE read.
+    fn set_power_state(
+        &mut self,
+        _side: BoundarySideId,
+        _state: DomainPowerState,
+    ) -> OmniResult<()> {
+        Err(OmniError::NotSupported("boundary power state"))
+    }
+}
+
+/// One queued power request in the boundary-owned shared state.
+#[derive(Debug, Clone, Copy)]
+struct ChannelPowerRequest {
+    action: PowerAction,
+    sequence: u8,
 }
 
 /// Boundary-owned Channel protocol state.  Side views only hold a handle to
@@ -239,6 +383,9 @@ struct ChannelShared {
     data: [u32; CHANNEL_DATA_REGS],
     pending: [bool; 2],
     lines: [Option<IrqLine>; 2],
+    power_requests: [Option<ChannelPowerRequest>; 2],
+    power_status: [Option<BoundaryPowerCompletion>; 2],
+    power_state: [DomainPowerState; 2],
 }
 
 impl ChannelShared {
@@ -247,6 +394,9 @@ impl ChannelShared {
             data: [0; CHANNEL_DATA_REGS],
             pending: [false; 2],
             lines: [None, None],
+            power_requests: [None, None],
+            power_status: [None, None],
+            power_state: [DomainPowerState::On; 2],
         }
     }
 
@@ -256,6 +406,55 @@ impl ChannelShared {
         } else {
             0
         }
+    }
+
+    fn queue_power_request(&mut self, side: BoundarySideId, action_code: u8, sequence: u8) {
+        let index = side.index();
+        if self.power_requests[index].is_some() {
+            self.power_status[index] = Some(BoundaryPowerCompletion {
+                side,
+                action_code,
+                sequence,
+                result: BoundaryPowerResult::Busy,
+            });
+            return;
+        }
+        let Some(action) = PowerAction::from_code(action_code) else {
+            self.power_status[index] = Some(BoundaryPowerCompletion {
+                side,
+                action_code,
+                sequence,
+                result: BoundaryPowerResult::NotSupported,
+            });
+            return;
+        };
+        self.power_requests[index] = Some(ChannelPowerRequest { action, sequence });
+        self.power_status[index] = None;
+    }
+
+    fn power_status(&self, side: BoundarySideId) -> u32 {
+        let index = side.index();
+        if let Some(completion) = self.power_status[index] {
+            return encode_power_status(
+                BoundaryPowerPhase::Done,
+                completion.result,
+                completion.action_code,
+                completion.sequence,
+            );
+        }
+        if let Some(request) = self.power_requests[index] {
+            return encode_power_status(
+                BoundaryPowerPhase::Pending,
+                BoundaryPowerResult::Ok,
+                request.action.code(),
+                request.sequence,
+            );
+        }
+        encode_power_status(BoundaryPowerPhase::Idle, BoundaryPowerResult::Ok, 0, 0)
+    }
+
+    fn ack_power_status(&mut self, side: BoundarySideId) {
+        self.power_status[side.index()] = None;
     }
 
     fn set_line(&mut self, side: BoundarySideId, line: IrqLine) -> Option<IrqLine> {
@@ -298,6 +497,9 @@ impl ChannelShared {
         }
         self.data = [0; CHANNEL_DATA_REGS];
         self.pending = [false; 2];
+        self.power_requests = [None, None];
+        self.power_status = [None, None];
+        self.power_state = [DomainPowerState::On; 2];
         lower
     }
 }
@@ -417,6 +619,8 @@ impl MemTarget for ChannelView {
         let shared = lock_shared(&self.shared)?;
         Ok(match offset {
             CHANNEL_REG_STATUS => shared.status(self.side) as u64,
+            CHANNEL_REG_POWER_STATUS => shared.power_status(self.side) as u64,
+            CHANNEL_REG_POWER_STATE => shared.power_state[self.side.index()].code() as u64,
             CHANNEL_REG_ID => CHANNEL_ID as u64,
             _ => 0,
         })
@@ -443,6 +647,14 @@ impl MemTarget for ChannelView {
                 if let Some(line) = line {
                     line.lower()?;
                 }
+            }
+            CHANNEL_REG_POWER_REQ => {
+                let action_code = (value & 0x7) as u8;
+                let sequence = ((value >> 8) & 0xFF) as u8;
+                lock_shared(&self.shared)?.queue_power_request(self.side, action_code, sequence);
+            }
+            CHANNEL_REG_POWER_ACK if value & 1 != 0 => {
+                lock_shared(&self.shared)?.ack_power_status(self.side);
             }
             _ => {}
         }
@@ -544,6 +756,32 @@ impl Boundary for ChannelBoundary {
 
     fn reset(&mut self) -> OmniResult<()> {
         reset_shared(&self.shared)
+    }
+
+    fn take_power_requests(&mut self) -> OmniResult<Vec<BoundaryPowerRequest>> {
+        let mut shared = lock_shared(&self.shared)?;
+        let mut requests = Vec::new();
+        for side in [BoundarySideId::A, BoundarySideId::B] {
+            if let Some(request) = shared.power_requests[side.index()].take() {
+                requests.push(BoundaryPowerRequest {
+                    boundary: self.id.clone(),
+                    side,
+                    action: request.action,
+                    sequence: request.sequence,
+                });
+            }
+        }
+        Ok(requests)
+    }
+
+    fn complete_power_request(&mut self, completion: BoundaryPowerCompletion) -> OmniResult<()> {
+        lock_shared(&self.shared)?.power_status[completion.side.index()] = Some(completion);
+        Ok(())
+    }
+
+    fn set_power_state(&mut self, side: BoundarySideId, state: DomainPowerState) -> OmniResult<()> {
+        lock_shared(&self.shared)?.power_state[side.index()] = state;
+        Ok(())
     }
 }
 
@@ -768,6 +1006,157 @@ mod tests {
                 .read(CHANNEL_REG_STATUS, MemAccessSize::U32)
                 .expect("status"),
             0
+        );
+    }
+
+    #[test]
+    fn power_register_offsets_fit_the_minimum_window() {
+        assert_eq!(CHANNEL_REG_POWER_STATE + 4, CHANNEL_WINDOW_MIN);
+        assert_eq!(CHANNEL_REG_POWER_STATE, CHANNEL_REG_POWER_ACK + 4);
+    }
+
+    #[test]
+    fn power_request_round_trips_through_the_side_queue() {
+        let (mut boundary, views, _, _) = realized();
+        let side_a = target(views[0].as_ref());
+        let side_b = target(views[1].as_ref());
+
+        side_a
+            .write(CHANNEL_REG_POWER_REQ, MemAccessSize::U32, 0x501)
+            .expect("queue off");
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATUS, MemAccessSize::U32)
+                .expect("pending status"),
+            encode_power_status(BoundaryPowerPhase::Pending, BoundaryPowerResult::Ok, 1, 5) as u64
+        );
+        assert_eq!(
+            side_b
+                .read(CHANNEL_REG_POWER_STATUS, MemAccessSize::U32)
+                .expect("peer status"),
+            0
+        );
+
+        let requests = boundary.take_power_requests().expect("drain");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].boundary.as_str(), "mbox0");
+        assert_eq!(requests[0].side, BoundarySideId::A);
+        assert_eq!(requests[0].action, PowerAction::Off);
+        assert_eq!(requests[0].sequence, 5);
+
+        boundary
+            .complete_power_request(BoundaryPowerCompletion {
+                side: BoundarySideId::A,
+                action_code: 1,
+                sequence: 5,
+                result: BoundaryPowerResult::Ok,
+            })
+            .expect("complete");
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATUS, MemAccessSize::U32)
+                .expect("done status"),
+            encode_power_status(BoundaryPowerPhase::Done, BoundaryPowerResult::Ok, 1, 5) as u64
+        );
+        side_a
+            .write(CHANNEL_REG_POWER_ACK, MemAccessSize::U32, 1)
+            .expect("ack");
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATUS, MemAccessSize::U32)
+                .expect("idle status"),
+            0
+        );
+
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATE, MemAccessSize::U32)
+                .expect("initial state"),
+            DomainPowerState::On.code() as u64
+        );
+        boundary
+            .set_power_state(BoundarySideId::A, DomainPowerState::Off)
+            .expect("publish state");
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATE, MemAccessSize::U32)
+                .expect("off state"),
+            DomainPowerState::Off.code() as u64
+        );
+        assert_eq!(
+            side_b
+                .read(CHANNEL_REG_POWER_STATE, MemAccessSize::U32)
+                .expect("peer state"),
+            DomainPowerState::On.code() as u64
+        );
+    }
+
+    #[test]
+    fn duplicate_request_reports_busy_and_keeps_the_first() {
+        let (mut boundary, views, _, _) = realized();
+        let side_a = target(views[0].as_ref());
+        side_a
+            .write(CHANNEL_REG_POWER_REQ, MemAccessSize::U32, 0x101)
+            .expect("first request");
+        side_a
+            .write(CHANNEL_REG_POWER_REQ, MemAccessSize::U32, 0x204)
+            .expect("second request");
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATUS, MemAccessSize::U32)
+                .expect("busy status"),
+            encode_power_status(BoundaryPowerPhase::Done, BoundaryPowerResult::Busy, 4, 2) as u64
+        );
+        let requests = boundary.take_power_requests().expect("drain");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].action, PowerAction::Off);
+        assert_eq!(requests[0].sequence, 1);
+    }
+
+    #[test]
+    fn invalid_action_reports_not_supported() {
+        let (mut boundary, views, _, _) = realized();
+        let side_a = target(views[0].as_ref());
+        side_a
+            .write(CHANNEL_REG_POWER_REQ, MemAccessSize::U32, 0x305)
+            .expect("invalid request");
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATUS, MemAccessSize::U32)
+                .expect("invalid status"),
+            encode_power_status(
+                BoundaryPowerPhase::Done,
+                BoundaryPowerResult::NotSupported,
+                5,
+                3
+            ) as u64
+        );
+        assert!(boundary.take_power_requests().expect("drain").is_empty());
+    }
+
+    #[test]
+    fn channel_reset_clears_power_queues_and_state() {
+        let (mut boundary, views, _, _) = realized();
+        let side_a = target(views[0].as_ref());
+        side_a
+            .write(CHANNEL_REG_POWER_REQ, MemAccessSize::U32, 0x201)
+            .expect("queue request");
+        boundary
+            .set_power_state(BoundarySideId::A, DomainPowerState::Off)
+            .expect("publish off");
+        boundary.reset().expect("reset");
+        assert!(boundary.take_power_requests().expect("drain").is_empty());
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATUS, MemAccessSize::U32)
+                .expect("status"),
+            0
+        );
+        assert_eq!(
+            side_a
+                .read(CHANNEL_REG_POWER_STATE, MemAccessSize::U32)
+                .expect("state"),
+            DomainPowerState::On.code() as u64
         );
     }
 
