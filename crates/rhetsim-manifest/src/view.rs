@@ -123,6 +123,21 @@ impl<'a> DomainView<'a> {
         None
     }
 
+    /// First memory-target size for a domain-local unit id, defaulting to one
+    /// page when the manifest omits it.
+    pub fn target_window(&self, local_id: &str) -> Option<u64> {
+        for bus in &self.plan.domain.buses {
+            if let BusDesc::Mem { targets, .. } = bus {
+                for target in targets {
+                    if target.unit == local_id {
+                        return Some(target.size.unwrap_or(0x1000));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// First IRQ number connected from a domain-local unit id.
     ///
     /// Returns the first matching connection's `irq` even when it is `None`;

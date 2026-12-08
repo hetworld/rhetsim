@@ -1,6 +1,7 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
 mod args;
+mod child_boot;
 mod logging;
 mod mttcg;
 mod options_generated {
@@ -824,7 +825,7 @@ enum IdleOutcome {
 
 /// Earliest enabled timer deadline across the parked harts. `Some(0)` means a
 /// timer is already due; deadlines beyond [`IDLE_HORIZON_TICKS`] are ignored.
-fn next_idle_delta(
+pub(crate) fn next_idle_delta(
     clint: &Clint,
     cpus: &[rhetsim_cpu_riscv::RiscvCpu],
     device_deadline: Option<u64>,
@@ -1573,17 +1574,17 @@ fn next_device_deadline(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>) -> Optio
     }
 }
 
-type BootDram = (Arc<dyn MemTarget>, Arc<dyn HostMemory>);
+pub(crate) type BootDram = (Arc<dyn MemTarget>, Arc<dyn HostMemory>);
 
 /// Boot-owned UART unit built through the component catalog.
-struct BootUart {
-    unit: Arc<Mutex<Box<dyn Unit>>>,
-    console: Arc<dyn ConsoleIo>,
-    target: Arc<dyn MemTarget>,
+pub(crate) struct BootUart {
+    pub(crate) unit: Arc<Mutex<Box<dyn Unit>>>,
+    pub(crate) console: Arc<dyn ConsoleIo>,
+    pub(crate) target: Arc<dyn MemTarget>,
 }
 
 impl BootUart {
-    fn realize_irq(&self, sink: Arc<dyn IrqSink>, irq: u32) -> Result<(), String> {
+    pub(crate) fn realize_irq(&self, sink: Arc<dyn IrqSink>, irq: u32) -> Result<(), String> {
         realize_boot_unit(&self.unit, None, Some((sink, irq)))
     }
 }
@@ -1596,7 +1597,7 @@ struct BootNpu {
 }
 
 /// Realize a boot-owned unit with a local IRQ router and optional DMA bus.
-fn realize_boot_unit(
+pub(crate) fn realize_boot_unit(
     unit: &Arc<Mutex<Box<dyn Unit>>>,
     mem_bus: Option<Arc<MemBus>>,
     irq: Option<(Arc<dyn IrqSink>, u32)>,
@@ -1625,7 +1626,12 @@ fn realize_boot_unit(
 }
 
 /// Build a boot UART through the component catalog.
-fn build_boot_uart(id: &str, shift: u32, manifest_dir: &Path) -> Result<BootUart, String> {
+fn build_boot_uart(
+    id: &str,
+    shift: u32,
+    domain: &rhetsim_component::DomainPath,
+    manifest_dir: &Path,
+) -> Result<BootUart, String> {
     let catalog = rhetsim_components::builtin_catalog().map_err(|error| error.to_string())?;
     let class = catalog
         .get("rhetsim-io-uart")
@@ -1634,11 +1640,10 @@ fn build_boot_uart(id: &str, shift: u32, manifest_dir: &Path) -> Result<BootUart
         return Err("rhetsim-io-uart is not a unit class".to_string());
     };
     let unit_id = UnitId::new(id);
-    let domain = rhetsim_component::DomainPath::root();
     let config = serde_json::json!({ "reg_shift": shift });
     let ctx = rhetsim_component::ComponentBuildCtx {
         id: &unit_id,
-        domain: &domain,
+        domain,
         kind: "rhetsim-io-uart",
         config: &config,
         backend: Default::default(),
@@ -1708,6 +1713,7 @@ fn build_boot_dram(
     desc: &ExpandedUnit,
     size: usize,
     base: u64,
+    domain: &rhetsim_component::DomainPath,
     manifest_dir: &Path,
 ) -> Result<BootDram, String> {
     let mut desc = desc.clone();
@@ -1725,10 +1731,9 @@ fn build_boot_dram(
         return Err("rhetsim-mem-dram is not a memory class".to_string());
     };
     let id = rhetsim_core::unit::UnitId::new(desc.id.clone());
-    let domain = rhetsim_component::DomainPath::root();
     let ctx = rhetsim_component::ComponentBuildCtx {
         id: &id,
-        domain: &domain,
+        domain,
         kind: &desc.kind,
         config: &desc.config,
         backend: desc.backend,
@@ -1752,38 +1757,41 @@ pub(crate) struct BootPlan<'a> {
     pub(crate) boot_assets: rhetsim_manifest::BootAssetPlan,
 }
 
-/// Root-side boundary view prepared for the boot machine.
-struct BootRootBoundaryView {
-    boundary_id: String,
-    side: BoundarySideId,
-    view_id: UnitId,
-    window_base: u64,
-    window_size: u64,
-    irq: Option<u32>,
-    irq_sink: Option<UnitId>,
-    unit: Arc<Mutex<Box<dyn Unit>>>,
+/// Root- or child-side boundary view prepared for a boot machine.
+pub(crate) struct BootBoundaryViewHandle {
+    pub(crate) boundary_id: String,
+    pub(crate) side: BoundarySideId,
+    pub(crate) view_id: UnitId,
+    #[allow(dead_code)] // Read by ChildMachine when active children execute (F1.9.2b).
+    pub(crate) bus: String,
+    pub(crate) window_base: u64,
+    pub(crate) window_size: u64,
+    pub(crate) irq: Option<u32>,
+    pub(crate) irq_sink: Option<UnitId>,
+    pub(crate) unit: Arc<Mutex<Box<dyn Unit>>>,
 }
 
-fn prepare_root_boundary_views(views: Vec<BootBoundaryView>) -> Vec<BootRootBoundaryView> {
+pub(crate) fn prepare_boundary_views(views: Vec<BootBoundaryView>) -> Vec<BootBoundaryViewHandle> {
     views
         .into_iter()
-        .map(|view| BootRootBoundaryView {
+        .map(|view| BootBoundaryViewHandle {
             boundary_id: view.boundary_id,
             side: view.side,
             view_id: view.view_id,
+            bus: view.bus,
             window_base: view.window_base,
             window_size: view.window_size,
             irq: view.irq,
             irq_sink: view.irq_sink,
             unit: Arc::new(Mutex::new(
-                view.unit.expect("root boundary view unit is present"),
+                view.unit.expect("boundary view unit is present"),
             )),
         })
         .collect()
 }
 
 fn install_root_boundary_views(
-    views: &[BootRootBoundaryView],
+    views: &[BootBoundaryViewHandle],
     bus: &mut MemBus,
     plic: Arc<rhetsim_intc_plic::Plic>,
     plic_id: &str,
@@ -1992,7 +2000,7 @@ pub(crate) fn boot_riscv_linux(
     diag: &logging::Options,
     timeline_output: Option<&timeline::TimelineOutput>,
 ) {
-    let root_views = prepare_root_boundary_views(std::mem::take(&mut plan.children.root_views));
+    let root_views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
     let mut boundaries = std::mem::take(&mut plan.children.boundaries);
     let power = std::mem::take(&mut plan.children.power);
 
@@ -2433,7 +2441,12 @@ pub(crate) fn boot_riscv_linux(
     // K230 UARTs use the DesignWare APB register layout (reg-shift=2,
     // reg-io-width=4); plain 16550 units keep the byte-spaced default.
     let uart_shift = view.unit_config_u64("uart0", "reg_shift", 0) as u32;
-    let boot_uart = match build_boot_uart("uart0", uart_shift, manifest_dir) {
+    let boot_uart = match build_boot_uart(
+        "uart0",
+        uart_shift,
+        &rhetsim_component::DomainPath::root(),
+        manifest_dir,
+    ) {
         Ok(uart) => uart,
         Err(err) => {
             error!(target: "boot", "failed to build UART0: {err}");
@@ -2643,14 +2656,19 @@ pub(crate) fn boot_riscv_linux(
         }
         let finisher = Arc::new(SiFiveTest::with_stop(boot_stop.clone()));
 
-        let (dram_target, dram_host) =
-            match build_boot_dram(dram_desc, dram_size, dram_base, manifest_dir) {
-                Ok(value) => value,
-                Err(error) => {
-                    error!(target: "boot", "cannot build DRAM: {error}");
-                    std::process::exit(1);
-                }
-            };
+        let (dram_target, dram_host) = match build_boot_dram(
+            dram_desc,
+            dram_size,
+            dram_base,
+            &rhetsim_component::DomainPath::root(),
+            manifest_dir,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                error!(target: "boot", "cannot build DRAM: {error}");
+                std::process::exit(1);
+            }
+        };
         dump_dram = Some(Arc::clone(&dram_host));
         dump_base = dram_base;
         let clint = Arc::new(rhetsim_intc_clint::Clint::new(
@@ -2693,7 +2711,12 @@ pub(crate) fn boot_riscv_linux(
         let aux_uart: Option<Arc<dyn ConsoleIo>> = if aux_console_out.is_some() {
             let shift = view.unit_config_u64(&aux_uart_id, "reg_shift", 0) as u32;
             let base = view.target_base(&aux_uart_id).unwrap_or(0x9140_3000);
-            let aux = match build_boot_uart(&aux_uart_id, shift, manifest_dir) {
+            let aux = match build_boot_uart(
+                &aux_uart_id,
+                shift,
+                &rhetsim_component::DomainPath::root(),
+                manifest_dir,
+            ) {
                 Ok(uart) => uart,
                 Err(err) => {
                     error!(target: "boot", "failed to build {}: {err}", aux_uart_id);
@@ -5312,7 +5335,7 @@ fn parse_fidelity(value: &str) -> Option<FidelityRequest> {
     }
 }
 
-fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String> {
+pub(crate) fn cfg_riscv_cpu_type(config: &serde_json::Value) -> Result<RiscvCpuType, String> {
     let name = config
         .get("cpu_type")
         .and_then(|v| v.as_str())
@@ -5369,7 +5392,7 @@ fn build_i2c(
     i2c
 }
 
-fn cfg_u64(config: &serde_json::Value, key: &str, default: u64) -> u64 {
+pub(crate) fn cfg_u64(config: &serde_json::Value, key: &str, default: u64) -> u64 {
     config.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
 }
 
@@ -5381,7 +5404,7 @@ fn cfg_str<'a>(config: &'a serde_json::Value, key: &str, default: &'a str) -> &'
     config.get(key).and_then(|v| v.as_str()).unwrap_or(default)
 }
 
-fn cfg_usize(config: &serde_json::Value, key: &str, default: usize) -> usize {
+pub(crate) fn cfg_usize(config: &serde_json::Value, key: &str, default: usize) -> usize {
     config
         .get(key)
         .and_then(|v| v.as_u64())
@@ -5726,7 +5749,7 @@ actions = ["on", "reset"]
         assert_eq!(plan.children.root_views[0].irq, Some(1));
         assert_eq!(plan.children.boundaries[0].state(), BoundaryState::Created);
 
-        let views = prepare_root_boundary_views(std::mem::take(&mut plan.children.root_views));
+        let views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
         let plic = Arc::new(rhetsim_intc_plic::Plic::new("plic0", 64, 2, 0x0C00_0000));
         let mut bus = MemBus::new("sys-bus");
         install_root_boundary_views(
