@@ -132,13 +132,25 @@ pub(crate) fn build_child_machine(
         manifest_dir,
         jit,
     )?;
-    let entry = machine.load_firmware(&child.firmware, child.boot.firmware_addr)?;
+    let entry = machine.boot(&child.assets)?;
     info!(
         target: "boot",
-        "active child '{}' entry 0x{:08X} in scope {}",
+        "active child '{}' entry 0x{:08X} in scope {} ({}, dtb={})",
         child.path.as_str(),
         entry,
-        child.scope
+        child.scope,
+        if child.assets.kernel.is_some() {
+            "linux"
+        } else {
+            "bare-metal"
+        },
+        if child.assets.dtb_generated {
+            "generated"
+        } else if child.assets.dtb.is_empty() {
+            "none"
+        } else {
+            "manifest"
+        }
     );
     Ok(machine)
 }
@@ -668,7 +680,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            firmware: hello_program(),
+            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -736,7 +748,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            firmware: hello_program(),
+            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -796,7 +808,10 @@ targets = [
                 view,
                 boot,
                 scope: 1,
-                firmware: hello_program(),
+                assets: crate::child_boot::ChildBootAssets::bare_metal(
+                    hello_program(),
+                    0x4000_0000,
+                ),
                 views: Vec::new(),
             };
             let children = [spec];
@@ -856,7 +871,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            firmware: hello_program(),
+            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -915,7 +930,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            firmware: hello_program(),
+            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -974,7 +989,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            firmware: hello_program(),
+            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -1026,7 +1041,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            firmware: hello_program(),
+            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];

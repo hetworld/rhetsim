@@ -20,11 +20,46 @@ use rhetsim_core::irq::IrqSink;
 use rhetsim_core::mem::{MemAttrs, MemTarget};
 use rhetsim_core::mem_handle::UnitMemTarget;
 use rhetsim_cpu_riscv::{RiscvCpu, RiscvIrqLine};
+use rhetsim_dtb::{DtbBuilder, DtbOptions, RiscvProfileSource};
+use rhetsim_fdt::{patch_chosen_bytes, ChosenPatch, Fdt};
 use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::{Plic, PlicContextLine};
-use rhetsim_manifest::{BootDesc, DomainView};
+use rhetsim_manifest::boot_plan::domain_dram;
+use rhetsim_manifest::{BootAssetKind, BootDesc, DomainBootPlan, DomainView};
 use std::path::Path;
 use std::sync::Arc;
+use tracing::info;
+
+/// Boot assets of one active child, read/generated once before the reboot loop.
+pub(crate) struct ChildBootAssets {
+    pub(crate) firmware: Vec<u8>,
+    pub(crate) firmware_addr: u64,
+    pub(crate) kernel: Option<Vec<u8>>,
+    pub(crate) kernel_addr: Option<u64>,
+    pub(crate) dtb: Vec<u8>,
+    pub(crate) dtb_addr: u64,
+    pub(crate) dtb_generated: bool,
+    pub(crate) initrd: Option<Vec<u8>>,
+    pub(crate) initrd_addr: Option<u64>,
+}
+
+impl ChildBootAssets {
+    /// Bare-metal child: firmware only, `a1 = 0`.
+    #[allow(dead_code)] // Used by unit tests; production assets come from the plan.
+    pub(crate) fn bare_metal(firmware: Vec<u8>, firmware_addr: u64) -> Self {
+        Self {
+            firmware,
+            firmware_addr,
+            kernel: None,
+            kernel_addr: None,
+            dtb: Vec::new(),
+            dtb_addr: 0,
+            dtb_generated: false,
+            initrd: None,
+            initrd_addr: None,
+        }
+    }
+}
 
 /// One bare-metal active child machine.
 pub(crate) struct ChildMachine {
@@ -42,6 +77,7 @@ pub(crate) struct ChildMachine {
     pub(crate) steps: u64,
     dram_base: u64,
     dram_size: u64,
+    mem_base: u64,
     halted_logged: bool,
 }
 
@@ -104,7 +140,7 @@ impl ChildMachine {
             })
             .ok_or_else(|| format!("child '{}' has no memory bus", path.as_str()))?;
 
-        let (dram_target, _dram_host) = build_boot_dram(
+        let (dram_target, dram_host) = build_boot_dram(
             dram_desc,
             dram_size as usize,
             dram_base,
@@ -273,6 +309,8 @@ impl ChildMachine {
         if !jit {
             cpu.set_jit_enabled(false);
         }
+        let (dram_ptr, host_base, host_size) = dram_host.host_info();
+        cpu.set_dram_direct(dram_ptr, host_base, host_size);
         // Prove the BootDesc is the asset authority for this machine even when
         // the caller pre-resolved the path.
         if boot.firmware.is_none() {
@@ -291,6 +329,7 @@ impl ChildMachine {
             steps: 0,
             dram_base,
             dram_size,
+            mem_base,
             halted_logged: false,
         })
     }
@@ -328,8 +367,15 @@ impl ChildMachine {
                         self.path.as_str()
                     ));
                 }
+                let offset = vaddr.checked_sub(self.mem_base).ok_or_else(|| {
+                    format!(
+                        "child '{}': ELF segment 0x{vaddr:x} is below CPU mem_base 0x{:x}",
+                        self.path.as_str(),
+                        self.mem_base
+                    )
+                })?;
                 let seg = &data[phdr.p_offset as usize..file_end];
-                self.cpus[0].load_binary(seg, vaddr - self.dram_base);
+                self.cpus[0].load_binary(seg, offset);
             }
             elf.entry
         } else {
@@ -343,7 +389,14 @@ impl ChildMachine {
                     self.path.as_str()
                 ));
             }
-            self.cpus[0].load_binary(data, load_addr - self.dram_base);
+            let offset = load_addr.checked_sub(self.mem_base).ok_or_else(|| {
+                format!(
+                    "child '{}': firmware 0x{load_addr:x} is below CPU mem_base 0x{:x}",
+                    self.path.as_str(),
+                    self.mem_base
+                )
+            })?;
+            self.cpus[0].load_binary(data, offset);
             load_addr
         };
         if entry < self.dram_base || entry >= self.dram_base.saturating_add(self.dram_size) {
@@ -356,6 +409,137 @@ impl ChildMachine {
         self.cpus[0].set_reg(11, 0); // a1 = DTB (deferred)
         self.cpus[0].set_pc(entry);
         Ok(entry)
+    }
+
+    fn checked_range(&self, addr: u64, len: usize, label: &str) -> Result<(u64, u64), String> {
+        let end = addr
+            .checked_add(len as u64)
+            .ok_or_else(|| format!("child '{}': {label} address overflows", self.path.as_str()))?;
+        let dram_end = self.dram_base.saturating_add(self.dram_size);
+        if addr < self.dram_base || end > dram_end {
+            return Err(format!(
+                "child '{}': {label} [0x{addr:x}..0x{end:x}) is outside child DRAM 0x{:x}..0x{dram_end:x}",
+                self.path.as_str(),
+                self.dram_base
+            ));
+        }
+        if addr < self.mem_base {
+            return Err(format!(
+                "child '{}': {label} 0x{addr:x} is below CPU mem_base 0x{:x}",
+                self.path.as_str(),
+                self.mem_base
+            ));
+        }
+        Ok((addr, end))
+    }
+
+    fn load_raw_at(&mut self, data: &[u8], addr: u64, label: &str) -> Result<(), String> {
+        if data.is_empty() {
+            return Err(format!("child '{}': {label} is empty", self.path.as_str()));
+        }
+        self.checked_range(addr, data.len(), label)?;
+        self.cpus[0].load_binary(data, addr - self.mem_base);
+        Ok(())
+    }
+
+    fn load_dtb_at(&mut self, data: &[u8], addr: u64) -> Result<(), String> {
+        if data.len() < 40 || &data[..4] != b"\xd0\x0d\xfe\xed" {
+            return Err(format!(
+                "child '{}': child DTB has an invalid header",
+                self.path.as_str()
+            ));
+        }
+        let totalsize = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        if totalsize < 40 || totalsize > data.len() {
+            return Err(format!(
+                "child '{}': child DTB totalsize {totalsize} exceeds {} bytes",
+                self.path.as_str(),
+                data.len()
+            ));
+        }
+        self.load_raw_at(data, addr, "DTB")
+    }
+
+    fn check_asset_ranges(&self, assets: &ChildBootAssets) -> Result<(), String> {
+        let (start, end) =
+            self.checked_range(assets.firmware_addr, assets.firmware.len(), "firmware")?;
+        let mut ranges = vec![("firmware", start, end)];
+        if let (Some(kernel), Some(addr)) = (&assets.kernel, assets.kernel_addr) {
+            let (start, end) = self.checked_range(addr, kernel.len(), "kernel")?;
+            ranges.push(("kernel", start, end));
+        }
+        if !assets.dtb.is_empty() {
+            let (start, end) = self.checked_range(assets.dtb_addr, assets.dtb.len(), "DTB")?;
+            ranges.push(("DTB", start, end));
+        }
+        if let (Some(initrd), Some(addr)) = (&assets.initrd, assets.initrd_addr) {
+            let (start, end) = self.checked_range(addr, initrd.len(), "initrd")?;
+            ranges.push(("initrd", start, end));
+        }
+        for (index, (label_a, start_a, end_a)) in ranges.iter().enumerate() {
+            for (label_b, start_b, end_b) in ranges.iter().skip(index + 1) {
+                if start_a < end_b && start_b < end_a {
+                    return Err(format!(
+                        "child '{}': {label_a} and {label_b} ranges overlap",
+                        self.path.as_str()
+                    ));
+                }
+            }
+        }
+
+        // Stock fw_jump copies the FDT to firmware_addr + 0x2200000 and pads
+        // it with 4 KiB; keep that landing zone clear unless the DTB is
+        // already placed there.
+        if !assets.dtb.is_empty() {
+            let landing = assets.firmware_addr.saturating_add(0x0220_0000);
+            if assets.dtb_addr != landing {
+                let landing_end = landing.saturating_add(assets.dtb.len() as u64 + 0x1000);
+                for (label, start, end) in &ranges {
+                    if *label == "DTB" {
+                        continue;
+                    }
+                    if *start < landing_end && landing < *end {
+                        return Err(format!(
+                            "child '{}': {label} overlaps the OpenSBI FDT landing zone 0x{landing:x}..0x{landing_end:x}",
+                            self.path.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn boot_harts(&mut self, entry: u64, dtb_addr: u64) {
+        for (hart, cpu) in self.cpus.iter_mut().enumerate() {
+            cpu.set_reg(10, hart as u64);
+            cpu.set_reg(11, dtb_addr);
+            cpu.set_pc(entry);
+        }
+    }
+
+    fn load_linux(&mut self, assets: &ChildBootAssets) -> Result<u64, String> {
+        self.check_asset_ranges(assets)?;
+        let entry = self.load_firmware(&assets.firmware, Some(assets.firmware_addr))?;
+        if let (Some(kernel), Some(addr)) = (&assets.kernel, assets.kernel_addr) {
+            self.load_raw_at(kernel, addr, "kernel")?;
+        }
+        self.load_dtb_at(&assets.dtb, assets.dtb_addr)?;
+        if let (Some(initrd), Some(addr)) = (&assets.initrd, assets.initrd_addr) {
+            self.load_raw_at(initrd, addr, "initrd")?;
+        }
+        self.boot_harts(entry, assets.dtb_addr);
+        Ok(entry)
+    }
+
+    /// Load the child's boot assets. Linux children go through OpenSBI with
+    /// `a1 = DTB`; bare-metal children keep `a1 = 0`.
+    pub(crate) fn boot(&mut self, assets: &ChildBootAssets) -> Result<u64, String> {
+        if assets.kernel.is_some() {
+            self.load_linux(assets)
+        } else {
+            self.load_firmware(&assets.firmware, Some(assets.firmware_addr))
+        }
     }
 
     /// Advance the child CLINT.
@@ -420,6 +604,219 @@ impl ChildMachine {
             );
         }
     }
+}
+
+/// Prepare the child DTB: patch an explicit blob or generate one from the
+/// child `DomainView`.
+pub(crate) fn prepare_child_dtb(
+    view: &DomainView<'_>,
+    explicit: Option<&[u8]>,
+    bootargs: &str,
+    initrd: Option<(u64, u64)>,
+    dtb_addr: u64,
+) -> Result<Vec<u8>, String> {
+    let cpus = view.units_of_kind("rhetsim-cpu-riscv").count();
+    if let Some(data) = explicit {
+        let nodes = rhetsim_manifest::dtb::count_cpu_nodes_bytes(data)
+            .map_err(|error| format!("child DTB: {error}"))?;
+        if nodes != cpus {
+            return Err(format!(
+                "child DTB has {nodes} CPU node(s) but the domain has {cpus}; F1.11.1 requires one hart"
+            ));
+        }
+        return patch_chosen_bytes(
+            data,
+            &ChosenPatch {
+                bootargs: Some(bootargs.to_string()),
+                initrd: Some(initrd.unwrap_or((0, 0))),
+            },
+        )
+        .map_err(|error| format!("child DTB: {error}"));
+    }
+
+    let mut manifest = view.to_manifest();
+    for unit in &mut manifest.units {
+        if unit.kind != "rhetsim-cpu-riscv" {
+            continue;
+        }
+        if !unit.config.is_object() {
+            unit.config = serde_json::json!({});
+        }
+        let config = unit
+            .config
+            .as_object_mut()
+            .expect("config was normalized above");
+        if !config.contains_key("cpu_type") && !config.contains_key("isa") {
+            config.insert(
+                "cpu_type".to_string(),
+                serde_json::Value::String("rhetsim-rv64imac".to_string()),
+            );
+        }
+    }
+    let uart = view
+        .first_of_kind("rhetsim-io-uart")
+        .ok_or_else(|| "child DTB generation requires a UART".to_string())?;
+    let options = DtbOptions {
+        model: "rhetsim,riscv-virt".to_string(),
+        compatible: "riscv-virtio".to_string(),
+        bootargs: Some(bootargs.to_string()),
+        initrd,
+        uart_irq: view.irq_number(&uart.id).unwrap_or(10),
+        include_test: false,
+        dtb_addr: Some(dtb_addr),
+        ..DtbOptions::default()
+    };
+    let bytes = DtbBuilder::new(&manifest, &RiscvProfileSource)
+        .map_err(|error| format!("child DTB: {error}"))?
+        .options(options)
+        .build()
+        .map_err(|error| format!("child DTB: {error}"))?;
+    Fdt::parse(&bytes).map_err(|error| format!("child DTB: {error}"))?;
+    Ok(bytes)
+}
+
+fn child_asset_path(
+    plan: &DomainBootPlan,
+    kind: BootAssetKind,
+) -> Result<std::path::PathBuf, String> {
+    plan.asset(kind)
+        .and_then(|asset| asset.resolved_path.clone())
+        .ok_or_else(|| format!("child {} asset has no path", kind.name()))
+}
+
+fn child_asset_addr(plan: &DomainBootPlan, kind: BootAssetKind, default: u64) -> u64 {
+    plan.asset(kind)
+        .and_then(|asset| asset.addr)
+        .unwrap_or(default)
+}
+
+fn read_child_asset(plan: &DomainBootPlan, kind: BootAssetKind) -> Result<Vec<u8>, String> {
+    let path = child_asset_path(plan, kind)?;
+    std::fs::read(&path).map_err(|error| {
+        format!(
+            "Failed to read child {} '{}': {error}",
+            kind.name(),
+            path.display()
+        )
+    })
+}
+
+/// Resolve firmware/kernel/DTB/initrd bytes and addresses for one active
+/// child. Files are read once, before the reboot loop.
+pub(crate) fn resolve_child_boot_assets(
+    view: &DomainView<'_>,
+    plan: &DomainBootPlan,
+) -> Result<ChildBootAssets, String> {
+    let boot = view
+        .boot()
+        .ok_or_else(|| format!("child '{}' has no boot description", view.path().as_str()))?;
+    let (dram_base, _dram_size) = domain_dram(view);
+
+    let firmware_addr = child_asset_addr(plan, BootAssetKind::Firmware, dram_base);
+    let firmware = read_child_asset(plan, BootAssetKind::Firmware)?;
+    info!(
+        target: "loader",
+        "  child '{}' firmware {} bytes -> 0x{:08X}",
+        view.path().as_str(),
+        firmware.len(),
+        firmware_addr
+    );
+
+    let kernel_addr = boot
+        .kernel
+        .as_ref()
+        .map(|_| child_asset_addr(plan, BootAssetKind::Kernel, dram_base + 0x0020_0000));
+    let kernel = boot
+        .kernel
+        .as_ref()
+        .map(|_| read_child_asset(plan, BootAssetKind::Kernel))
+        .transpose()?;
+    if let (Some(kernel), Some(addr)) = (&kernel, kernel_addr) {
+        info!(
+            target: "loader",
+            "  child '{}' kernel {} bytes -> 0x{:08X}",
+            view.path().as_str(),
+            kernel.len(),
+            addr
+        );
+    }
+
+    let initrd_addr = boot
+        .initrd
+        .as_ref()
+        .map(|_| child_asset_addr(plan, BootAssetKind::Initrd, dram_base + 0x0300_0000));
+    let initrd = boot
+        .initrd
+        .as_ref()
+        .map(|_| read_child_asset(plan, BootAssetKind::Initrd))
+        .transpose()?;
+    let initrd_range = match (&initrd, initrd_addr) {
+        (Some(initrd), Some(addr)) => {
+            let end = addr.checked_add(initrd.len() as u64).ok_or_else(|| {
+                format!("child '{}': initrd address overflows", view.path().as_str())
+            })?;
+            info!(
+                target: "loader",
+                "  child '{}' initrd {} bytes -> 0x{:08X}..0x{:08X}",
+                view.path().as_str(),
+                initrd.len(),
+                addr,
+                end
+            );
+            Some((addr, end))
+        }
+        _ => None,
+    };
+
+    let dtb_addr = child_asset_addr(plan, BootAssetKind::Dtb, dram_base + 0x0200_0000);
+    let explicit_dtb = boot
+        .dtb
+        .as_ref()
+        .map(|_| read_child_asset(plan, BootAssetKind::Dtb))
+        .transpose()?;
+    let dtb_generated = kernel.is_some() && explicit_dtb.is_none();
+    let dtb = if kernel.is_some() {
+        let bootargs = boot
+            .append
+            .clone()
+            .filter(|append| !append.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "earlycon=sbi console=ttyS0 printk.time=1 rhetsim.domain={}",
+                    view.path().as_str()
+                )
+            });
+        let dtb = prepare_child_dtb(
+            view,
+            explicit_dtb.as_deref(),
+            &bootargs,
+            initrd_range,
+            dtb_addr,
+        )?;
+        info!(
+            target: "loader",
+            "  child '{}' DTB {} bytes -> 0x{:08X} ({})",
+            view.path().as_str(),
+            dtb.len(),
+            dtb_addr,
+            if dtb_generated { "generated" } else { "manifest" }
+        );
+        dtb
+    } else {
+        Vec::new()
+    };
+
+    Ok(ChildBootAssets {
+        firmware,
+        firmware_addr,
+        kernel,
+        kernel_addr,
+        dtb,
+        dtb_addr,
+        dtb_generated,
+        initrd,
+        initrd_addr,
+    })
 }
 
 #[cfg(test)]
@@ -545,5 +942,144 @@ targets = [
             .load_firmware(&[0x13, 0, 0, 0], Some(0x1000_0000))
             .expect_err("outside DRAM");
         assert!(error.contains("outside child DRAM"), "{error}");
+    }
+
+    #[test]
+    fn generated_child_dtb_has_linux_layout() {
+        let (expanded, path) = child_view();
+        let view = DomainView::at(&expanded, &path).expect("child view");
+        let dtb = prepare_child_dtb(
+            &view,
+            None,
+            "console=ttyS0 rhetsim.domain=dpu0",
+            Some((0x900E_0000, 0x900E_0010)),
+            0x900C_0000,
+        )
+        .expect("generated DTB");
+        let fdt = Fdt::parse(&dtb).expect("parse DTB");
+        assert_eq!(
+            fdt.find("/cpus/cpu@0")
+                .and_then(|cpu| cpu.string("riscv,isa")),
+            Some("rv64imac")
+        );
+        assert_eq!(
+            fdt.find("/memory@90000000")
+                .and_then(|node| node.cells("reg")),
+            Some(vec![0, 0x9000_0000, 0, 0x0010_0000])
+        );
+        let serial = fdt.find("/soc/serial@10000000").expect("serial");
+        assert_eq!(serial.cells("interrupts"), Some(vec![10]));
+        let chosen = fdt.find("/chosen").expect("chosen");
+        assert_eq!(
+            chosen.string("bootargs"),
+            Some("console=ttyS0 rhetsim.domain=dpu0")
+        );
+        assert_eq!(
+            chosen.cells("linux,initrd-start"),
+            Some(vec![0, 0x900E_0000])
+        );
+        assert_eq!(chosen.cells("linux,initrd-end"), Some(vec![0, 0x900E_0010]));
+        assert!(fdt.find("/test@100000").is_none());
+        assert!(fdt.find("/poweroff").is_none());
+    }
+
+    #[test]
+    fn linux_load_sets_a1_and_pc() {
+        let (expanded, path) = child_view();
+        let view = DomainView::at(&expanded, &path).expect("child view");
+        let boot = view.boot().expect("child boot").clone();
+        let dtb = prepare_child_dtb(
+            &view,
+            None,
+            "console=ttyS0",
+            Some((0x900E_0000, 0x900E_0010)),
+            0x900C_0000,
+        )
+        .expect("generated DTB");
+        let assets = ChildBootAssets {
+            firmware: hello_program(),
+            firmware_addr: 0x9000_0000,
+            kernel: Some(vec![0x13, 0, 0, 0]),
+            kernel_addr: Some(0x9008_0000),
+            dtb,
+            dtb_addr: 0x900C_0000,
+            dtb_generated: true,
+            initrd: Some(vec![1, 2, 3, 4]),
+            initrd_addr: Some(0x900E_0000),
+        };
+        let mut machine =
+            ChildMachine::build(&view, &boot, &[], 0, Path::new("."), true).expect("machine");
+        let entry = machine.boot(&assets).expect("boot assets");
+        assert_eq!(entry, 0x9000_0000);
+        assert_eq!(machine.cpus[0].pc(), 0x9000_0000);
+        assert_eq!(machine.cpus[0].reg(10), 0);
+        assert_eq!(machine.cpus[0].reg(11), 0x900C_0000);
+    }
+
+    #[test]
+    fn linux_assets_outside_dram_are_rejected() {
+        let (expanded, path) = child_view();
+        let view = DomainView::at(&expanded, &path).expect("child view");
+        let boot = view.boot().expect("child boot").clone();
+        let dtb = prepare_child_dtb(
+            &view,
+            None,
+            "console=ttyS0",
+            Some((0x900E_0000, 0x900E_0010)),
+            0x900C_0000,
+        )
+        .expect("generated DTB");
+        let assets = ChildBootAssets {
+            firmware: hello_program(),
+            firmware_addr: 0x9000_0000,
+            kernel: Some(vec![0x13, 0, 0, 0]),
+            kernel_addr: Some(0x9100_0000),
+            dtb,
+            dtb_addr: 0x900C_0000,
+            dtb_generated: true,
+            initrd: None,
+            initrd_addr: None,
+        };
+        let mut machine =
+            ChildMachine::build(&view, &boot, &[], 0, Path::new("."), true).expect("machine");
+        let error = machine.boot(&assets).expect_err("outside DRAM");
+        assert!(error.contains("outside child DRAM"), "{error}");
+    }
+
+    #[test]
+    fn explicit_child_dtb_cpu_count_is_checked() {
+        let (expanded, path) = child_view();
+        let view = DomainView::at(&expanded, &path).expect("child view");
+        let mut manifest = view.to_manifest();
+        let cpu = manifest
+            .units
+            .iter()
+            .find(|unit| unit.kind == "rhetsim-cpu-riscv")
+            .expect("cpu")
+            .clone();
+        let mut cpu1 = cpu.clone();
+        cpu1.id = "cpu1".to_string();
+        manifest.units.push(cpu1);
+        for unit in &mut manifest.units {
+            if unit.kind == "rhetsim-cpu-riscv" && !unit.config.is_object() {
+                unit.config = serde_json::json!({});
+            }
+            if unit.kind == "rhetsim-cpu-riscv" {
+                unit.config["cpu_type"] = serde_json::json!("rhetsim-rv64imac");
+            }
+            if unit.kind == "rhetsim-intc-clint" {
+                unit.config["num_harts"] = serde_json::json!(2);
+            }
+            if unit.kind == "rhetsim-intc-plic" {
+                unit.config["num_contexts"] = serde_json::json!(4);
+            }
+        }
+        let two_hart = DtbBuilder::new(&manifest, &RiscvProfileSource)
+            .expect("builder")
+            .build()
+            .expect("two-hart DTB");
+        let error = prepare_child_dtb(&view, Some(&two_hart), "console=ttyS0", None, 0x900C_0000)
+            .expect_err("CPU count mismatch");
+        assert!(error.contains("2 CPU node"), "{error}");
     }
 }

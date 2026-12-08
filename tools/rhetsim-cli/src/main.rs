@@ -1764,7 +1764,7 @@ pub(crate) struct ActiveChildSpec<'a> {
     pub(crate) view: DomainView<'a>,
     pub(crate) boot: rhetsim_manifest::BootDesc,
     pub(crate) scope: ScopeId,
-    pub(crate) firmware: Vec<u8>,
+    pub(crate) assets: child_boot::ChildBootAssets,
     pub(crate) views: Vec<BootBoundaryViewHandle>,
 }
 
@@ -2177,26 +2177,21 @@ pub(crate) fn boot_riscv_linux(
                 std::process::exit(1);
             }
         };
-        let firmware_path = plan
-            .boot_assets
-            .domain(&domain.path)
-            .and_then(|plan| plan.asset(rhetsim_manifest::BootAssetKind::Firmware))
-            .and_then(|asset| asset.resolved_path.clone());
-        let Some(firmware_path) = firmware_path else {
+        let Some(boot_plan) = plan.boot_assets.domain(&domain.path) else {
             error!(
                 target: "boot",
-                "active child '{}' has no resolved firmware path",
+                "active child '{}' is missing from the boot asset plan",
                 domain.path.as_str()
             );
             std::process::exit(1);
         };
-        let firmware = match std::fs::read(&firmware_path) {
-            Ok(data) => data,
+        let assets = match child_boot::resolve_child_boot_assets(&child_view, boot_plan) {
+            Ok(assets) => assets,
             Err(error) => {
                 error!(
                     target: "boot",
-                    "Failed to read child firmware '{}': {error}",
-                    firmware_path.display()
+                    "active child '{}': {error}",
+                    domain.path.as_str()
                 );
                 std::process::exit(1);
             }
@@ -2243,7 +2238,7 @@ pub(crate) fn boot_riscv_linux(
             view: child_view,
             boot,
             scope,
-            firmware,
+            assets,
             views,
         });
     }
