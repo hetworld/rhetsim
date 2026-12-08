@@ -322,6 +322,8 @@ pub struct ChildDomains {
 
 /// Root-side boundary view returned to the boot machine.
 pub struct BootBoundaryView {
+    /// Boundary id.
+    pub boundary_id: String,
     /// Side id (A/B).
     pub side: BoundarySideId,
     /// Qualified view unit id.
@@ -343,6 +345,7 @@ pub struct BootBoundaryView {
 impl BootBoundaryView {
     fn from_binding(binding: BoundaryViewBinding) -> Self {
         Self {
+            boundary_id: binding.boundary_id,
             side: binding.side,
             view_id: binding.view_id,
             bus: binding.bus,

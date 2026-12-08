@@ -24,6 +24,8 @@ pub(crate) struct BoundarySet {
 
 /// One side view to register and map in its domain.
 pub(crate) struct BoundaryViewBinding {
+    /// Boundary id.
+    pub(crate) boundary_id: String,
     /// Side id (A/B).
     pub(crate) side: BoundarySideId,
     /// Qualified view unit id.
@@ -66,11 +68,11 @@ impl BoundarySet {
                     set.bindings
                         .entry(side_a.domain.clone())
                         .or_default()
-                        .push(binding(side_a, bus_a, view_a));
+                        .push(binding(desc.id.clone(), side_a, bus_a, view_a));
                     set.bindings
                         .entry(side_b.domain.clone())
                         .or_default()
-                        .push(binding(side_b, bus_b, view_b));
+                        .push(binding(desc.id.clone(), side_b, bus_b, view_b));
                 }
             }
         }
@@ -96,8 +98,14 @@ impl BoundarySet {
     }
 }
 
-fn binding(side: BoundarySide, bus: String, unit: Box<dyn Unit>) -> BoundaryViewBinding {
+fn binding(
+    boundary_id: String,
+    side: BoundarySide,
+    bus: String,
+    unit: Box<dyn Unit>,
+) -> BoundaryViewBinding {
     BoundaryViewBinding {
+        boundary_id,
         side: side.id,
         view_id: side.view,
         bus,

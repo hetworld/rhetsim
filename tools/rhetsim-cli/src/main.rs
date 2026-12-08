@@ -36,9 +36,9 @@ use rhetsim_intc_clint::{Clint, ClintLine};
 use rhetsim_intc_plic::PlicContextLine;
 use rhetsim_manifest::manifest::Manifest;
 use rhetsim_manifest::{
-    BootBoundaryView, Boundary, BoundaryState, ChildDomains, ComponentDesc, ComponentRegistry,
-    DomainView, ExpandedManifest, ExpandedUnit, FidelityRequest, ManifestDocument, Realizer,
-    UnitBuildCtx,
+    BootBoundaryView, Boundary, BoundarySideId, BoundaryState, ChildDomains, ComponentDesc,
+    ComponentRegistry, DomainView, ExpandedManifest, ExpandedUnit, FidelityRequest,
+    ManifestDocument, Realizer, UnitBuildCtx,
 };
 use rhetsim_misc_sifive_test::{ResetRequest, SiFiveTest, SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE};
 use rhetsim_runtime::scheduler::Scheduler;
@@ -1120,12 +1120,22 @@ fn memory_override_size(parsed: &ParsedArgs) -> Option<u64> {
 
 /// Patch `/chosen`, the memory size, virtio-mmio nodes and the reset finisher
 /// into a DTB.
+struct BoundaryDtSpec<'a> {
+    base: u64,
+    size: u64,
+    irq: Option<u32>,
+    boundary_id: &'a str,
+    side: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn patch_boot_dtb(
     data: &[u8],
     bootargs: Option<&str>,
     initrd: Option<(u64, u64)>,
     memory_size: Option<u64>,
     virtio_nodes: &[(u64, u64, u32)],
+    boundary_nodes: &[BoundaryDtSpec<'_>],
     pci: Option<&PciDtSpec>,
     reset_mmio: Option<u64>,
 ) -> Result<Vec<u8>, String> {
@@ -1180,6 +1190,49 @@ fn patch_boot_dtb(
         };
         for node in nodes {
             // Generated DTBs already carry the nodes; only add missing ones.
+            if parent.child(&node.name).is_none() {
+                parent.add_child(node);
+            }
+        }
+    }
+    if !boundary_nodes.is_empty() {
+        let plic = if boundary_nodes.iter().any(|node| node.irq.is_some()) {
+            Some(plic_phandle(&fdt.root).ok_or_else(|| "DTB has no PLIC phandle".to_string())?)
+        } else {
+            None
+        };
+        let nodes: Vec<Node> = boundary_nodes
+            .iter()
+            .map(|spec| {
+                let mut node = Node::new(format!("channel@{:x}", spec.base));
+                node.set_property(Property::strings(
+                    "compatible",
+                    &["rhetsim,boundary-channel"],
+                ));
+                node.set_property(Property::cells(
+                    "reg",
+                    &address_size_cells(spec.base, spec.size),
+                ));
+                if let (Some(irq), Some(plic)) = (spec.irq, plic) {
+                    node.set_property(Property::cells("interrupt-parent", &[plic]));
+                    node.set_property(Property::cells("interrupts", &[irq]));
+                }
+                node.set_property(Property::string("rhetsim,boundary-id", spec.boundary_id));
+                node.set_property(Property::string("rhetsim,side", spec.side));
+                node.set_property(Property::string("status", "okay"));
+                node
+            })
+            .collect();
+        let parent = match fdt
+            .root
+            .children
+            .iter()
+            .position(|child| child.name == "soc")
+        {
+            Some(index) => &mut fdt.root.children[index],
+            None => &mut fdt.root,
+        };
+        for node in nodes {
             if parent.child(&node.name).is_none() {
                 parent.add_child(node);
             }
@@ -1264,15 +1317,16 @@ fn find_test_node(node: &mut Node) -> Option<&mut Node> {
 }
 
 fn plic_phandle(node: &Node) -> Option<u32> {
-    let compatible = node.property("compatible")?;
-    let is_plic = compatible
-        .as_strings()
-        .is_some_and(|values| values.contains(&"riscv,plic0"))
-        || compatible.as_str() == Some("riscv,plic0");
-    if is_plic {
-        return node
-            .cells("phandle")
-            .and_then(|cells| cells.first().copied());
+    if let Some(compatible) = node.property("compatible") {
+        let is_plic = compatible
+            .as_strings()
+            .is_some_and(|values| values.contains(&"riscv,plic0"))
+            || compatible.as_str() == Some("riscv,plic0");
+        if is_plic {
+            return node
+                .cells("phandle")
+                .and_then(|cells| cells.first().copied());
+        }
     }
     node.children.iter().find_map(plic_phandle)
 }
@@ -1658,6 +1712,8 @@ pub(crate) struct BootPlan<'a> {
 
 /// Root-side boundary view prepared for the boot machine.
 struct BootRootBoundaryView {
+    boundary_id: String,
+    side: BoundarySideId,
     view_id: UnitId,
     window_base: u64,
     window_size: u64,
@@ -1670,6 +1726,8 @@ fn prepare_root_boundary_views(views: Vec<BootBoundaryView>) -> Vec<BootRootBoun
     views
         .into_iter()
         .map(|view| BootRootBoundaryView {
+            boundary_id: view.boundary_id,
+            side: view.side,
             view_id: view.view_id,
             window_base: view.window_base,
             window_size: view.window_size,
@@ -2188,12 +2246,23 @@ pub(crate) fn boot_riscv_linux(
     } else {
         0
     };
+    let boundary_dt: Vec<BoundaryDtSpec<'_>> = root_views
+        .iter()
+        .map(|view| BoundaryDtSpec {
+            base: view.window_base,
+            size: view.window_size,
+            irq: view.irq,
+            boundary_id: &view.boundary_id,
+            side: view.side.name(),
+        })
+        .collect();
     match patch_boot_dtb(
         &dtb_data,
         bootargs.as_deref(),
         initrd_range,
         memory_size,
         &virtio_nodes,
+        &boundary_dt,
         pci_spec.as_ref(),
         (test_base != 0).then_some(test_base),
     ) {
@@ -5497,6 +5566,8 @@ actions = ["on", "reset"]
             .children
             .power
             .is_always_on(&rhetsim_component::DomainPath::new("dpu0")));
+        assert_eq!(plan.children.root_views[0].boundary_id, "mbox0");
+        assert_eq!(plan.children.root_views[0].side, BoundarySideId::A);
         assert_eq!(plan.children.root_views[0].window_base, 0x1000_0000);
         assert_eq!(plan.children.root_views[0].irq, Some(1));
         assert_eq!(plan.children.boundaries[0].state(), BoundaryState::Created);
@@ -5644,5 +5715,72 @@ kind = "rhetsim-cpu-mock"
         assert_eq!(built.scopes[1].exec_units, 1);
         assert_eq!(built.platform.scopes().len(), 2);
         assert_eq!(built.exec_units.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod dtb_tests {
+    use super::*;
+
+    fn base_dtb() -> Vec<u8> {
+        let mut plic = Node::new("plic@c000000");
+        plic.set_property(Property::strings("compatible", &["riscv,plic0"]));
+        plic.set_property(Property::cells("phandle", &[7]));
+        let mut soc = Node::new("soc");
+        soc.add_child(plic);
+        let mut root = Node::new("");
+        root.add_child(soc);
+        Fdt { root }.to_bytes().expect("build base DTB")
+    }
+
+    #[test]
+    fn boundary_boot_dtb_node_is_generated() {
+        let base = Fdt::parse(&base_dtb()).expect("parse base");
+        assert!(plic_phandle(&base.root).is_some());
+        let specs = [BoundaryDtSpec {
+            base: 0x3000_0000,
+            size: 0x1000,
+            irq: Some(5),
+            boundary_id: "mbox0",
+            side: "a",
+        }];
+        let patched = patch_boot_dtb(&base_dtb(), None, None, None, &[], &specs, None, None)
+            .expect("patch DTB");
+        let fdt = Fdt::parse(&patched).expect("parse patched DTB");
+        let node = fdt.find("/soc/channel@30000000").expect("channel node");
+        assert_eq!(
+            node.property("compatible")
+                .and_then(|property| property.as_strings()),
+            Some(vec!["rhetsim,boundary-channel"])
+        );
+        assert_eq!(node.cells("reg"), Some(vec![0, 0x3000_0000, 0, 0x1000]));
+        assert_eq!(node.cells("interrupt-parent"), Some(vec![7]));
+        assert_eq!(node.cells("interrupts"), Some(vec![5]));
+        assert_eq!(node.string("rhetsim,boundary-id"), Some("mbox0"));
+        assert_eq!(node.string("rhetsim,side"), Some("a"));
+        assert_eq!(node.string("status"), Some("okay"));
+    }
+
+    #[test]
+    fn boundary_dtb_without_irq_omits_interrupts() {
+        let specs = [BoundaryDtSpec {
+            base: 0x3000_1000,
+            size: 0x1000,
+            irq: None,
+            boundary_id: "mbox1",
+            side: "b",
+        }];
+        let patched = patch_boot_dtb(&base_dtb(), None, None, None, &[], &specs, None, None)
+            .expect("patch DTB");
+        let fdt = Fdt::parse(&patched).expect("parse patched DTB");
+        let node = fdt.find("/soc/channel@30001000").expect("channel node");
+        assert_eq!(
+            node.property("compatible")
+                .and_then(|property| property.as_strings()),
+            Some(vec!["rhetsim,boundary-channel"])
+        );
+        assert!(node.property("interrupt-parent").is_none());
+        assert!(node.property("interrupts").is_none());
+        assert_eq!(node.string("rhetsim,side"), Some("b"));
     }
 }
