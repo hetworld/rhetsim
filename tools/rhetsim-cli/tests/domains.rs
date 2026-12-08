@@ -502,6 +502,59 @@ fn print_boot_plan_reports_root_and_active_child() {
     assert!(stdout.contains("addr=0x90000000"), "{stdout}");
 }
 
+fn two_hart_child_manifest() -> String {
+    ACTIVE_CHILD_BOOT
+        .replace("num_harts = 1", "num_harts = 2")
+        .replace("num_contexts = 2", "num_contexts = 4")
+        .replace(
+            "initiators = [\"cpu0\"]",
+            "initiators = [\"cpu0\", \"cpu1\"]",
+        )
+        .replace(
+            "[[domains.buses]]\nkind = \"mem\"",
+            "[[domains.units]]\nid = \"cpu1\"\nkind = \"rhetsim-cpu-riscv\"\n\
+             [domains.units.config]\nmem_base = 0x90000000\n\n\
+             [[domains.buses]]\nkind = \"mem\"",
+        )
+}
+
+#[test]
+fn print_boot_plan_reports_two_hart_active_child() {
+    let manifest = two_hart_child_manifest();
+    let path = fixture("active-child-boot-smp", &manifest);
+    let output = run(&[path.to_str().expect("path"), "--print-boot-plan"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(
+            "dpu0  role=active  execution=local(deterministic)  boot=domain  runnable=yes"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn print_boot_plan_marks_undersized_clint_not_runnable() {
+    let manifest = two_hart_child_manifest().replace("num_harts = 2", "num_harts = 1");
+    let path = fixture("active-child-boot-smp-clint", &manifest);
+    let output = run(&[path.to_str().expect("path"), "--print-boot-plan"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("runnable=no"), "{stdout}");
+    assert!(
+        stdout.contains("CLINT num_harts 1 is smaller than the 2 CPU units"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn print_boot_plan_rejects_conflicting_flags() {
     let path = fixture("active-child-boot", ACTIVE_CHILD_BOOT);

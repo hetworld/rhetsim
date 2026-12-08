@@ -375,9 +375,53 @@ fn active_child_reason(
             ));
         }
     }
-    if (cpu, dram, clint, plic, uart) != (1, 1, 1, 1, 1) {
+    if cpu == 0 || (dram, clint, plic, uart) != (1, 1, 1, 1) {
         return Some(format!(
-            "active child boot requires exactly one CPU/DRAM/CLINT/PLIC/UART unit (found {cpu}/{dram}/{clint}/{plic}/{uart})"
+            "active child boot requires at least one CPU and exactly one DRAM/CLINT/PLIC/UART unit (found {cpu}/{dram}/{clint}/{plic}/{uart})"
+        ));
+    }
+    let mut cpu_mem_base = None;
+    for unit in view.units_of_kind("rhetsim-cpu-riscv") {
+        let mem_base = unit
+            .config
+            .get("mem_base")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(dram_base);
+        match cpu_mem_base {
+            None => cpu_mem_base = Some(mem_base),
+            Some(existing) if existing != mem_base => {
+                return Some(format!(
+                    "active child CPU '{}' mem_base 0x{mem_base:x} differs from the first CPU mem_base 0x{existing:x}",
+                    unit.id
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let clint_unit = view
+        .first_of_kind("rhetsim-intc-clint")
+        .expect("unit counts were checked above");
+    let num_harts = clint_unit
+        .config
+        .get("num_harts")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(1);
+    if num_harts < cpu as u64 {
+        return Some(format!(
+            "active child CLINT num_harts {num_harts} is smaller than the {cpu} CPU units"
+        ));
+    }
+    let plic_unit = view
+        .first_of_kind("rhetsim-intc-plic")
+        .expect("unit counts were checked above");
+    let num_contexts = plic_unit
+        .config
+        .get("num_contexts")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(2);
+    if num_contexts < (cpu as u64) * 2 {
+        return Some(format!(
+            "active child PLIC num_contexts {num_contexts} is smaller than 2 x {cpu} harts"
         ));
     }
     let mem_buses = view
@@ -431,19 +475,9 @@ fn active_child_reason(
             .get("num_sources")
             .and_then(|value| value.as_u64())
             .unwrap_or(64);
-        let contexts = plic
-            .config
-            .get("num_contexts")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(2);
         if uart_irq >= sources {
             return Some(format!(
                 "active child UART IRQ {uart_irq} is outside PLIC sources 1..{sources}"
-            ));
-        }
-        if contexts < 2 {
-            return Some(format!(
-                "active child Linux requires at least 2 PLIC contexts (found {contexts})"
             ));
         }
     }

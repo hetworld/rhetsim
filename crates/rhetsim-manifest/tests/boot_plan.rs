@@ -87,6 +87,68 @@ id = "dpu-irq"
 connections = [{ from = "uart0", to = "plic0", irq = 1 }]
 "#;
 
+fn child_units_smp(num_harts: u64, num_contexts: u64, cpu1_mem_base: u64) -> String {
+    format!(
+        r#"
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+[domains.units.config]
+base = 0x90000000
+size_mb = 1
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+[domains.units.config]
+base = 0x94000000
+num_harts = {num_harts}
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+[domains.units.config]
+base = 0x95000000
+num_sources = 8
+num_contexts = {num_contexts}
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+[domains.units.config]
+base = 0x96000000
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
+[domains.units.config]
+mem_base = 0x90000000
+
+[[domains.units]]
+id = "cpu1"
+kind = "rhetsim-cpu-riscv"
+[domains.units.config]
+mem_base = 0x{cpu1_mem_base:x}
+
+[[domains.buses]]
+kind = "mem"
+id = "dpu-bus"
+initiators = ["cpu0", "cpu1"]
+targets = [
+  {{ unit = "dram0", base = 0x90000000, size = 1048576 }},
+  {{ unit = "clint0", base = 0x94000000, size = 65536 }},
+  {{ unit = "plic0", base = 0x95000000, size = 4194304 }},
+  {{ unit = "uart0", base = 0x96000000, size = 4096 }},
+]
+
+[[domains.buses]]
+kind = "irq"
+id = "dpu-irq"
+connections = [{{ from = "uart0", to = "plic0", irq = 1 }}]
+"#
+    )
+}
+
 fn parse(text: &str) -> rhetsim_manifest::ExpandedManifest {
     let loaded = load_document_from_str(text).expect("parse manifest");
     match loaded.document {
@@ -407,4 +469,103 @@ firmware_addr = 0x80000000
     assert!(firmware.declared_path.is_none());
     assert!(firmware.resolved_path.is_none());
     assert_eq!(firmware.addr, Some(0x8000_0000));
+}
+
+#[test]
+fn active_child_accepts_multiple_cpus() {
+    let units = child_units_smp(2, 4, 0x90000000);
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+firmware = "dpu.bin"
+kernel = "Image"
+firmware_addr = 0x90000000
+kernel_addr = 0x90080000
+dtb_addr = 0x900C0000
+"#,
+            &units,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(child.runnable, "{:?}", child.reason);
+    assert!(child.dtb_generated);
+}
+
+#[test]
+fn active_child_rejects_too_few_clint_harts() {
+    let units = child_units_smp(1, 4, 0x90000000);
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+firmware = "dpu.bin"
+firmware_addr = 0x90000000
+"#,
+            &units,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(!child.runnable);
+    assert!(child
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("CLINT num_harts 1 is smaller than the 2 CPU units"));
+}
+
+#[test]
+fn active_child_rejects_too_few_plic_contexts() {
+    let units = child_units_smp(2, 2, 0x90000000);
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+firmware = "dpu.bin"
+firmware_addr = 0x90000000
+"#,
+            &units,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(!child.runnable);
+    assert!(child
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("PLIC num_contexts 2 is smaller than 2 x 2 harts"));
+}
+
+#[test]
+fn active_child_rejects_mixed_cpu_mem_bases() {
+    let units = child_units_smp(2, 4, 0x91000000);
+    let expanded = load(
+        "",
+        &active_child(
+            r#"{ local = "deterministic" }"#,
+            r#"
+[domains.boot]
+firmware = "dpu.bin"
+firmware_addr = 0x90000000
+"#,
+            &units,
+        ),
+    );
+    let plan = plan_boot_assets(&expanded, Path::new(".")).expect("plan");
+    let child = plan.domain(&DomainPath::new("dpu0")).expect("child");
+    assert!(!child.runnable);
+    assert!(child
+        .reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("mem_base 0x91000000 differs"));
 }

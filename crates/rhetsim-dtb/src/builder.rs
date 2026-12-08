@@ -859,6 +859,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_undersized_clint_for_multiple_cpus() {
+        let mut manifest = socketed_manifest(&[0, 0]);
+        for unit in &mut manifest.units {
+            if unit.kind == "rhetsim-intc-clint" {
+                unit.config["num_harts"] = serde_json::json!(1);
+            }
+        }
+        let error = build_error(&manifest);
+        assert!(
+            error.contains("CLINT num_harts 1 is smaller than the 2 CPU units"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_undersized_plic_for_multiple_cpus() {
+        let mut manifest = socketed_manifest(&[0, 0]);
+        for unit in &mut manifest.units {
+            if unit.kind == "rhetsim-intc-plic" {
+                unit.config["num_contexts"] = serde_json::json!(2);
+            }
+        }
+        let error = build_error(&manifest);
+        assert!(
+            error.contains("PLIC num_contexts 2 is smaller than 2 x 2 harts"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn builds_multi_socket_cpu_map() {
         let fdt = build_with_sockets(&[0, 0, 1, 1]);
         for path in [

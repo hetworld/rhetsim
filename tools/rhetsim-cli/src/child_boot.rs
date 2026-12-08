@@ -67,7 +67,7 @@ pub(crate) struct ChildMachine {
     pub(crate) path: DomainPath,
     /// Scope that gates execution.
     pub(crate) scope: ScopeId,
-    /// Child hart(s); exactly one in F1.9.
+    /// Child harts, one per CPU unit in declaration order.
     pub(crate) cpus: Vec<RiscvCpu>,
     /// Child CLINT.
     pub(crate) clint: Arc<Clint>,
@@ -93,9 +93,11 @@ impl ChildMachine {
         jit: bool,
     ) -> Result<Self, String> {
         let path = view.path().clone();
-        let cpu_desc = view
-            .first_of_kind("rhetsim-cpu-riscv")
-            .ok_or_else(|| format!("child '{}' has no CPU", path.as_str()))?;
+        let cpu_descs: Vec<_> = view.units_of_kind("rhetsim-cpu-riscv").collect();
+        if cpu_descs.is_empty() {
+            return Err(format!("child '{}' has no CPU", path.as_str()));
+        }
+        let hart_count = cpu_descs.len();
         let dram_desc = view
             .first_of_kind("rhetsim-mem-dram")
             .ok_or_else(|| format!("child '{}' has no DRAM", path.as_str()))?;
@@ -150,13 +152,15 @@ impl ChildMachine {
         let uart_shift = cfg_u64(&uart_desc.config, "reg_shift", 0) as u32;
         let uart = build_boot_uart(&uart_desc.id, uart_shift, &path, manifest_dir)?;
 
+        let clint_harts = cfg_usize(&clint_desc.config, "num_harts", hart_count).max(hart_count);
         let clint = Arc::new(Clint::new(
             path.qualify(&clint_desc.id).as_str(),
-            1,
+            clint_harts,
             clint_base,
         ));
         let plic_sources = cfg_usize(&plic_desc.config, "num_sources", 64);
-        let plic_contexts = cfg_usize(&plic_desc.config, "num_contexts", 2).max(2);
+        let plic_contexts =
+            cfg_usize(&plic_desc.config, "num_contexts", hart_count * 2).max(hart_count * 2);
         let plic = Arc::new(Plic::new(
             path.qualify(&plic_desc.id).as_str(),
             plic_sources,
@@ -269,48 +273,65 @@ impl ChildMachine {
                 })?;
         }
 
-        let cpu_type = cfg_riscv_cpu_type(&cpu_desc.config)?;
-        let mem_base = cfg_u64(&cpu_desc.config, "mem_base", dram_base);
         let bus = Arc::new(bus);
-        let mut cpu = RiscvCpu::with_bus_type(
-            path.qualify(&cpu_desc.id).as_str(),
-            Arc::clone(&bus),
-            mem_base,
-            cpu_type,
-        );
-        let time_clint = Arc::clone(&clint);
-        cpu.set_time_source(Arc::new(move || time_clint.mtime()));
-        cpu.set_hartid(0);
-        cpu.set_initiator(0);
-        cpu.set_irq_line(
-            RiscvIrqLine::MTimer,
-            Arc::new(ClintLine::new(Arc::clone(&clint), 0, true)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::MSoft,
-            Arc::new(ClintLine::new(Arc::clone(&clint), 0, false)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::MExt,
-            Arc::new(PlicContextLine::new(Arc::clone(&plic), 0)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::SExt,
-            Arc::new(PlicContextLine::new(Arc::clone(&plic), 1)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::SSoft,
-            Arc::new(ClintLine::new_supervisor_soft(Arc::clone(&clint), 0)),
-        );
-        cpu.set_irq_line(
-            RiscvIrqLine::STimer,
-            Arc::new(ClintLine::new_supervisor_timer(Arc::clone(&clint), 0)),
-        );
-        if !jit {
-            cpu.set_jit_enabled(false);
-        }
         let (dram_ptr, host_base, host_size) = dram_host.host_info();
-        cpu.set_dram_direct(dram_ptr, host_base, host_size);
+        let mut cpus = Vec::with_capacity(hart_count);
+        let mut shared_mem_base = None;
+        for (hart, desc) in cpu_descs.iter().enumerate() {
+            let cpu_type = cfg_riscv_cpu_type(&desc.config)?;
+            let hart_mem_base = cfg_u64(&desc.config, "mem_base", dram_base);
+            match shared_mem_base {
+                None => shared_mem_base = Some(hart_mem_base),
+                Some(existing) if existing != hart_mem_base => {
+                    return Err(format!(
+                        "child '{}': CPU '{}' mem_base 0x{hart_mem_base:x} differs from the first CPU mem_base 0x{existing:x}",
+                        path.as_str(),
+                        desc.id
+                    ));
+                }
+                Some(_) => {}
+            }
+            let mut cpu = RiscvCpu::with_bus_type(
+                path.qualify(&desc.id).as_str(),
+                Arc::clone(&bus),
+                hart_mem_base,
+                cpu_type,
+            );
+            let time_clint = Arc::clone(&clint);
+            cpu.set_time_source(Arc::new(move || time_clint.mtime()));
+            cpu.set_hartid(hart as u64);
+            cpu.set_initiator(hart as u32);
+            cpu.set_irq_line(
+                RiscvIrqLine::MTimer,
+                Arc::new(ClintLine::new(Arc::clone(&clint), hart, true)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MSoft,
+                Arc::new(ClintLine::new(Arc::clone(&clint), hart, false)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MExt,
+                Arc::new(PlicContextLine::new(Arc::clone(&plic), hart * 2)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::SExt,
+                Arc::new(PlicContextLine::new(Arc::clone(&plic), hart * 2 + 1)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::SSoft,
+                Arc::new(ClintLine::new_supervisor_soft(Arc::clone(&clint), hart)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::STimer,
+                Arc::new(ClintLine::new_supervisor_timer(Arc::clone(&clint), hart)),
+            );
+            if !jit {
+                cpu.set_jit_enabled(false);
+            }
+            cpu.set_dram_direct(dram_ptr, host_base, host_size);
+            cpus.push(cpu);
+        }
+        let mem_base = shared_mem_base.expect("at least one CPU was checked above");
         // Prove the BootDesc is the asset authority for this machine even when
         // the caller pre-resolved the path.
         if boot.firmware.is_none() {
@@ -323,7 +344,7 @@ impl ChildMachine {
         Ok(Self {
             path,
             scope,
-            cpus: vec![cpu],
+            cpus,
             clint,
             uart,
             steps: 0,
@@ -538,7 +559,9 @@ impl ChildMachine {
         if assets.kernel.is_some() {
             self.load_linux(assets)
         } else {
-            self.load_firmware(&assets.firmware, Some(assets.firmware_addr))
+            let entry = self.load_firmware(&assets.firmware, Some(assets.firmware_addr))?;
+            self.boot_harts(entry, 0);
+            Ok(entry)
         }
     }
 
@@ -621,7 +644,7 @@ pub(crate) fn prepare_child_dtb(
             .map_err(|error| format!("child DTB: {error}"))?;
         if nodes != cpus {
             return Err(format!(
-                "child DTB has {nodes} CPU node(s) but the domain has {cpus}; F1.11.1 requires one hart"
+                "child DTB has {nodes} CPU node(s) but the domain has {cpus}"
             ));
         }
         return patch_chosen_bytes(
@@ -836,8 +859,9 @@ mod tests {
         program.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
 
-    fn child_view() -> (rhetsim_manifest::ExpandedManifest, DomainPath) {
-        let text = r#"
+    fn child_view_with(cpus: usize) -> (rhetsim_manifest::ExpandedManifest, DomainPath) {
+        let mut text = String::from(
+            r#"
 schema_version = 2
 name = "child-machine"
 
@@ -896,12 +920,46 @@ targets = [
   { unit = "plic0", base = 0x95000000, size = 4194304 },
   { unit = "uart0", base = 0x10000000, size = 4096 },
 ]
-"#;
-        let loaded = load_document_from_str(text).expect("manifest");
+"#,
+        );
+        if cpus > 1 {
+            let extra_cpus: String = (1..cpus)
+                .map(|hart| {
+                    format!(
+                        r#"
+[[domains.units]]
+id = "cpu{hart}"
+kind = "rhetsim-cpu-riscv"
+[domains.units.config]
+mem_base = 0x90000000
+"#
+                    )
+                })
+                .collect();
+            text = text.replace(
+                "[[domains.buses]]\nkind = \"mem\"",
+                &format!("{extra_cpus}\n[[domains.buses]]\nkind = \"mem\""),
+            );
+            let initiators = (0..cpus)
+                .map(|hart| format!("\"cpu{hart}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text = text.replace(
+                "initiators = [\"cpu0\"]",
+                &format!("initiators = [{initiators}]"),
+            );
+            text = text.replace("num_harts = 1", &format!("num_harts = {cpus}"));
+            text = text.replace("num_contexts = 2", &format!("num_contexts = {}", cpus * 2));
+        }
+        let loaded = load_document_from_str(&text).expect("manifest");
         let ManifestDocument::Expanded(expanded) = loaded.document else {
             panic!("expected expanded manifest");
         };
         (expanded, DomainPath::new("dpu0"))
+    }
+
+    fn child_view() -> (rhetsim_manifest::ExpandedManifest, DomainPath) {
+        child_view_with(1)
     }
 
     #[test]
@@ -1014,6 +1072,88 @@ targets = [
         assert_eq!(machine.cpus[0].pc(), 0x9000_0000);
         assert_eq!(machine.cpus[0].reg(10), 0);
         assert_eq!(machine.cpus[0].reg(11), 0x900C_0000);
+    }
+
+    #[test]
+    fn boots_a_two_hart_bare_metal_child() {
+        let (expanded, path) = child_view_with(2);
+        let view = DomainView::at(&expanded, &path).expect("child view");
+        let boot = view.boot().expect("child boot").clone();
+        let mut machine =
+            ChildMachine::build(&view, &boot, &[], 0, Path::new("."), true).expect("machine");
+        assert_eq!(machine.cpus.len(), 2);
+        let assets = ChildBootAssets::bare_metal(hello_program(), 0x9000_0000);
+        let entry = machine.boot(&assets).expect("boot assets");
+        assert_eq!(entry, 0x9000_0000);
+        for (hart, cpu) in machine.cpus.iter().enumerate() {
+            assert_eq!(cpu.pc(), 0x9000_0000);
+            assert_eq!(cpu.reg(10), hart as u64);
+            assert_eq!(cpu.reg(11), 0);
+        }
+        let retired = machine.exec(10_000).expect("exec");
+        assert_eq!(retired, 84);
+        assert!(machine.all_halted());
+        assert_eq!(
+            machine.drain_uart(),
+            b"Hello from RhetSim!\nHello from RhetSim!\n"
+        );
+        machine.tick(10);
+        machine.wake_idle_harts(10);
+        let _ = machine.next_timer_delta();
+    }
+
+    #[test]
+    fn linux_boot_sets_dtb_and_hartid_per_hart() {
+        let (expanded, path) = child_view_with(2);
+        let view = DomainView::at(&expanded, &path).expect("child view");
+        let boot = view.boot().expect("child boot").clone();
+        let dtb = prepare_child_dtb(&view, None, "console=ttyS0", None, 0x900C_0000)
+            .expect("generated DTB");
+        let assets = ChildBootAssets {
+            firmware: hello_program(),
+            firmware_addr: 0x9000_0000,
+            kernel: Some(vec![0x13, 0, 0, 0]),
+            kernel_addr: Some(0x9008_0000),
+            dtb,
+            dtb_addr: 0x900C_0000,
+            dtb_generated: true,
+            initrd: None,
+            initrd_addr: None,
+        };
+        let mut machine =
+            ChildMachine::build(&view, &boot, &[], 0, Path::new("."), true).expect("machine");
+        assert_eq!(machine.cpus.len(), 2);
+        let entry = machine.boot(&assets).expect("boot assets");
+        for (hart, cpu) in machine.cpus.iter().enumerate() {
+            assert_eq!(cpu.pc(), entry);
+            assert_eq!(cpu.reg(10), hart as u64);
+            assert_eq!(cpu.reg(11), 0x900C_0000);
+        }
+    }
+
+    #[test]
+    fn mixed_cpu_mem_bases_are_rejected_by_build() {
+        let (mut expanded, path) = child_view_with(2);
+        for domain in &mut expanded.domains {
+            if domain.id != "dpu0" {
+                continue;
+            }
+            for unit in &mut domain.units {
+                if unit.id == "cpu1" {
+                    unit.config["mem_base"] = serde_json::json!(0x9100_0000u64);
+                }
+            }
+        }
+        let view = DomainView::at(&expanded, &path).expect("child view");
+        let boot = view.boot().expect("child boot").clone();
+        let error = match ChildMachine::build(&view, &boot, &[], 0, Path::new("."), true) {
+            Ok(_) => panic!("mixed CPU mem_base was accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("differs from the first CPU mem_base"),
+            "{error}"
+        );
     }
 
     #[test]
