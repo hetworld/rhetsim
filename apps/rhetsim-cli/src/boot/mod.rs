@@ -1,5 +1,6 @@
 //! Boot orchestration: child machines, power transitions and sequences.
 
+pub(crate) mod assets;
 pub(crate) mod child;
 pub(crate) mod children;
 pub(crate) mod console;
