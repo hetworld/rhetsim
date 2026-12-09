@@ -24,6 +24,7 @@ use tracing_subscriber::prelude::*;
 const LOG_TARGETS: &[&str] = &[
     "cli",
     "platform",
+    "fidelity",
     "boot",
     "loader",
     "console",

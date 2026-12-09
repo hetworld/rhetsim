@@ -150,7 +150,13 @@ impl ChildMachine {
             manifest_dir,
         )?;
         let uart_shift = cfg_u64(&uart_desc.config, "reg_shift", 0) as u32;
-        let uart = build_boot_uart(&uart_desc.id, uart_shift, &path, manifest_dir)?;
+        let uart = build_boot_uart(
+            Some(uart_desc),
+            &uart_desc.id,
+            uart_shift,
+            &path,
+            manifest_dir,
+        )?;
 
         let clint_harts = cfg_usize(&clint_desc.config, "num_harts", hart_count).max(hart_count);
         let clint = Arc::new(Clint::new(

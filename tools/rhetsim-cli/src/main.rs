@@ -377,9 +377,11 @@ fn main() {
         apply_fidelity_for(&mut loaded.document, &pairs);
     }
 
+    let mut fidelity_warnings = Vec::new();
+
     // The KPU has two implementations behind the same MMIO contract. A build
-    // or instance can pin one in the manifest; the flag is the test/experiment
-    // override and has the same rewrite semantics as --fidelity.
+    // or instance can pin one in the manifest; the flag is the deprecated
+    // test/experiment override and maps onto a per-kind fidelity.
     if let Some(model) = parsed.str("--k230-kpu-model") {
         if model != "functional" && model != "performance" {
             error!(
@@ -388,11 +390,15 @@ fn main() {
             );
             std::process::exit(2);
         }
-        apply_kind_config_override(&mut loaded.document, "rhetsim-accel-kpu", "model", &model);
+        apply_kind_model_override(
+            &mut loaded.document,
+            "rhetsim-accel-kpu",
+            &model,
+            &mut fidelity_warnings,
+        );
     }
 
-    // The AI2D has the same two-implementation contract as the KPU; the flag
-    // rewrites the unit config before the flat manifest is built.
+    // The AI2D has the same two-implementation contract as the KPU.
     if let Some(model) = parsed.str("--k230-ai2d-model") {
         if model != "functional" && model != "performance" {
             error!(
@@ -401,10 +407,14 @@ fn main() {
             );
             std::process::exit(2);
         }
-        apply_kind_config_override(&mut loaded.document, "rhetsim-accel-ai2d", "model", &model);
+        apply_kind_model_override(
+            &mut loaded.document,
+            "rhetsim-accel-ai2d",
+            &model,
+            &mut fidelity_warnings,
+        );
     }
 
-    let mut fidelity_warnings = Vec::new();
     if let Err(error) = rhetsim_manifest::fidelity::normalize_legacy_fidelity(
         &mut loaded.document,
         &mut fidelity_warnings,
@@ -1747,8 +1757,38 @@ pub(crate) fn realize_boot_unit(
     guard.realize(&mut ctx).map_err(|error| error.to_string())
 }
 
+/// Resolve a boot unit's fidelity against its component class.
+fn boot_fidelity(
+    desc: &ExpandedUnit,
+    class: &rhetsim_component::class::ComponentClass,
+) -> Result<FidelityLevel, String> {
+    let mut warnings = Vec::new();
+    let level = rhetsim_manifest::fidelity::resolve_fidelity(
+        &desc.id,
+        &desc.kind,
+        desc.fidelity,
+        &class.fidelities,
+        &mut warnings,
+    )
+    .map_err(|error| error.to_string())?;
+    for warning in warnings {
+        warn!(target: "fidelity", "{}", warning);
+    }
+    Ok(level)
+}
+
+/// Resolve a boot unit's fidelity using the built-in catalog.
+fn boot_unit_fidelity(desc: &ExpandedUnit) -> Result<FidelityLevel, String> {
+    let catalog = rhetsim_components::builtin_catalog().map_err(|error| error.to_string())?;
+    let class = catalog
+        .get(&desc.kind)
+        .ok_or_else(|| format!("component kind '{}' is not registered", desc.kind))?;
+    boot_fidelity(desc, class)
+}
+
 /// Build a boot UART through the component catalog.
 fn build_boot_uart(
+    desc: Option<&ExpandedUnit>,
     id: &str,
     shift: u32,
     domain: &rhetsim_component::DomainPath,
@@ -1758,7 +1798,11 @@ fn build_boot_uart(
     let class = catalog
         .get("rhetsim-io-uart")
         .ok_or_else(|| "UART class is not registered".to_string())?;
-    let rhetsim_component::ComponentFactory::Unit(factory) = &class.factory else {
+    let fidelity = match desc {
+        Some(desc) => boot_fidelity(desc, class)?,
+        None => FidelityLevel::Functional,
+    };
+    let rhetsim_component::ComponentFactory::Unit(factory) = class.factory_for(fidelity) else {
         return Err("rhetsim-io-uart is not a unit class".to_string());
     };
     let unit_id = UnitId::new(id);
@@ -1770,7 +1814,7 @@ fn build_boot_uart(
         config: &config,
         backend: Default::default(),
         timing: Default::default(),
-        fidelity: FidelityLevel::Functional,
+        fidelity,
         manifest_dir,
         mem_bus: None,
         clock: None,
@@ -1801,16 +1845,13 @@ fn build_boot_npu(
         desc.config = serde_json::json!({});
     }
     desc.config["base"] = serde_json::json!(base);
-    let fidelity = desc
-        .fidelity
-        .map(FidelityRequest::level)
-        .unwrap_or_default();
 
     let catalog = rhetsim_components::builtin_catalog().map_err(|error| error.to_string())?;
     let class = catalog
         .get("rhetsim-accel-npu")
         .ok_or_else(|| "NPU class is not registered".to_string())?;
-    let rhetsim_component::ComponentFactory::Unit(factory) = &class.factory else {
+    let fidelity = boot_fidelity(&desc, class)?;
+    let rhetsim_component::ComponentFactory::Unit(factory) = class.factory_for(fidelity) else {
         return Err("rhetsim-accel-npu is not a unit class".to_string());
     };
     let unit_id = UnitId::new(desc.id.clone());
@@ -1853,7 +1894,8 @@ fn build_boot_dram(
     let class = catalog
         .get("rhetsim-mem-dram")
         .ok_or_else(|| "DRAM class is not registered".to_string())?;
-    let rhetsim_component::ComponentFactory::Memory(factory) = &class.factory else {
+    let fidelity = boot_fidelity(&desc, class)?;
+    let rhetsim_component::ComponentFactory::Memory(factory) = class.factory_for(fidelity) else {
         return Err("rhetsim-mem-dram is not a memory class".to_string());
     };
     let id = rhetsim_core::unit::UnitId::new(desc.id.clone());
@@ -1864,7 +1906,7 @@ fn build_boot_dram(
         config: &desc.config,
         backend: desc.backend,
         timing: desc.timing,
-        fidelity: FidelityLevel::Functional,
+        fidelity,
         manifest_dir,
         mem_bus: None,
         clock: None,
@@ -2746,6 +2788,7 @@ pub(crate) fn boot_riscv_linux(
     // reg-io-width=4); plain 16550 units keep the byte-spaced default.
     let uart_shift = view.unit_config_u64("uart0", "reg_shift", 0) as u32;
     let boot_uart = match build_boot_uart(
+        view.unit("uart0"),
         "uart0",
         uart_shift,
         &rhetsim_component::DomainPath::root(),
@@ -3044,6 +3087,7 @@ pub(crate) fn boot_riscv_linux(
             let shift = view.unit_config_u64(&aux_uart_id, "reg_shift", 0) as u32;
             let base = view.target_base(&aux_uart_id).unwrap_or(0x9140_3000);
             let aux = match build_boot_uart(
+                view.unit(&aux_uart_id),
                 &aux_uart_id,
                 shift,
                 &rhetsim_component::DomainPath::root(),
@@ -3283,13 +3327,15 @@ pub(crate) fn boot_riscv_linux(
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x8040_0000);
             let irq = view.irq_number(&desc.id).unwrap_or(189);
-            let model = desc
-                .config
-                .get("model")
-                .and_then(|value| value.as_str())
-                .unwrap_or("functional");
-            match model {
-                "functional" => {
+            let fidelity = match boot_unit_fidelity(desc) {
+                Ok(level) => level,
+                Err(error) => {
+                    error!(target: "boot", "KPU fidelity: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match fidelity {
+                FidelityLevel::Functional => {
                     let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
                     kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
                     kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
@@ -3303,23 +3349,7 @@ pub(crate) fn boot_riscv_linux(
                     .unwrap();
                     kpu_unit = Some(KpuUnit::Functional(kpu));
                 }
-                "performance" => {
-                    let profile = desc
-                        .config
-                        .get("timing_profile")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("balanced");
-                    let level = match profile {
-                        "balanced" | "loose" | "analytical" => FidelityLevel::Loose,
-                        "accurate" | "approximate" => FidelityLevel::Approximate,
-                        other => {
-                            error!(
-                                target: "boot",
-                                "unknown KPU timing_profile '{other}' (expected balanced or accurate)"
-                            );
-                            std::process::exit(2);
-                        }
-                    };
+                level => {
                     let timing = rhetsim_perf_kpu::timing::KpuTiming::for_fidelity(level)
                         .expect("timed fidelity level")
                         .with_config(&desc.config);
@@ -3342,13 +3372,6 @@ pub(crate) fn boot_riscv_linux(
                     .unwrap();
                     kpu_unit = Some(KpuUnit::Performance(kpu));
                 }
-                other => {
-                    error!(
-                        target: "boot",
-                        "unknown KPU model '{other}' (expected functional or performance)"
-                    );
-                    std::process::exit(2);
-                }
             }
             info!(
                 target: "boot",
@@ -3368,13 +3391,15 @@ pub(crate) fn boot_riscv_linux(
                 .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
                 .unwrap_or(0x8040_0C00);
             let irq = view.irq_number(&desc.id).unwrap_or(191);
-            let model = desc
-                .config
-                .get("model")
-                .and_then(|value| value.as_str())
-                .unwrap_or("functional");
-            match model {
-                "functional" => {
+            let fidelity = match boot_unit_fidelity(desc) {
+                Ok(level) => level,
+                Err(error) => {
+                    error!(target: "boot", "AI2D fidelity: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match fidelity {
+                FidelityLevel::Functional => {
                     let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
                     ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
                     ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
@@ -3388,23 +3413,7 @@ pub(crate) fn boot_riscv_linux(
                     .unwrap();
                     ai2d_unit = Some(Ai2dUnit::Functional(ai2d));
                 }
-                "performance" => {
-                    let profile = desc
-                        .config
-                        .get("timing_profile")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("balanced");
-                    let level = match profile {
-                        "balanced" | "loose" | "analytical" => FidelityLevel::Loose,
-                        "accurate" | "approximate" => FidelityLevel::Approximate,
-                        other => {
-                            error!(
-                                target: "boot",
-                                "unknown AI2D timing_profile '{other}' (expected balanced or accurate)"
-                            );
-                            std::process::exit(2);
-                        }
-                    };
+                level => {
                     let timing = rhetsim_perf_ai2d::Ai2dTiming::for_fidelity(level)
                         .expect("timed fidelity level")
                         .with_config(&desc.config);
@@ -3426,13 +3435,6 @@ pub(crate) fn boot_riscv_linux(
                     )
                     .unwrap();
                     ai2d_unit = Some(Ai2dUnit::Performance(ai2d));
-                }
-                other => {
-                    error!(
-                        target: "boot",
-                        "unknown AI2D model '{other}' (expected functional or performance)"
-                    );
-                    std::process::exit(2);
                 }
             }
             info!(
@@ -5500,26 +5502,58 @@ fn apply_fidelity_for(document: &mut ManifestDocument, pairs: &[(String, Fidelit
     }
 }
 
-fn apply_kind_config_override(document: &mut ManifestDocument, kind: &str, key: &str, value: &str) {
-    let apply = |unit_kind: &str, config: &mut serde_json::Value| {
+fn apply_kind_model_override(
+    document: &mut ManifestDocument,
+    kind: &str,
+    model: &str,
+    warnings: &mut Vec<String>,
+) {
+    let mut apply = |id: &str,
+                     unit_kind: &str,
+                     config: &mut serde_json::Value,
+                     fidelity: &mut Option<FidelityRequest>| {
         if unit_kind != kind {
             return;
         }
         if !config.is_object() {
             *config = serde_json::json!({});
         }
-        config[key] = serde_json::Value::String(value.to_string());
+        config["model"] = serde_json::Value::String(model.to_string());
+        let profile = config
+            .get("timing_profile")
+            .and_then(|value| value.as_str());
+        let request = match model {
+            "functional" => FidelityRequest::Functional,
+            _ => match profile {
+                Some("accurate") | Some("approximate") => FidelityRequest::Accurate,
+                _ => FidelityRequest::Balanced,
+            },
+        };
+        *fidelity = Some(request);
+        warnings.push(format!(
+            "unit '{}': deprecated --k230-*-model mapped to fidelity '{}'; use --fidelity-for instead",
+            id,
+            request.name()
+        ));
     };
     match document {
         ManifestDocument::Author(manifest) => {
             for unit in &mut manifest.units {
-                apply(&unit.kind, &mut unit.config);
+                apply(&unit.id, &unit.kind, &mut unit.config, &mut unit.fidelity);
+            }
+            for template in &mut manifest.templates {
+                apply(
+                    &template.id,
+                    &template.kind,
+                    &mut template.config,
+                    &mut template.fidelity,
+                );
             }
         }
         ManifestDocument::Expanded(expanded) => {
             for domain in &mut expanded.domains {
                 for unit in &mut domain.units {
-                    apply(&unit.kind, &mut unit.config);
+                    apply(&unit.id, &unit.kind, &mut unit.config, &mut unit.fidelity);
                 }
             }
         }
