@@ -647,6 +647,15 @@ impl Platform {
         }
 
         let transition = self.power.begin(target, action)?;
+        let gate = self.domain_run_gates.get(target).cloned();
+        if let Some(gate) = &gate {
+            match action {
+                PowerAction::Off => gate.quiesce(),
+                PowerAction::Suspend => gate.suspend(),
+                PowerAction::Reset => gate.request_reset(),
+                PowerAction::On | PowerAction::Resume => {}
+            }
+        }
         let result = (|| {
             if action == PowerAction::Reset {
                 crate::power_runtime::reset_boundaries_touching(&mut self.boundaries, target)?;
@@ -654,10 +663,43 @@ impl Platform {
             for scope in self.scopes_for_domain(target) {
                 crate::power_runtime::apply_scope_power(&mut self.scopes, scope, action)?;
             }
+            if let Some(gate) = &gate {
+                if matches!(
+                    action,
+                    PowerAction::On | PowerAction::Resume | PowerAction::Reset
+                ) {
+                    gate.resume();
+                }
+            }
             Ok(())
         })();
+        if result.is_ok() {
+            self.publish_power_states();
+        }
         self.power.finish(&transition, result.is_ok());
         result
+    }
+
+    /// Publish every boundary side's peer-domain power state.
+    fn publish_power_states(&mut self) {
+        for boundary in &mut self.boundaries {
+            if !boundary
+                .capabilities()
+                .contains(BoundaryCapabilities::POWER_CONTROL)
+            {
+                continue;
+            }
+            let peers = {
+                let sides = boundary.sides();
+                [sides[0].domain.clone(), sides[1].domain.clone()]
+            };
+            for side in [BoundarySideId::A, BoundarySideId::B] {
+                let peer = &peers[side.peer().index()];
+                if let Some(state) = self.power.state(peer) {
+                    let _ = boundary.set_power_state(side, state);
+                }
+            }
+        }
     }
 
     /// Root unit registry (compatibility accessor).

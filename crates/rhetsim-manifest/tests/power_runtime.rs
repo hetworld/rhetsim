@@ -1,18 +1,20 @@
 //! F1.6 — platform PowerManager integration tests.
 
 use rhetsim_component::{
-    ComponentCatalog, ComponentCategory, ComponentClass, DomainPath, PowerAction,
+    ComponentCatalog, ComponentCategory, ComponentClass, DomainPath, ExecutionScopeState,
+    PowerAction,
 };
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::OmniError;
 use rhetsim_core::mem::MemAccessSize;
-use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_core::unit::{RunGate, RunGatePhase, Unit, UnitCaps, UnitId};
 use rhetsim_manifest::{
     load_document_from_str, BoundarySideId, BoundaryState, DomainPowerState, ManifestDocument,
     Platform, Realizer,
 };
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const ROOT_WINDOW: u64 = 0x1000_0000;
 
@@ -469,4 +471,87 @@ fn shared_scope_power_transition_is_rejected() {
     };
     assert!(matches!(error, OmniError::NotSupported(_)), "{error}");
     assert_eq!(platform.power_state(&dpu()), Some(DomainPowerState::On));
+}
+
+struct FakeGate {
+    phase: Mutex<RunGatePhase>,
+    epoch: AtomicU64,
+}
+
+impl FakeGate {
+    fn new() -> Self {
+        Self {
+            phase: Mutex::new(RunGatePhase::Running),
+            epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+impl RunGate for FakeGate {
+    fn phase(&self) -> RunGatePhase {
+        *self.phase.lock().expect("gate phase")
+    }
+
+    fn suspend(&self) {
+        *self.phase.lock().expect("gate phase") = RunGatePhase::Paused;
+    }
+
+    fn resume(&self) {
+        *self.phase.lock().expect("gate phase") = RunGatePhase::Running;
+    }
+
+    fn quiesce(&self) {
+        *self.phase.lock().expect("gate phase") = RunGatePhase::Quiesced;
+    }
+
+    fn request_reset(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reset_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    fn exec_slices(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn bound_run_gate_follows_domain_power_actions() {
+    let mut platform = realize(POWER_RUNTIME, ComponentCatalog::new());
+    start_all_scopes(&mut platform);
+    let gate = Arc::new(FakeGate::new());
+    platform.bind_domain_run_gate(dpu(), Arc::clone(&gate) as Arc<dyn RunGate>);
+
+    platform
+        .set_power(&dpu(), PowerAction::Suspend)
+        .expect("suspend");
+    assert_eq!(gate.phase(), RunGatePhase::Paused);
+    assert_eq!(
+        platform.scope_for_domain(&dpu()).map(|scope| scope.state()),
+        Some(ExecutionScopeState::Paused)
+    );
+
+    platform
+        .set_power(&dpu(), PowerAction::Resume)
+        .expect("resume");
+    assert_eq!(gate.phase(), RunGatePhase::Running);
+
+    platform.set_power(&dpu(), PowerAction::Off).expect("off");
+    assert_eq!(gate.phase(), RunGatePhase::Quiesced);
+    assert_eq!(
+        platform.scope_for_domain(&dpu()).map(|scope| scope.state()),
+        Some(ExecutionScopeState::Stopped)
+    );
+
+    platform.set_power(&dpu(), PowerAction::On).expect("on");
+    assert_eq!(gate.phase(), RunGatePhase::Running);
+
+    let epoch = gate.reset_epoch();
+    platform
+        .set_power(&dpu(), PowerAction::Reset)
+        .expect("reset");
+    assert_eq!(gate.reset_epoch(), epoch + 1);
+    assert_eq!(gate.phase(), RunGatePhase::Running);
 }

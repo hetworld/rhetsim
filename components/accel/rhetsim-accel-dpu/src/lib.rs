@@ -1438,7 +1438,7 @@ fn uart_drain_loop(uart: Arc<Uart>, mut sink: Box<dyn Write + Send>, stop: Arc<A
     }
 }
 
-fn hart_loop(context: Arc<HartContext>, hart: usize) {
+fn inner_hart(context: &Arc<HartContext>, hart: usize) -> RiscvCpu {
     let mut cpu = RiscvCpu::with_bus_type(
         &format!("riscv-soc-hart{hart}"),
         Arc::clone(&context.bus),
@@ -1477,8 +1477,26 @@ fn hart_loop(context: Arc<HartContext>, hart: usize) {
             Arc::clone(&context.monitor),
         );
     }
-    while !context.stop.load(Ordering::Relaxed) && !cpu.is_halted() {
+    cpu
+}
+
+fn hart_loop(context: Arc<HartContext>, hart: usize) {
+    let mut cpu = inner_hart(&context, hart);
+    let mut reset_epoch = context.gate.reset_epoch();
+    while !context.stop.load(Ordering::Relaxed) {
         if context.gate.phase() != RunGatePhase::Running {
+            thread::sleep(Duration::from_micros(100));
+            continue;
+        }
+        let epoch = context.gate.reset_epoch();
+        if epoch != reset_epoch {
+            reset_epoch = epoch;
+            // Warm reset: rebuild the hart from the reset vector while the
+            // inner DRAM/CLINT/UART state is retained (adapter-first F1.12).
+            cpu = inner_hart(&context, hart);
+            continue;
+        }
+        if cpu.is_halted() {
             thread::sleep(Duration::from_micros(100));
             continue;
         }
@@ -2837,5 +2855,49 @@ mod tests {
         assert_eq!(gate.exec_slices(), 0);
         gate.record_slice();
         assert_eq!(gate.exec_slices(), 1);
+    }
+
+    #[test]
+    fn run_gate_pauses_and_resumes_inner_harts() {
+        fn wait_for(timeout: Duration, condition: impl Fn() -> bool) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if condition() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            condition()
+        }
+
+        let recorder = Arc::new(Recorder::default());
+        let gate = Arc::new(DpuRunGate::new());
+        let device = RiscvSocDevice::new_with_options(
+            (1, 0, 9),
+            recorder,
+            RiscvSocOptions {
+                run_gate: Some(Arc::clone(&gate)),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .expect("device");
+        assert!(
+            wait_for(Duration::from_secs(5), || gate.exec_slices() > 0),
+            "harts should run by default"
+        );
+
+        gate.suspend();
+        thread::sleep(Duration::from_millis(300));
+        let paused_a = gate.exec_slices();
+        thread::sleep(Duration::from_millis(300));
+        let paused_b = gate.exec_slices();
+        assert_eq!(paused_a, paused_b, "paused harts must not retire slices");
+
+        gate.resume();
+        assert!(
+            wait_for(Duration::from_secs(5), || gate.exec_slices() > paused_b),
+            "resumed harts should keep retiring slices"
+        );
+        drop(device);
     }
 }
