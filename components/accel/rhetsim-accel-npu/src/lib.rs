@@ -9,13 +9,15 @@ use crate::timing::{NpuTiming, TimingBreakdown};
 use rhetsim_component::class::{
     ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
 };
+use rhetsim_component::regs::{Access, RegSpec, RegisterMap};
 use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_component::rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_component::rhetsim_core::error::OmniResult;
 use rhetsim_component::rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_component::rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
-use std::sync::{Arc, OnceLock, RwLock};
+use rhetsim_component::{Clock, DmaClient, IrqOutput, Trace};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// MMIO register offsets.
 pub const REG_VERSION: u64 = 0x000;
@@ -142,9 +144,11 @@ impl Default for NpuState {
 pub struct Npu {
     id: UnitId,
     base: u64,
-    bus: RwLock<Option<Arc<MemBus>>>,
+    dma: RwLock<Option<DmaClient>>,
     state: RwLock<NpuState>,
-    irq_line: Option<IrqLine>,
+    irq: IrqOutput,
+    clock: Clock,
+    trace: Mutex<Trace>,
     timing: Option<NpuTiming>,
 }
 
@@ -178,9 +182,11 @@ impl Npu {
         Self {
             id: UnitId::new(id),
             base,
-            bus: RwLock::new(bus),
+            dma: RwLock::new(bus.map(|bus| DmaClient::new(bus, 0))),
             state: RwLock::new(NpuState::default()),
-            irq_line: None,
+            irq: IrqOutput::default(),
+            clock: Clock::manual(),
+            trace: Mutex::new(Trace::new("rhetsim-accel-npu")),
             timing,
         }
     }
@@ -197,12 +203,34 @@ impl Npu {
 
     /// Attach the DMA bus after the unit has been mapped (boot path).
     pub fn set_bus(&self, bus: Arc<MemBus>) {
-        *self.bus.write().expect("npu bus lock poisoned") = Some(bus);
+        *self.dma.write().expect("npu dma lock poisoned") = Some(DmaClient::new(bus, 0));
     }
 
     /// Attach the completion interrupt line.
     pub fn attach_irq(&mut self, line: IrqLine) {
-        self.irq_line = Some(line);
+        self.irq.attach(line);
+    }
+
+    /// Install the deterministic clock provided by the platform.
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
+    /// Current clock handle.
+    pub fn clock(&self) -> Clock {
+        self.clock.clone()
+    }
+
+    /// Install the Component API trace handle.
+    pub fn set_trace(&self, trace: Trace) {
+        *self.trace.lock().expect("npu trace lock") = trace;
+    }
+
+    fn trace_event(&self, category: &str, message: impl Into<String>) {
+        let trace = self.trace.lock().expect("npu trace lock");
+        if trace.enabled() {
+            trace.event(category, message.into());
+        }
     }
 
     fn process_queue(&self) {
@@ -240,9 +268,7 @@ impl Npu {
                 state.irq_status & state.irq_enable != 0
             };
             if raise {
-                if let Some(line) = &self.irq_line {
-                    let _ = line.raise();
-                }
+                let _ = self.irq.raise();
             }
             return;
         }
@@ -298,10 +324,8 @@ impl Npu {
             state.irq_status |= IRQ_DONE;
             state.irq_status & state.irq_enable != 0
         };
-        if let Some(line) = &self.irq_line {
-            if raise {
-                let _ = line.raise();
-            }
+        if raise {
+            let _ = self.irq.raise();
         }
     }
 
@@ -314,9 +338,7 @@ impl Npu {
             state.irq_status & state.irq_enable != 0
         };
         if raise {
-            if let Some(line) = &self.irq_line {
-                let _ = line.raise();
-            }
+            let _ = self.irq.raise();
         }
     }
 
@@ -474,29 +496,23 @@ impl Npu {
     }
 
     fn read_bytes(&self, addr: u64, len: u64) -> Result<Vec<u8>, u32> {
-        let bus = self.bus.read().expect("npu bus lock poisoned").clone();
-        let Some(bus) = bus else {
+        let dma = self.dma.read().expect("npu dma lock poisoned").clone();
+        let Some(dma) = dma else {
             return Err(completion::DEVICE_ERROR);
         };
         let Ok(len) = usize::try_from(len) else {
             return Err(completion::OUT_OF_RANGE);
         };
-        let mut data = Vec::with_capacity(len);
-        for offset in 0..len {
-            match bus.read(addr + offset as u64, MemAccessSize::U8, 0) {
-                Ok(value) => data.push(value as u8),
-                Err(_) => return Err(completion::BAD_ADDRESS),
-            }
-        }
-        Ok(data)
+        dma.read_bytes(addr, len)
+            .map_err(|_| completion::BAD_ADDRESS)
     }
 
     fn write_u32(&self, addr: u64, value: u32) -> Result<(), u32> {
-        let bus = self.bus.read().expect("npu bus lock poisoned").clone();
-        let Some(bus) = bus else {
+        let dma = self.dma.read().expect("npu dma lock poisoned").clone();
+        let Some(dma) = dma else {
             return Err(completion::DEVICE_ERROR);
         };
-        bus.write(addr, MemAccessSize::U32, u64::from(value), 0)
+        dma.write_u32(addr, value)
             .map_err(|_| completion::BAD_ADDRESS)
     }
 }
@@ -529,13 +545,11 @@ impl Unit for Npu {
     }
 
     fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
-        if self.bus.read().expect("npu bus lock poisoned").is_none() {
-            *self.bus.write().expect("npu bus lock poisoned") = ctx.mem_bus.clone();
+        if self.dma.read().expect("npu dma lock poisoned").is_none() {
+            *self.dma.write().expect("npu dma lock poisoned") = DmaClient::from_ctx(ctx, 0);
         }
-        if self.irq_line.is_none() {
-            if let Ok(line) = ctx.irq_router.get_line(self.id(), "irq") {
-                self.irq_line = Some(line);
-            }
+        if let Some(irq) = IrqOutput::resolve(ctx.irq_router, self.id(), "irq") {
+            self.irq = irq;
         }
         Ok(())
     }
@@ -546,9 +560,7 @@ impl Unit for Npu {
             queue_size,
             ..NpuState::default()
         };
-        if let Some(line) = &self.irq_line {
-            let _ = line.lower();
-        }
+        let _ = self.irq.lower();
         Ok(())
     }
 }
@@ -659,20 +671,15 @@ impl MemTarget for Npu {
         }
 
         if reset {
-            if let Some(line) = &self.irq_line {
-                let _ = line.lower();
-            }
+            let _ = self.irq.lower();
         }
         if trigger {
+            self.trace_event("mmio", "doorbell");
             self.process_queue();
-        } else if irq_action != 0 {
-            if let Some(line) = &self.irq_line {
-                if irq_action > 0 {
-                    let _ = line.raise();
-                } else {
-                    let _ = line.lower();
-                }
-            }
+        } else if irq_action > 0 {
+            let _ = self.irq.raise();
+        } else if irq_action < 0 {
+            let _ = self.irq.lower();
         }
         Ok(())
     }
@@ -764,16 +771,64 @@ pub fn npu_class() -> Result<ComponentClass, ComponentError> {
             ModelDesc::new("approximate", FidelityLevel::Approximate),
         ])
         .config::<NpuConfig>()
+        .registers(npu_register_map())
         .unit_factory(|ctx| {
             let config = ctx.config::<NpuConfig>()?;
             let base = config.base.unwrap_or(0);
-            let npu = match config.timing(ctx.fidelity) {
+            let mut npu = match config.timing(ctx.fidelity) {
                 Some(timing) => Npu::with_timing(ctx.id.as_str(), base, timing),
                 None => Npu::new(ctx.id.as_str(), base),
             };
+            npu.set_clock(ctx.clock());
+            npu.set_trace(ctx.trace("rhetsim-accel-npu"));
             Ok(Box::new(npu))
         })
         .build()
+}
+
+fn npu_register_map() -> RegisterMap {
+    let ro = |offset, name, reset| RegSpec::new(offset, name, 4, Access::Ro, reset).special();
+    let rw = |offset, name, reset| RegSpec::new(offset, name, 4, Access::Rw, reset);
+    RegisterMap {
+        registers: vec![
+            ro(REG_VERSION, "VERSION", 0),
+            ro(REG_CAPS, "CAPS", 0),
+            rw(REG_CONTROL, "CONTROL", 0),
+            ro(REG_STATUS, "STATUS", u64::from(STATUS_IDLE)),
+            rw(REG_QUEUE_BASE_LO, "QUEUE_BASE_LO", 0),
+            rw(REG_QUEUE_BASE_HI, "QUEUE_BASE_HI", 0),
+            RegSpec::new(REG_QUEUE_SIZE, "QUEUE_SIZE", 4, Access::Rw, 64).preserve(),
+            rw(REG_QUEUE_TAIL, "QUEUE_TAIL", 0),
+            ro(REG_QUEUE_HEAD, "QUEUE_HEAD", 0),
+            RegSpec::new(REG_IRQ_STATUS, "IRQ_STATUS", 4, Access::W1c, 0),
+            rw(REG_IRQ_ENABLE, "IRQ_ENABLE", 0),
+            ro(REG_ERROR, "ERROR", 0),
+            RegSpec::new(REG_DOORBELL, "DOORBELL", 4, Access::Wo, 0),
+            ro(REG_LAST_COMPUTE_LO, "LAST_COMPUTE_LO", 0),
+            ro(REG_LAST_COMPUTE_HI, "LAST_COMPUTE_HI", 0),
+            ro(REG_LAST_MEMORY_LO, "LAST_MEMORY_LO", 0),
+            ro(REG_LAST_MEMORY_HI, "LAST_MEMORY_HI", 0),
+            ro(REG_LAST_DURATION_LO, "LAST_DURATION_LO", 0),
+            ro(REG_LAST_DURATION_HI, "LAST_DURATION_HI", 0),
+            ro(REG_LAST_MACS_LO, "LAST_MACS_LO", 0),
+            ro(REG_LAST_MACS_HI, "LAST_MACS_HI", 0),
+            ro(REG_LAST_BYTES_LO, "LAST_BYTES_LO", 0),
+            ro(REG_LAST_BYTES_HI, "LAST_BYTES_HI", 0),
+            ro(REG_TOTAL_COMPUTE_LO, "TOTAL_COMPUTE_LO", 0),
+            ro(REG_TOTAL_COMPUTE_HI, "TOTAL_COMPUTE_HI", 0),
+            ro(REG_TOTAL_MEMORY_LO, "TOTAL_MEMORY_LO", 0),
+            ro(REG_TOTAL_MEMORY_HI, "TOTAL_MEMORY_HI", 0),
+            ro(REG_TOTAL_DURATION_LO, "TOTAL_DURATION_LO", 0),
+            ro(REG_TOTAL_DURATION_HI, "TOTAL_DURATION_HI", 0),
+            ro(REG_TOTAL_MACS_LO, "TOTAL_MACS_LO", 0),
+            ro(REG_TOTAL_MACS_HI, "TOTAL_MACS_HI", 0),
+            ro(REG_TOTAL_BYTES_LO, "TOTAL_BYTES_LO", 0),
+            ro(REG_TOTAL_BYTES_HI, "TOTAL_BYTES_HI", 0),
+            ro(REG_DESCRIPTOR_COUNT_LO, "DESCRIPTOR_COUNT_LO", 0),
+            ro(REG_DESCRIPTOR_COUNT_HI, "DESCRIPTOR_COUNT_HI", 0),
+        ],
+        arrays: Vec::new(),
+    }
 }
 
 rhetsim_component::register_component!(npu_class, NPU_CLASS_REGISTRATION);
@@ -789,6 +844,9 @@ mod class_tests {
         assert_eq!(class.category, ComponentCategory::Accelerator);
         assert!(class.caps.contains(UnitCaps::ADDRESSABLE));
         assert_eq!(class.default_fidelity(), FidelityLevel::Functional);
+        let registers = class.registers.as_ref().expect("register map");
+        assert_eq!(registers.registers.len(), 35);
+        assert_eq!(registers.registers[0].name, "VERSION");
 
         assert!((class.validate_config)(
             &serde_json::json!({"base": 0x1000_1000, "dma_latency_ns": 50})
