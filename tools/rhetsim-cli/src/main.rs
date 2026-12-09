@@ -5146,9 +5146,16 @@ fn print_boundaries(
                 (Some(line), None) => format!("{line}->-"),
                 _ => "-".to_string(),
             };
+            // A PcieFunction boundary is declarative in F1.12: its PCI data
+            // paths stay in the adapter, so no side window is printed.
+            let window = if boundary.kind == rhetsim_component::BoundaryKind::PcieFunction {
+                "-".to_string()
+            } else {
+                format!("0x{:x}+0x{:x}", side.window_base, side.window_size)
+            };
             println!(
-                "    side {side_name}  domain={}  view={view}  bus={bus}  window=0x{:x}+0x{:x}  irq={irq}",
-                side.domain, side.window_base, side.window_size
+                "    side {side_name}  domain={}  view={view}  bus={bus}  window={window}  irq={irq}",
+                side.domain
             );
         }
     }
@@ -5386,6 +5393,12 @@ fn build_platform(
             ));
         }
         platform.bind_domain_run_gate(binding.dpu.clone(), gate);
+        info!(
+            target: "platform",
+            "DC-1 adapter: domain '{}' bound to boundary '{}'",
+            binding.dpu.as_str(),
+            binding.boundary_id
+        );
     }
 
     let checker = if checker_mode == CheckerMode::Off {
