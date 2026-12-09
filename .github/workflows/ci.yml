@@ -36,6 +36,12 @@ jobs:
       - name: Component dependency rule
         run: scripts/check-component-deps.sh
 
+      - name: Component template
+        run: |
+          cargo fmt --manifest-path templates/component-timer/Cargo.toml --all -- --check
+          cargo clippy --manifest-path templates/component-timer/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path templates/component-timer/Cargo.toml
+
       - name: Build
         run: cargo build --workspace
 
