@@ -400,6 +400,7 @@ impl TestPlatform {
             }],
             boundaries: Vec::new(),
             power_grants: Vec::new(),
+            profile: None,
         };
         let realizer = Realizer::with_catalog(Arc::new(catalog))
             .with_clock(clock.clone())
