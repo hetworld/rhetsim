@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Domain power state (contract §3.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DomainPowerState {
     /// No power; no scope activity.
     Off,
     /// Powered; the scope is Running.
+    #[default]
     On,
     /// State retained; the scope is Paused.
     Suspended,
@@ -152,6 +154,26 @@ impl PowerManager {
         let mut always_on = BTreeSet::new();
         for (path, always) in domains {
             states.insert(path.clone(), DomainPowerState::On);
+            if always {
+                always_on.insert(path);
+            }
+        }
+        Self {
+            states,
+            always_on,
+            grants,
+        }
+    }
+
+    /// Create a manager with explicit initial states.
+    pub fn with_initial(
+        domains: impl IntoIterator<Item = (DomainPath, bool, DomainPowerState)>,
+        grants: Vec<PowerGrant>,
+    ) -> Self {
+        let mut states = BTreeMap::new();
+        let mut always_on = BTreeSet::new();
+        for (path, always, initial) in domains {
+            states.insert(path.clone(), initial);
             if always {
                 always_on.insert(path);
             }

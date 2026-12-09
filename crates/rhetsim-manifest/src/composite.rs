@@ -25,6 +25,10 @@ struct DomainTemplate {
     execution: ExecutionBinding,
     #[serde(default)]
     always_on: bool,
+    #[serde(default = "default_initial_power")]
+    initial_power: rhetsim_component::DomainPowerState,
+    #[serde(default)]
+    wake: Vec<crate::expanded::WakeSourceDesc>,
     #[serde(default)]
     boot: Option<crate::manifest::BootDesc>,
     #[serde(default)]
@@ -97,6 +101,8 @@ pub fn expand_composites(
                 parent: Some(domain.id.clone()),
                 execution: template.execution,
                 always_on: template.always_on,
+                initial_power: template.initial_power,
+                wake: template.wake,
                 boot: template.boot,
                 units: template.units,
                 buses: template.buses,
@@ -105,6 +111,10 @@ pub fn expand_composites(
         }
     }
     Ok(result)
+}
+
+fn default_initial_power() -> rhetsim_component::DomainPowerState {
+    rhetsim_component::DomainPowerState::On
 }
 
 fn child_domain_id(parent: &str, unit: &str) -> String {

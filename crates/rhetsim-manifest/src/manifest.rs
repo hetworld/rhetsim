@@ -3,6 +3,7 @@
 use rhetsim_component::ExecutionBinding;
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
+use rhetsim_core::unit::BootStep;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,7 +287,7 @@ pub struct BootDesc {
     #[serde(default)]
     pub append: Option<String>,
     #[serde(default)]
-    pub sequence: Vec<serde_json::Value>,
+    pub sequence: Vec<BootStep>,
 }
 
 impl BootDesc {

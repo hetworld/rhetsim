@@ -97,55 +97,84 @@ impl<'a> RealizeCtx<'a> {
     }
 }
 
-/// 启动步骤
-#[derive(Debug, Clone)]
+/// Boot-sequencer side selector (boundary side A/B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum BootSide {
+    /// Side A (the host/root side of a boundary).
+    A,
+    /// Side B (the peer/child side of a boundary).
+    B,
+}
+
+impl BootSide {
+    /// Zero-based side index.
+    pub fn index(self) -> usize {
+        match self {
+            Self::A => 0,
+            Self::B => 1,
+        }
+    }
+
+    /// Stable lower-case name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+        }
+    }
+}
+
+/// One executable boot-sequencer step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(tag = "step", rename_all = "snake_case"))]
 pub enum BootStep {
-    /// 拉低复位信号
-    AssertReset {
-        /// 复位总线名称
-        bus: String,
-    },
-    /// 释放复位信号
-    DeassertReset {
-        /// 复位总线名称
-        bus: String,
-        /// 目标 Unit；None 表示总线上的全部目标
-        target: Option<UnitId>,
-    },
-    /// 等待链路就绪
-    WaitLinksUp {
-        /// 链路总线名称
-        bus: String,
-        /// 超时时间（纳秒）
-        timeout_ns: u64,
-    },
-    /// 等待 Unit 就绪信号
-    WaitReady {
-        /// 目标 Unit
-        unit: UnitId,
-        /// 超时时间（纳秒）
-        timeout_ns: u64,
-    },
-    /// 上电
+    /// Power on a domain and start its scope.
     PowerOn {
-        /// 电源总线名称
-        bus: String,
-        /// 目标 Unit
-        target: UnitId,
+        /// Target domain id.
+        domain: String,
     },
-    /// 下电
+    /// Power off a domain and stop its scope.
     PowerOff {
-        /// 电源总线名称
-        bus: String,
-        /// 目标 Unit
-        target: UnitId,
+        /// Target domain id.
+        domain: String,
     },
-    /// 加载固件
+    /// Reset a domain back to On.
+    Reset {
+        /// Target domain id.
+        domain: String,
+    },
+    /// Load the domain's boot assets (the machine must be built).
     LoadFirmware {
-        /// 目标 Unit
-        unit: UnitId,
-        /// 固件路径
-        path: String,
+        /// Target domain id.
+        domain: String,
+    },
+    /// Run `domain` until its boundary side register reads `value`.
+    WaitReady {
+        /// Domain whose machine is advanced.
+        domain: String,
+        /// Channel boundary polled for readiness.
+        boundary: String,
+        /// Boundary side hosting the register.
+        side: BootSide,
+        /// Register index (`0` is DATA0).
+        register: u8,
+        /// Expected register value.
+        value: u64,
+        /// Retired-step budget before the step times out.
+        timeout_steps: u64,
+    },
+    /// Release a held domain (typically the root/AP).
+    Release {
+        /// Target domain id.
+        domain: String,
+    },
+    /// Advance virtual time without executing a domain.
+    Delay {
+        /// Virtual nanoseconds to advance.
+        steps: u64,
     },
 }
 

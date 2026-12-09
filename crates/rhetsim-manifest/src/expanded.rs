@@ -7,7 +7,8 @@
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, UnitDesc};
 use rhetsim_component::registry::DomainPath;
 use rhetsim_component::{
-    BoundaryCapabilities, BoundaryKind, BoundarySideId, ExecutionBinding, PowerAction,
+    BoundaryCapabilities, BoundaryKind, BoundarySideId, DomainPowerState, ExecutionBinding,
+    PowerAction,
 };
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::TimingKind;
@@ -303,6 +304,12 @@ pub struct DomainDesc {
     /// Domain must never be powered off by a peer.
     #[serde(default, skip_serializing_if = "is_false")]
     pub always_on: bool,
+    /// Power state at platform realization (default On).
+    #[serde(default = "default_initial_power")]
+    pub initial_power: DomainPowerState,
+    /// Wake sources that may start the domain (Channel only in v1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake: Vec<WakeSourceDesc>,
     /// Boot assets owned by this domain; non-root domains never inherit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootDesc>,
@@ -312,6 +319,19 @@ pub struct DomainDesc {
     /// Rewritten buses.
     #[serde(default)]
     pub buses: Vec<BusDesc>,
+}
+
+/// Declared wake source of a powered-off domain.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeSourceDesc {
+    /// Channel boundary whose traffic may wake the domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+fn default_initial_power() -> DomainPowerState {
+    DomainPowerState::On
 }
 
 /// A unit after count expansion and reference rewriting.

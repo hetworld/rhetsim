@@ -25,6 +25,8 @@ fn domain(id: &str, parent: Option<&str>, always_on: bool) -> DomainDesc {
         boot: None,
         units: Vec::new(),
         buses: vec![mem_bus(&format!("{id}-bus"))],
+        initial_power: Default::default(),
+        wake: Vec::new(),
     }
 }
 

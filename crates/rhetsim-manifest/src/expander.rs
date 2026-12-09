@@ -65,6 +65,8 @@ impl Expander {
                 parent: None,
                 execution: ExecutionBinding::Inherit,
                 always_on: false,
+                initial_power: rhetsim_component::DomainPowerState::On,
+                wake: Vec::new(),
                 boot: None,
                 units,
                 buses,

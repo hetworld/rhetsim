@@ -15,7 +15,13 @@ pub(crate) fn build_power_manager(
 ) -> OmniResult<PowerManager> {
     let domains = plans
         .iter()
-        .map(|plan| (plan.path.clone(), plan.domain.always_on))
+        .map(|plan| {
+            (
+                plan.path.clone(),
+                plan.domain.always_on,
+                plan.domain.initial_power,
+            )
+        })
         .collect::<Vec<_>>();
     let mut grants = Vec::with_capacity(expanded.power_grants.len());
     for desc in &expanded.power_grants {
@@ -61,5 +67,5 @@ pub(crate) fn build_power_manager(
             actions: desc.actions.iter().copied().collect(),
         });
     }
-    Ok(PowerManager::new(domains, grants))
+    Ok(PowerManager::with_initial(domains, grants))
 }

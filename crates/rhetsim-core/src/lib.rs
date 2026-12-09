@@ -50,5 +50,5 @@ pub mod prelude {
         ClockDomain, EventId, HostTimeBridge, Timeline, TimelineEvent, TimelineHandle,
         TimelineSummary, VirtualClock,
     };
-    pub use crate::unit::{BootStep, RealizeCtx, Unit, UnitCaps, UnitId};
+    pub use crate::unit::{BootSide, BootStep, RealizeCtx, Unit, UnitCaps, UnitId};
 }

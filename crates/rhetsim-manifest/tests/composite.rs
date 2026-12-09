@@ -35,6 +35,8 @@ fn manifest() -> ExpandedManifest {
             boot: None,
             units: vec![unit("accel0", "rhetsim-misc-composite-npu")],
             buses: Vec::new(),
+            initial_power: Default::default(),
+            wake: Vec::new(),
         }],
         boundaries: Vec::new(),
         power_grants: Vec::new(),

@@ -169,7 +169,7 @@ firmware = "root.fw"
 }
 
 #[test]
-fn sequence_and_empty_domain_boot_produce_warnings() {
+fn typed_sequence_and_empty_domain_boot() {
     let text = r#"
 schema_version = 2
 name = "warnings"
@@ -178,7 +178,7 @@ id = "root"
 
 [domains.boot]
 firmware = "root.fw"
-sequence = [{ op = "wait", unit = "uart0" }]
+sequence = [{ step = "delay", steps = 10 }]
 
 [[domains]]
 id = "dpu0"
@@ -189,6 +189,6 @@ execution = "passive"
 "#;
     let loaded = load_document_from_str(text).expect("manifest");
     let warnings = loaded.report.warnings.join("\n");
-    assert!(warnings.contains("sequence"), "{warnings}");
+    assert!(!warnings.contains("sequence"), "{warnings}");
     assert!(warnings.contains("boot description is empty"), "{warnings}");
 }

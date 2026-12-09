@@ -27,7 +27,7 @@ pub use expanded::{
     BoundaryDesc, BoundaryOwner, BoundarySideDesc, BoundarySync, DmaPortDesc, DomainDesc,
     DomainPlan, ExpandedManifest, ExpandedUnit, FabricPortDesc, FabricQosDesc, FabricRouteDesc,
     IommuPermsDesc, IrqDomainDesc, IrqRouteDesc, PcieFunctionDesc, PowerGrantDesc,
-    SecurityDomainDesc, StreamDesc, TranslationDomainDesc, TranslationMapDesc,
+    SecurityDomainDesc, StreamDesc, TranslationDomainDesc, TranslationMapDesc, WakeSourceDesc,
     DEFAULT_BOUNDARY_WINDOW_SIZE, EXPANDED_SCHEMA_VERSION, MIN_BOUNDARY_WINDOW_SIZE,
 };
 pub use expander::Expander;

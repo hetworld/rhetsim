@@ -79,6 +79,8 @@ fn domain(
         boot: None,
         units,
         buses: Vec::new(),
+        initial_power: Default::default(),
+        wake: Vec::new(),
     }
 }
 
