@@ -1,12 +1,61 @@
 //! CK conformance suite for the NPU.
 
-use rhetsim_accel_npu::desc::{completion, ABI_VERSION};
+use rhetsim_accel_npu::desc::{completion, dtype, opcode, Descriptor, ABI_VERSION};
 use rhetsim_accel_npu::{
     npu_class, IRQ_QUEUE_EMPTY, REG_CONTROL, REG_DOORBELL, REG_IRQ_ENABLE, REG_QUEUE_BASE_HI,
     REG_QUEUE_BASE_LO, REG_QUEUE_HEAD, REG_QUEUE_SIZE, REG_QUEUE_TAIL, REG_VERSION,
 };
 use rhetsim_component::prelude::MemAccessSize;
-use rhetsim_component_test::{Conformance, RAM_BASE};
+use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_component_test::{Conformance, TestPlatform, RAM_BASE};
+
+/// Run one 2x2x2 INT8 GEMM at every model fidelity.
+fn run_gemm(_level: FidelityLevel, platform: &TestPlatform) -> Result<(), String> {
+    let descriptor = Descriptor {
+        opcode: opcode::GEMM_INT8,
+        input_addr: RAM_BASE + 0x1000,
+        input_len: 8,
+        output_addr: RAM_BASE + 0x2000,
+        output_len: 16,
+        m: 2,
+        n: 2,
+        k: 2,
+        dtype: dtype::INT8,
+        ..Descriptor::default()
+    };
+    let ram = platform.ram().ok_or("test RAM missing")?;
+    for (index, bytes) in descriptor.encode().chunks(4).enumerate() {
+        let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        ram.write_u32((index as u64) * 4, word);
+    }
+    platform
+        .mmio_write(REG_CONTROL, MemAccessSize::U32, 1)
+        .map_err(|error| error.to_string())?;
+    platform
+        .mmio_write(
+            REG_QUEUE_BASE_LO,
+            MemAccessSize::U32,
+            RAM_BASE & 0xFFFF_FFFF,
+        )
+        .map_err(|error| error.to_string())?;
+    platform
+        .mmio_write(REG_QUEUE_BASE_HI, MemAccessSize::U32, RAM_BASE >> 32)
+        .map_err(|error| error.to_string())?;
+    platform
+        .mmio_write(REG_QUEUE_SIZE, MemAccessSize::U32, 16)
+        .map_err(|error| error.to_string())?;
+    platform
+        .mmio_write(REG_QUEUE_TAIL, MemAccessSize::U32, 1)
+        .map_err(|error| error.to_string())?;
+    platform
+        .mmio_write(REG_DOORBELL, MemAccessSize::U32, 1)
+        .map_err(|error| error.to_string())?;
+    let status = ram.read_u32(0x3C);
+    if status != completion::DONE {
+        return Err(format!("descriptor completion {status:#x}"));
+    }
+    Ok(())
+}
 
 #[test]
 fn npu_conformance() {
@@ -74,6 +123,7 @@ fn npu_conformance() {
             }
             Ok(())
         })
+        .cross_model("gemm_across_models", run_gemm)
         .run()
         .assert_ok();
 }

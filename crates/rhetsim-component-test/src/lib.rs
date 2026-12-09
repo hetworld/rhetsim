@@ -24,5 +24,7 @@ pub mod platform;
 pub mod report;
 
 pub use conformance::Conformance;
-pub use platform::{RecordingIrqSink, RecordingTrace, TestPlatform, TestRam, RAM_BASE, RAM_SIZE};
+pub use platform::{
+    RecordingIrqSink, RecordingTrace, TestPlatform, TestRam, DUT_BASE, RAM_BASE, RAM_SIZE,
+};
 pub use report::{CaseResult, ConformanceReport};

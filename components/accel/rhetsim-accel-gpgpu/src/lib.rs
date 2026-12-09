@@ -400,6 +400,33 @@ mod tests {
     }
 
     #[test]
+    fn timed_model_preserves_work_counts() {
+        let functional = Gpgpu::new("gpu", 0x10000);
+        functional.vram().write_u32(0, 0x0000_0073).unwrap(); // ECALL
+        let functional_completion = functional
+            .submit_kernel(0, [1, 1, 1], [1, 1, 1])
+            .expect("functional kernel");
+
+        let timed = Gpgpu::with_timing("gpu", 0x10000, GpgpuTiming::default());
+        timed.vram().write_u32(0, 0x0000_0073).unwrap();
+        let timed_completion = timed
+            .submit_kernel(0, [1, 1, 1], [1, 1, 1])
+            .expect("timed kernel");
+
+        assert_eq!(
+            timed_completion.work_units, functional_completion.work_units,
+            "work counts are invariant across models"
+        );
+        assert!(timed_completion.duration_ns >= functional_completion.duration_ns);
+        let functional_samples = MetricsSource::sample_metrics(&functional);
+        let timed_samples = MetricsSource::sample_metrics(&timed);
+        assert_eq!(
+            rhetsim_core::metrics::sample(&functional_samples, "steps"),
+            rhetsim_core::metrics::sample(&timed_samples, "steps")
+        );
+    }
+
+    #[test]
     fn test_gpgpu_analytical_timing_model() {
         let kernel: [u32; 7] = [
             0x02C580B3, // MUL  x1, x11, x12

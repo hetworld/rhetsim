@@ -993,6 +993,7 @@ version = "0.1.0"
 dependencies = [
  "rhetsim-accel-ai2d",
  "rhetsim-component",
+ "rhetsim-component-test",
  "rhetsim-core",
  "serde",
  "serde_json",
@@ -1005,6 +1006,7 @@ version = "0.1.0"
 dependencies = [
  "rhetsim-accel-kpu",
  "rhetsim-component",
+ "rhetsim-component-test",
  "rhetsim-core",
  "serde",
  "serde_json",

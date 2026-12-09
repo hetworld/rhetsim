@@ -10,17 +10,20 @@
 use crate::platform::TestPlatform;
 use crate::report::ConformanceReport;
 use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_component::rhetsim_core::metrics::sample as sample_metric;
 use rhetsim_component::rhetsim_core::unit::UnitCaps;
-use rhetsim_component::ComponentClass;
+use rhetsim_component::{ComponentClass, MetricUnit};
 use serde_json::Value;
 
 type CaseFn = Box<dyn Fn(&TestPlatform) -> Result<(), String>>;
+type CrossModelFn = Box<dyn Fn(FidelityLevel, &TestPlatform) -> Result<(), String>>;
 
 /// Conformance suite for one component class.
 pub struct Conformance {
     class: ComponentClass,
     config: Value,
     cases: Vec<(String, CaseFn)>,
+    cross_models: Vec<(String, CrossModelFn)>,
 }
 
 impl Conformance {
@@ -30,6 +33,7 @@ impl Conformance {
             class,
             config: Value::Null,
             cases: Vec::new(),
+            cross_models: Vec::new(),
         }
     }
 
@@ -46,6 +50,22 @@ impl Conformance {
         case: impl Fn(&TestPlatform) -> Result<(), String> + 'static,
     ) -> Self {
         self.cases.push((name.to_string(), Box::new(case)));
+        self
+    }
+
+    /// Add a model-family case.
+    ///
+    /// The exercise runs once per declared fidelity and must leave the device
+    /// idle while preserving the workload (advance timing for deferred
+    /// models). The harness then compares every invariant metric across the
+    /// realized models and checks the declared latency guarantee.
+    pub fn cross_model(
+        mut self,
+        name: &str,
+        exercise: impl Fn(FidelityLevel, &TestPlatform) -> Result<(), String> + 'static,
+    ) -> Self {
+        self.cross_models
+            .push((name.to_string(), Box::new(exercise)));
         self
     }
 
@@ -88,9 +108,107 @@ impl Conformance {
             "multi_instance",
             check_multi_instance(&self.class, &self.config),
         );
+        for (name, exercise) in &self.cross_models {
+            report.add(
+                name,
+                check_cross_model(&self.class, &self.config, exercise.as_ref()),
+            );
+        }
         let _ = report.write();
         report
     }
+}
+
+fn check_cross_model(
+    class: &ComponentClass,
+    config: &Value,
+    exercise: &dyn Fn(FidelityLevel, &TestPlatform) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut reference: Option<(FidelityLevel, Vec<(&'static str, u64)>)> = None;
+    for level in &class.fidelities {
+        let platform = TestPlatform::new(class, config.clone(), *level, 1)
+            .map_err(|error| format!("{}: {error}", level.name()))?;
+        exercise(*level, &platform).map_err(|error| format!("{}: {error}", level.name()))?;
+        let unit = platform
+            .unit(platform.dut_id().as_str())
+            .ok_or_else(|| format!("{}: DUT was not realized", level.name()))?;
+        let guard = unit
+            .lock()
+            .map_err(|_| format!("{}: DUT mutex poisoned", level.name()))?;
+        let source = guard.metrics_source().ok_or_else(|| {
+            format!(
+                "{}: realized unit does not expose MetricsSource",
+                level.name()
+            )
+        })?;
+        let descs = source.metric_descs();
+        let samples = source.sample_metrics();
+        if let Some(model) = class.model_for(*level) {
+            for metric in model.metrics.iter().filter(|metric| metric.invariant) {
+                let Some(desc) = descs.iter().find(|desc| desc.name == metric.name) else {
+                    return Err(format!(
+                        "{}: model metric '{}' is not exposed by the unit",
+                        level.name(),
+                        metric.name
+                    ));
+                };
+                if desc.unit != metric.unit || desc.kind != metric.kind {
+                    return Err(format!(
+                        "{}: model metric '{}' has a different definition",
+                        level.name(),
+                        metric.name
+                    ));
+                }
+            }
+            if model.guarantees.latency_modeled {
+                let has_latency = samples.iter().any(|sample| {
+                    sample.value > 0
+                        && descs.iter().any(|desc| {
+                            desc.name == sample.name && desc.unit == MetricUnit::Nanoseconds
+                        })
+                });
+                if !has_latency {
+                    return Err(format!(
+                        "{}: model declares modeled latency but no nanosecond metric is non-zero (advance time in the exercise)",
+                        level.name()
+                    ));
+                }
+            }
+        }
+        let invariants: Vec<(&'static str, u64)> = descs
+            .iter()
+            .filter(|desc| desc.invariant)
+            .map(|desc| (desc.name, sample_metric(&samples, desc.name).unwrap_or(0)))
+            .collect();
+        match &reference {
+            None => reference = Some((*level, invariants)),
+            Some((reference_level, reference_values)) => {
+                for (name, value) in reference_values.iter() {
+                    let Some((_, level_value)) =
+                        invariants.iter().find(|(level_name, _)| level_name == name)
+                    else {
+                        return Err(format!(
+                            "{}: invariant metric '{}' is missing (present at {})",
+                            level.name(),
+                            name,
+                            reference_level.name()
+                        ));
+                    };
+                    if value != level_value {
+                        return Err(format!(
+                            "invariant metric '{}' differs: {}={} {}={}",
+                            name,
+                            reference_level.name(),
+                            value,
+                            level.name(),
+                            level_value
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_metadata(class: &ComponentClass) -> Result<(), String> {

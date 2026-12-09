@@ -8,6 +8,7 @@
 use rhetsim_component::rhetsim_core::backend::execution::BackendKind;
 use rhetsim_component::rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use rhetsim_component::rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_component::rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_component::rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_component::rhetsim_core::irq::IrqSink;
 use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
@@ -24,7 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 /// MMIO base of each DUT instance.
-const DUT_BASE: u64 = 0x1000_0000;
+pub const DUT_BASE: u64 = 0x1000_0000;
 /// Base of the DMA test RAM.
 pub const RAM_BASE: u64 = 0x8000_0000;
 /// Test RAM size.
@@ -350,6 +351,12 @@ impl TestPlatform {
             }
             targets.push(MemTargetDesc {
                 unit: "ram0".to_string(),
+                base: 0,
+                size: Some(RAM_SIZE as u64),
+                visible_to: None,
+            });
+            targets.push(MemTargetDesc {
+                unit: "ram0".to_string(),
                 base: RAM_BASE,
                 size: Some(RAM_SIZE as u64),
                 visible_to: None,
@@ -495,6 +502,33 @@ impl TestPlatform {
     /// Deterministic clock injected into the component.
     pub fn clock(&self) -> &Clock {
         &self.clock
+    }
+
+    /// Earliest pending timing event of the first DUT, if any.
+    pub fn next_timing_event_ns(&self) -> Option<u64> {
+        let unit = self.unit(self.dut_id().as_str())?;
+        let mut bus = SyncBus::new("conformance-timing", 1);
+        bus.add_unit(unit);
+        bus.next_event_ns()
+    }
+
+    /// Advance the DUT timing model to an absolute nanosecond time.
+    pub fn advance_timing_to(&self, now_ns: u64) -> Result<(), String> {
+        let unit = self
+            .unit(self.dut_id().as_str())
+            .ok_or_else(|| "DUT was not realized".to_string())?;
+        let mut bus = SyncBus::new("conformance-timing", 1);
+        bus.add_unit(unit);
+        bus.advance_to(now_ns).map_err(|error| error.to_string())
+    }
+
+    /// Advance to the next timing event, returning the event time.
+    pub fn advance_to_next_event(&self) -> Result<Option<u64>, String> {
+        let Some(event) = self.next_timing_event_ns() else {
+            return Ok(None);
+        };
+        self.advance_timing_to(event)?;
+        Ok(Some(event))
     }
 
     /// Recorded trace events.
