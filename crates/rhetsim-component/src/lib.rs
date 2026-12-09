@@ -37,7 +37,7 @@ pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};
 pub use class::{
     BuiltMemory, Component, ComponentCategory, ComponentClass, ComponentClassBuilder,
     ComponentDescriptor, ComponentError, ComponentFactory, ComponentRole, ComponentSource,
-    MemoryFactory, ModelDesc, UnitFactory,
+    MemoryFactory, ModelDesc, ModelGuarantees, UnitFactory,
 };
 pub use clock::Clock;
 pub use config::ComponentConfig;
@@ -59,6 +59,7 @@ pub mod prelude {
     pub use crate::catalog::ComponentCatalog;
     pub use crate::class::{
         BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+        ModelGuarantees,
     };
     pub use crate::clock::Clock;
     pub use crate::config::ComponentConfig;

@@ -2,6 +2,7 @@
 
 use rhetsim_component::class::{
     BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+    ModelGuarantees,
 };
 use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_component::rhetsim_core::backend::transaction::{
@@ -864,10 +865,13 @@ pub fn dram_class() -> Result<ComponentClass, ComponentError> {
         .roles(&[ComponentRole::Memory])
         .fidelities(TIMED)
         .models(&[
-            ModelDesc::new("functional", FidelityLevel::Functional),
-            ModelDesc::new("analytical", FidelityLevel::Analytical),
-            ModelDesc::new("loose", FidelityLevel::Loose),
-            ModelDesc::new("approximate", FidelityLevel::Approximate),
+            ModelDesc::new("functional", FidelityLevel::Functional)
+                .guarantees(ModelGuarantees::FUNCTIONAL),
+            ModelDesc::new("analytical", FidelityLevel::Analytical)
+                .guarantees(ModelGuarantees::ACCOUNTING),
+            ModelDesc::new("loose", FidelityLevel::Loose).guarantees(ModelGuarantees::ACCOUNTING),
+            ModelDesc::new("approximate", FidelityLevel::Approximate)
+                .guarantees(ModelGuarantees::ACCOUNTING),
         ])
         .config::<DramConfig>()
         .memory_factory(|ctx| {

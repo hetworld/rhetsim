@@ -7,7 +7,7 @@ pub mod timing;
 use crate::desc::{completion, dtype, opcode, Descriptor, ABI_VERSION, DESCRIPTOR_SIZE, FLAG_RELU};
 use crate::timing::{NpuTiming, TimingBreakdown};
 use rhetsim_component::class::{
-    ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+    ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc, ModelGuarantees,
 };
 use rhetsim_component::regs::{Access, RegSpec, RegisterMap};
 use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
@@ -16,7 +16,7 @@ use rhetsim_component::rhetsim_core::error::OmniResult;
 use rhetsim_component::rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_component::rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
-use rhetsim_component::{Clock, DmaClient, IrqOutput, Trace};
+use rhetsim_component::{Clock, DmaClient, IrqOutput, MetricDesc, MetricKind, MetricUnit, Trace};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// MMIO register offsets.
@@ -89,6 +89,52 @@ pub const STATUS_BUSY: u32 = 1;
 pub const STATUS_ERROR: u32 = 2;
 
 const CAPS: u32 = (1 << 0) | (1 << 2) | (64 << 8);
+
+/// Metric contract exposed by every NPU model.
+pub const NPU_METRICS: &[MetricDesc] = &[
+    MetricDesc {
+        name: "descriptors",
+        unit: MetricUnit::Count,
+        kind: MetricKind::Counter,
+        invariant: true,
+        description: "processed descriptors",
+    },
+    MetricDesc {
+        name: "total_macs",
+        unit: MetricUnit::Count,
+        kind: MetricKind::Counter,
+        invariant: true,
+        description: "MAC operations performed",
+    },
+    MetricDesc {
+        name: "total_bytes",
+        unit: MetricUnit::Bytes,
+        kind: MetricKind::Counter,
+        invariant: true,
+        description: "bytes moved by DMA",
+    },
+    MetricDesc {
+        name: "total_compute_ns",
+        unit: MetricUnit::Nanoseconds,
+        kind: MetricKind::Counter,
+        invariant: false,
+        description: "modeled compute time",
+    },
+    MetricDesc {
+        name: "total_memory_ns",
+        unit: MetricUnit::Nanoseconds,
+        kind: MetricKind::Counter,
+        invariant: false,
+        description: "modeled memory time",
+    },
+    MetricDesc {
+        name: "total_duration_ns",
+        unit: MetricUnit::Nanoseconds,
+        kind: MetricKind::Counter,
+        invariant: false,
+        description: "modeled operation duration",
+    },
+];
 
 /// Counters reported by the NPU performance model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -765,10 +811,18 @@ pub fn npu_class() -> Result<ComponentClass, ComponentError> {
         ])
         .fidelities(FIDELITIES)
         .models(&[
-            ModelDesc::new("functional", FidelityLevel::Functional),
-            ModelDesc::new("analytical", FidelityLevel::Analytical),
-            ModelDesc::new("loose", FidelityLevel::Loose),
-            ModelDesc::new("approximate", FidelityLevel::Approximate),
+            ModelDesc::new("functional", FidelityLevel::Functional)
+                .guarantees(ModelGuarantees::FUNCTIONAL)
+                .metrics(NPU_METRICS),
+            ModelDesc::new("analytical", FidelityLevel::Analytical)
+                .guarantees(ModelGuarantees::ACCOUNTING)
+                .metrics(NPU_METRICS),
+            ModelDesc::new("loose", FidelityLevel::Loose)
+                .guarantees(ModelGuarantees::ACCOUNTING)
+                .metrics(NPU_METRICS),
+            ModelDesc::new("approximate", FidelityLevel::Approximate)
+                .guarantees(ModelGuarantees::ACCOUNTING)
+                .metrics(NPU_METRICS),
         ])
         .config::<NpuConfig>()
         .registers(npu_register_map())

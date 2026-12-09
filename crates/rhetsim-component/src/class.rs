@@ -9,6 +9,7 @@ use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::host::HostMemory;
 use rhetsim_core::mem::MemTarget;
+use rhetsim_core::metrics::MetricDesc;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::Arc;
 
@@ -89,6 +90,55 @@ impl ComponentRole {
     }
 }
 
+/// Behavioral guarantees a model makes to the rest of the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ModelGuarantees {
+    /// The model keeps the same MMIO/IRQ/software contract.
+    pub io_contract: bool,
+    /// Metrics marked invariant match the functional model on the same
+    /// workload.
+    pub preserves_invariant_metrics: bool,
+    /// The model reports non-zero modeled latency.
+    pub latency_modeled: bool,
+    /// Completions are delivered through `TimingModel` after time advances.
+    pub deferred_completion: bool,
+    /// The model is deterministic for a fixed workload.
+    pub deterministic: bool,
+}
+
+impl ModelGuarantees {
+    /// Functional model: no modeled time, synchronous completions.
+    pub const FUNCTIONAL: Self = Self {
+        io_contract: true,
+        preserves_invariant_metrics: true,
+        latency_modeled: false,
+        deferred_completion: false,
+        deterministic: true,
+    };
+    /// Analytical/accounting model: reports duration, completes synchronously.
+    pub const ACCOUNTING: Self = Self {
+        io_contract: true,
+        preserves_invariant_metrics: true,
+        latency_modeled: true,
+        deferred_completion: false,
+        deterministic: true,
+    };
+    /// Event-timed model: reports duration and defers completion to time.
+    pub const EVENT_TIMED: Self = Self {
+        io_contract: true,
+        preserves_invariant_metrics: true,
+        latency_modeled: true,
+        deferred_completion: true,
+        deterministic: true,
+    };
+}
+
+impl Default for ModelGuarantees {
+    fn default() -> Self {
+        Self::FUNCTIONAL
+    }
+}
+
 /// A named functional or performance model.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ModelDesc {
@@ -96,15 +146,38 @@ pub struct ModelDesc {
     pub name: String,
     /// Fidelity level implemented by this model.
     pub fidelity: FidelityLevel,
+    /// Behavioral guarantees of this model.
+    pub guarantees: ModelGuarantees,
+    /// Metrics exposed by this model.
+    pub metrics: Vec<MetricDesc>,
 }
 
 impl ModelDesc {
-    /// Create a model descriptor.
+    /// Create a model descriptor with functional guarantees and no metrics.
     pub fn new(name: impl Into<String>, fidelity: FidelityLevel) -> Self {
         Self {
             name: name.into(),
             fidelity,
+            guarantees: ModelGuarantees::FUNCTIONAL,
+            metrics: Vec::new(),
         }
+    }
+
+    /// Set the model guarantees.
+    pub fn guarantees(mut self, guarantees: ModelGuarantees) -> Self {
+        self.guarantees = guarantees;
+        self
+    }
+
+    /// Set the metrics exposed by this model.
+    pub fn metrics(mut self, metrics: &[MetricDesc]) -> Self {
+        self.metrics = metrics.to_vec();
+        self
+    }
+
+    /// Fidelity level implemented by this model.
+    pub fn level(&self) -> FidelityLevel {
+        self.fidelity
     }
 }
 
@@ -417,5 +490,50 @@ impl ComponentClassBuilder {
             registers: self.registers,
             factory,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhetsim_core::metrics::{MetricKind, MetricUnit};
+
+    const JOBS: MetricDesc = MetricDesc {
+        name: "jobs",
+        unit: MetricUnit::Count,
+        kind: MetricKind::Counter,
+        invariant: true,
+        description: "completed jobs",
+    };
+
+    #[test]
+    fn model_desc_defaults_to_functional_guarantees() {
+        let model = ModelDesc::new("functional", FidelityLevel::Functional);
+        assert_eq!(model.guarantees, ModelGuarantees::FUNCTIONAL);
+        assert!(model.metrics.is_empty());
+        assert_eq!(model.level(), FidelityLevel::Functional);
+    }
+
+    #[test]
+    fn model_desc_builders_set_guarantees_and_metrics() {
+        let model = ModelDesc::new("loose", FidelityLevel::Loose)
+            .guarantees(ModelGuarantees::EVENT_TIMED)
+            .metrics(&[JOBS]);
+        assert!(model.guarantees.deferred_completion);
+        assert_eq!(model.metrics, vec![JOBS]);
+    }
+
+    #[test]
+    fn model_desc_serializes_guarantees_and_metrics() {
+        let model = ModelDesc::new("loose", FidelityLevel::Loose)
+            .guarantees(ModelGuarantees::ACCOUNTING)
+            .metrics(&[JOBS]);
+        let json = serde_json::to_value(&model).expect("serialize model");
+        assert_eq!(json["name"], "loose");
+        assert_eq!(json["fidelity"], "loose");
+        assert_eq!(json["guarantees"]["latency_modeled"], true);
+        assert_eq!(json["guarantees"]["deferred_completion"], false);
+        assert_eq!(json["metrics"][0]["name"], "jobs");
+        assert_eq!(json["metrics"][0]["invariant"], true);
     }
 }
