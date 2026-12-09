@@ -1,0 +1,2619 @@
+//! Root-machine boot orchestration (extracted from main).
+
+use crate::cli::args::ParsedArgs;
+use crate::*;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn boot_riscv_linux(
+    plan: &mut BootPlan<'_>,
+    manifest_dir: &Path,
+    parsed: &ParsedArgs,
+    max_steps: u64,
+    interactive: bool,
+    diag: &cli::logging::Options,
+    timeline_output: Option<&report::timeline::TimelineOutput>,
+    em1: Option<&composition::adapters::em1::Em1Binding>,
+) {
+    let root_views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
+    let mut boundaries = std::mem::take(&mut plan.children.boundaries);
+    let mut power = std::mem::take(&mut plan.children.power);
+    let mut child_scopes = std::mem::take(&mut plan.children.scopes);
+    let mut boot_domains = std::mem::take(&mut plan.children.boot_domains);
+
+    let view = &plan.root;
+    info!(
+        target: "boot",
+        "boot asset plan: {} domain(s)",
+        plan.boot_assets.domains.len()
+    );
+    if !boundaries.is_empty() {
+        info!(
+            target: "boot",
+            "boundaries: {} ({} root side views)",
+            boundaries.len(),
+            root_views.len()
+        );
+        for boundary in &boundaries {
+            info!(
+                target: "boot",
+                "  {} kind={} state={} sides={}",
+                boundary.id(),
+                boundary.kind().name(),
+                boundary.state().name(),
+                boundary.sides().len()
+            );
+        }
+    }
+    let mut always_on = usize::from(power.is_always_on(&rhetsim_component::DomainPath::root()));
+    for child in &plan.child_views {
+        always_on += usize::from(power.is_always_on(child.path()));
+    }
+    info!(
+        target: "boot",
+        "Power: {} grants, {} always_on",
+        power.grants().len(),
+        always_on
+    );
+    let passive_children: Vec<_> = plan
+        .child_views
+        .iter()
+        .filter(|child| {
+            !boot_domains
+                .iter()
+                .any(|booted| &booted.path == child.path())
+        })
+        .collect();
+    if !passive_children.is_empty() {
+        info!(
+            target: "boot",
+            "passive child domains: {} (realized, not executed)",
+            passive_children.len()
+        );
+        for child in passive_children {
+            info!(
+                target: "boot",
+                "  {}  units={}  boot=passive",
+                child.path().as_str(),
+                child.units().len()
+            );
+        }
+    }
+    if !boot_domains.is_empty() {
+        info!(
+            target: "boot",
+            "active child domains: {} (executed in dedicated scopes)",
+            boot_domains.len()
+        );
+        for child in &boot_domains {
+            info!(
+                target: "boot",
+                "  {}  scope={}",
+                child.path.as_str(),
+                child.execution.scope.map(|id| id.to_string()).unwrap_or_else(|| "-".to_string())
+            );
+        }
+    }
+    for warning in &plan.children.warnings {
+        warn!(target: "boot", "child domain warning: {warning}");
+    }
+
+    let boot = view.boot().cloned().unwrap_or_default();
+    let mem_dumps = parse_mem_dumps(parsed);
+    let mem_bin_dumps = parse_mem_bin_dumps(parsed);
+    let mttcg = match mttcg::MttcgConfig::from_args(parsed) {
+        Ok(config) => config,
+        Err(err) => {
+            error!(target: "boot", "{err}");
+            std::process::exit(2);
+        }
+    };
+
+    let fw_path = resolve_path(parsed, "--firmware", boot.firmware.as_deref(), manifest_dir);
+    let kernel_path = resolve_path(parsed, "--kernel", boot.kernel.as_deref(), manifest_dir);
+    let initrd_path = resolve_opt_path(parsed, "--initrd", boot.initrd.as_deref(), manifest_dir);
+    let dtb_path = resolve_path(parsed, "--dtb", boot.dtb.as_deref(), manifest_dir);
+
+    let fw_data = read_required(&fw_path, "firmware");
+    let kernel_data = read_required(&kernel_path, "kernel");
+    let mut dtb_data = read_required(&dtb_path, "DTB");
+    // Scripted console timing and timed memory dumps are specified in guest
+    // milliseconds; the guest converts mtime to time with the DTB timebase.
+    let timebase_hz = Fdt::parse(&dtb_data)
+        .ok()
+        .and_then(|fdt| {
+            fdt.find("/cpus")
+                .and_then(|cpus| cpus.cells("timebase-frequency"))
+                .and_then(|cells| cells.first().copied())
+        })
+        .filter(|hz| *hz != 0)
+        .map(u64::from)
+        .unwrap_or(TIMEBASE_HZ);
+    let initrd_data = initrd_path.as_deref().map(|p| read_required(p, "initrd"));
+
+    // F1.9.2: active child domains boot bare-metal firmware alongside the
+    // root Linux boot. Assets are read once, before the reboot loop.
+    let child_uart_log_dir = parsed.str("--child-uart-log").map(std::path::PathBuf::from);
+    if let Some(dir) = &child_uart_log_dir {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            error!(
+                target: "boot",
+                "cannot create --child-uart-log dir '{}': {error}",
+                dir.display()
+            );
+            std::process::exit(1);
+        }
+    }
+    let mut active_children = Vec::with_capacity(boot_domains.len());
+    let mut child_logs: Vec<Option<std::fs::File>> = Vec::with_capacity(boot_domains.len());
+    for domain in &mut boot_domains {
+        let child_view = match plan
+            .child_views
+            .iter()
+            .find(|child| child.path() == &domain.path)
+        {
+            Some(child) => child.clone(),
+            None => {
+                error!(
+                    target: "boot",
+                    "active child '{}' has no domain view",
+                    domain.path.as_str()
+                );
+                std::process::exit(1);
+            }
+        };
+        let boot = match child_view.boot() {
+            Some(boot) => boot.clone(),
+            None => {
+                error!(
+                    target: "boot",
+                    "active child '{}' has no boot description",
+                    domain.path.as_str()
+                );
+                std::process::exit(1);
+            }
+        };
+        let Some(boot_plan) = plan.boot_assets.domain(&domain.path) else {
+            error!(
+                target: "boot",
+                "active child '{}' is missing from the boot asset plan",
+                domain.path.as_str()
+            );
+            std::process::exit(1);
+        };
+        let assets = match boot::child::resolve_child_boot_assets(&child_view, boot_plan) {
+            Ok(assets) => assets,
+            Err(error) => {
+                error!(
+                    target: "boot",
+                    "active child '{}': {error}",
+                    domain.path.as_str()
+                );
+                std::process::exit(1);
+            }
+        };
+        let scope = match domain.execution.scope {
+            Some(scope) => scope,
+            None => {
+                error!(
+                    target: "boot",
+                    "active child '{}' has no execution scope",
+                    domain.path.as_str()
+                );
+                std::process::exit(1);
+            }
+        };
+        let views = prepare_boundary_views(std::mem::take(&mut domain.boundary_views));
+        if let Some(dir) = &child_uart_log_dir {
+            let name = domain.path.as_str().replace('.', "_");
+            let path = dir.join(format!("{name}.log"));
+            match std::fs::File::create(&path) {
+                Ok(file) => {
+                    child_logs.push(Some(file));
+                    info!(
+                        target: "boot",
+                        "child {} UART log: {}",
+                        domain.path.as_str(),
+                        path.display()
+                    );
+                }
+                Err(error) => {
+                    error!(
+                        target: "boot",
+                        "cannot create child UART log '{}': {error}",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            child_logs.push(None);
+        }
+        active_children.push(ActiveChildSpec {
+            path: domain.path.clone(),
+            view: child_view,
+            boot,
+            scope,
+            assets,
+            views,
+        });
+    }
+    let memory_size = memory_override_size(parsed);
+    // Quick mode materializes `--virtio-blk` into manifest units; prefer the
+    // manifest so a quick-mode boot does not attach every disk twice.
+    let mut devices = manifest_virtio_blk_specs(view, manifest_dir);
+    if devices.is_empty() {
+        devices = cli_virtio_blk_specs(parsed, manifest_dir);
+    }
+    let net_backend = parsed.str("--net-backend");
+    let net_kind = if parsed.flag("--virtio-net") {
+        let spec = net_backend.as_deref().unwrap_or("user");
+        match NetBackendKind::parse(spec) {
+            Some(kind) => Some(kind),
+            None => {
+                error!(
+                    target: "boot",
+                    "unknown --net-backend '{spec}' (expected null, loopback, user/slirp, \
+                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        if net_backend.is_some() {
+            error!(target: "boot", "--net-backend requires --virtio-net");
+            std::process::exit(2);
+        }
+        None
+    };
+    let pci_net_kind = if parsed.flag("--pci-virtio-net") {
+        let spec = parsed
+            .str("--pci-net-backend")
+            .or_else(|| net_backend.clone())
+            .unwrap_or_else(|| "user".to_string());
+        match NetBackendKind::parse(&spec) {
+            Some(kind) => Some(kind),
+            None => {
+                error!(
+                    target: "boot",
+                    "unknown --pci-net-backend '{spec}' (expected null, loopback, user/slirp, \
+                     socket-connect:HOST:PORT, socket-listen:HOST:PORT or tap[:NAME])"
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        if parsed.str("--pci-net-backend").is_some() {
+            error!(target: "boot", "--pci-net-backend requires --pci-virtio-net");
+            std::process::exit(2);
+        }
+        None
+    };
+    // Block disks first, then the NIC; each function gets its own root port.
+    let mut pci_devices: Vec<PciDeviceSpec> = Vec::new();
+    for disk in parsed.str_all("--pci-virtio-blk") {
+        pci_devices.push(PciDeviceSpec::Blk {
+            disk: resolve_disk(&disk, manifest_dir),
+        });
+    }
+    if let Some(kind) = pci_net_kind.clone() {
+        pci_devices.push(PciDeviceSpec::Net { kind });
+    }
+    let pci_spec = if pci_devices.is_empty() {
+        None
+    } else {
+        Some(PciDtSpec::qemu_virt(pci_devices.len() as u32))
+    };
+    // Place the NIC after the block devices in the virtio-mmio window.
+    let mut net_base = VIRTIO_MMIO_FIRST_BASE;
+    let mut net_irq = VIRTIO_MMIO_FIRST_IRQ;
+    for device in &devices {
+        net_base = net_base.max(device.base + device.size);
+        net_irq = net_irq.max(device.irq + 1);
+    }
+    let bootargs = parsed
+        .str("--append")
+        .or_else(|| parsed.str("-append"))
+        .or_else(|| boot.append.clone());
+
+    let dram_desc = view
+        .first_of_kind("rhetsim-mem-dram")
+        .expect("boot_view guarantees a DRAM unit");
+    let clint_desc = view
+        .first_of_kind("rhetsim-intc-clint")
+        .expect("boot_view guarantees a CLINT unit");
+    let plic_desc = view
+        .first_of_kind("rhetsim-intc-plic")
+        .expect("boot_view guarantees a PLIC unit");
+    let npu_desc = view.first_of_kind("rhetsim-accel-npu");
+    let cpu_descs: Vec<&ExpandedUnit> = view.units_of_kind("rhetsim-cpu-riscv").collect();
+    if cpu_descs.is_empty() {
+        error!(target: "boot", "boot requires at least one rhetsim-cpu-riscv unit");
+        std::process::exit(1);
+    }
+    let num_harts = cpu_descs.len();
+    // Optional big-core firmware: the extra harts boot their own image (K230:
+    // big-core OpenSBI with an RT-Smart payload) instead of the little-core
+    // OpenSBI payload. The big-core image uses its embedded FW_FDT. An EM-1
+    // manifest supplies the image through its `big` domain boot description;
+    // an explicit --big-core-firmware still wins. Resolve it before the DTB
+    // hart check so the manifest-supplied image is accounted for.
+    if let Some(binding) = em1 {
+        info!(
+            target: "boot",
+            "EM-1 adapter: little={} big={} boundary={} big-core-firmware={} @ 0x{:08X}",
+            binding.little,
+            binding.big,
+            binding.boundary_id,
+            binding.big_firmware.display(),
+            binding.big_addr
+        );
+    }
+    let big_core_fw_path = parsed
+        .str("--big-core-firmware")
+        .or_else(|| em1.map(|binding| binding.big_firmware.display().to_string()));
+    let dtb_harts = match rhetsim_manifest::dtb::count_cpu_nodes_bytes(&dtb_data) {
+        Ok(count) => Some(count),
+        Err(err) => {
+            warn!(target: "boot", "could not count CPUs in the DTB: {err}");
+            None
+        }
+    };
+    if let Some(dtb_harts) = dtb_harts {
+        if dtb_harts < num_harts {
+            // A big-core firmware boots its own hart(s) with an embedded FDT;
+            // the little-core DTB then describes only the Linux CPUs.
+            if big_core_fw_path.is_some() {
+                info!(
+                    target: "boot",
+                    "DTB describes {dtb_harts} CPUs; the other {} hart(s) run the big-core firmware",
+                    num_harts - dtb_harts
+                );
+            } else {
+                error!(
+                    target: "boot",
+                    "DTB describes {dtb_harts} CPUs but the manifest has {num_harts} harts; \
+                     regenerate the DTB with `rhetsim-cli -machine ... -smp {num_harts} --dtb-out <file>` \
+                     or fix the manifest"
+                );
+                std::process::exit(1);
+            }
+        }
+        if dtb_harts > num_harts {
+            warn!(
+                target: "boot",
+                "DTB describes {dtb_harts} CPUs but the manifest has only {num_harts} harts; \
+                 the guest may try to start missing harts"
+            );
+        }
+    }
+
+    let dram_size = memory_size.map(|size| size as usize).unwrap_or_else(|| {
+        cfg_usize(
+            &dram_desc.config,
+            "size",
+            cfg_usize(&dram_desc.config, "size_mb", 64) * 1024 * 1024,
+        )
+    });
+    let dram_base = cfg_u64(&dram_desc.config, "base", 0x8000_0000);
+    let clint_harts = cfg_usize(&clint_desc.config, "num_harts", num_harts).max(num_harts);
+    let clint_base = cfg_u64(&clint_desc.config, "base", 0x0200_0000);
+    let plic_base = cfg_u64(&plic_desc.config, "base", 0x0c00_0000);
+    let plic_sources = cfg_usize(&plic_desc.config, "num_sources", 64);
+    let plic_contexts =
+        cfg_usize(&plic_desc.config, "num_contexts", num_harts * 2).max(num_harts * 2);
+    // The K230 PLIC auto-completes a claim read: the vendor RT-Smart handler
+    // claims in a loop and never writes the completion register.
+    let plic_auto_complete = cfg_bool(&plic_desc.config, "auto_complete_claims", false);
+    // The K230's two core subsystems have separate hart-id namespaces: each
+    // sees local hart 0 and its own M/S CLINT/PLIC view. That arrangement only
+    // holds when the extra hart runs its own firmware; a standard multi-hart
+    // cluster booting one OpenSBI image keeps distinct hartids 0..N-1.
+    let local_core_view = big_core_fw_path.is_some()
+        && (cfg_bool(&clint_desc.config, "local_core_view", false)
+            || cfg_bool(&plic_desc.config, "local_core_view", false));
+    let big_core_addr = if parsed.flag("--big-core-addr") {
+        parsed.addr("--big-core-addr", 0x0020_0000u64)
+    } else if let Some(binding) = em1 {
+        binding.big_addr
+    } else {
+        0x0020_0000u64
+    };
+    let big_core_data = big_core_fw_path
+        .as_deref()
+        .map(|path| match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) => {
+                error!(target: "loader", "Failed to read big-core firmware '{path}': {error}");
+                std::process::exit(1);
+            }
+        });
+    // Optional media-chain stop hook: stop after N VSE frames once the model
+    // has run, so the media test does not need the full loop budget.
+    let media_frame_limit = parsed
+        .str("--k230-media-frames")
+        .and_then(|value| value.parse::<u64>().ok());
+    let media_job_target = parsed
+        .str("--k230-media-jobs")
+        .and_then(|value| value.parse::<u64>().ok());
+    let k230_perf_report = parsed.str("--k230-perf-report");
+    let k230_perf_label = parsed
+        .str("--k230-perf-label")
+        .unwrap_or_else(|| "k230".to_string());
+    let k230_ai2d_perf_report = parsed.str("--k230-ai2d-perf-report");
+    let k230_ai2d_perf_label = parsed
+        .str("--k230-ai2d-perf-label")
+        .unwrap_or_else(|| "k230-ai2d".to_string());
+    let k230_pipeline_perf_report = parsed.str("--k230-pipeline-perf-report");
+    let k230_pipeline_perf_label = parsed
+        .str("--k230-pipeline-perf-label")
+        .unwrap_or_else(|| "k230-pipeline".to_string());
+    let k230_pipeline_frames = parsed
+        .str("--k230-pipeline-frames")
+        .map(|value| {
+            value.parse::<u64>().unwrap_or_else(|_| {
+                error!(
+                    target: "boot",
+                    "--k230-pipeline-frames expects a positive integer, got '{value}'"
+                );
+                std::process::exit(1);
+            })
+        })
+        .unwrap_or(1);
+    if k230_pipeline_frames == 0 {
+        error!(target: "boot", "--k230-pipeline-frames must be positive");
+        std::process::exit(1);
+    }
+    let k230_ai_stop_at_done = parsed.flag("--k230-ai-stop-at-done");
+    if k230_ai_stop_at_done && parsed.str("--aux-uart-log").is_none() {
+        error!(target: "boot", "--k230-ai-stop-at-done requires --aux-uart-log");
+        std::process::exit(1);
+    }
+    if big_core_data.is_some() && num_harts < 2 {
+        error!(target: "boot", "big-core firmware requires at least two harts");
+        std::process::exit(1);
+    }
+
+    let fw_addr = boot.firmware_addr.unwrap_or(dram_base);
+    let kernel_addr = parsed.addr_checked(
+        "--kernel-addr",
+        boot.kernel_addr.unwrap_or(dram_base + 0x0020_0000),
+    );
+    let dtb_addr = parsed.addr_checked(
+        "--dtb-addr",
+        boot.dtb_addr.unwrap_or(dram_base + 0x0200_0000),
+    );
+    let initrd_addr = parsed.addr_checked(
+        "--initrd-addr",
+        boot.initrd_addr.unwrap_or(dram_base + 0x0300_0000),
+    );
+
+    let initrd_range = if let Some(data) = initrd_data.as_ref() {
+        let initrd_end = match initrd_addr.checked_add(data.len() as u64) {
+            Some(v) => v,
+            None => {
+                error!(target: "boot", "initrd address overflow");
+                std::process::exit(1);
+            }
+        };
+        if initrd_addr < dram_base || initrd_end > dram_base + dram_size as u64 {
+            error!(target: "boot",
+                "initrd 0x{:08X}..0x{:08X} does not fit DRAM 0x{:08X}..0x{:08X}",
+                initrd_addr, initrd_end, dram_base, dram_base + dram_size as u64);
+            std::process::exit(1);
+        }
+        info!(target: "boot", "  Initrd  @ 0x{:08X}  ({} bytes)", initrd_addr, data.len());
+        Some((initrd_addr, initrd_end))
+    } else {
+        None
+    };
+    let mut virtio_nodes: Vec<(u64, u64, u32)> = devices
+        .iter()
+        .map(|device| (device.base, device.size, device.irq))
+        .collect();
+    if net_kind.is_some() {
+        virtio_nodes.push((net_base, VIRTIO_MMIO_SIZE, net_irq));
+    }
+    // The finisher normally lives at the QEMU virt address. Platforms whose
+    // memory map owns that window (the K230 IPCM sits inside DRAM at
+    // 0x100000) get a relocated syscon node and MMIO window instead.
+    let test_base = if !view.targets_overlap(SIFIVE_TEST_BASE, SIFIVE_TEST_SIZE) {
+        SIFIVE_TEST_BASE
+    } else if !view.targets_overlap(SIFIVE_TEST_BASE_ALT, SIFIVE_TEST_SIZE) {
+        SIFIVE_TEST_BASE_ALT
+    } else {
+        0
+    };
+    let boundary_dt: Vec<BoundaryDtSpec<'_>> = root_views
+        .iter()
+        .map(|view| BoundaryDtSpec {
+            base: view.window_base,
+            size: view.window_size,
+            irq: view.irq,
+            boundary_id: &view.boundary_id,
+            side: view.side.name(),
+        })
+        .collect();
+    match patch_boot_dtb(
+        &dtb_data,
+        bootargs.as_deref(),
+        initrd_range,
+        memory_size,
+        &virtio_nodes,
+        &boundary_dt,
+        pci_spec.as_ref(),
+        (test_base != 0).then_some(test_base),
+    ) {
+        Ok(patched) => dtb_data = patched,
+        Err(err) => {
+            error!(target: "boot", "failed to patch DTB: {err}");
+            std::process::exit(1);
+        }
+    }
+
+    info!(target: "boot", "Boot layout:");
+    info!(target: "boot", "  DRAM    @ 0x{:08X}  ({} MiB)", dram_base, dram_size / (1024 * 1024));
+    info!(target: "boot", "  CLINT   @ 0x{:08X}  ({} harts)", clint_base, clint_harts);
+    info!(target: "boot", "  PLIC    @ 0x{:08X}  ({} sources, {} contexts)", plic_base, plic_sources, plic_contexts);
+    match dtb_harts {
+        Some(dtb_harts) => info!(target: "boot", "  HARTs   {} (DTB {})", num_harts, dtb_harts),
+        None => info!(target: "boot", "  HARTs   {}", num_harts),
+    }
+    info!(target: "boot", "  TEST    @ 0x{:08X}  ({})", test_base,
+    if test_base == 0 {
+        "not mapped: a platform target owns both windows"
+    } else if test_base == SIFIVE_TEST_BASE {
+        "poweroff/reboot"
+    } else {
+        "poweroff/reboot (relocated syscon)"
+    });
+    if net_kind.is_some() {
+        info!(target: "boot", "  NET     @ 0x{:08X}  (IRQ {})", net_base, net_irq);
+    }
+    if pci_spec.is_some() {
+        info!(
+            target: "boot",
+            "  PCIe    @ 0x{:08X}  (ECAM), MMIO @ 0x{:08X}  (IRQ {})",
+            PCI_ECAM_BASE, PCI_MMIO_BASE, PCI_INTX_IRQ_BASE
+        );
+    }
+
+    let max_reboots = parsed.num("--max-reboots", 0);
+
+    // MTTCG policy is static across reboots; the per-boot mode is recomputed
+    // once the DRAM buffer exists.
+    let jit_disabled = diag.trace_enabled(TraceCategory::Exec)
+        || diag.trace_enabled(TraceCategory::Cpu)
+        || parsed.flag("--no-jit");
+    let mttcg_active = mttcg.enabled
+        && num_harts > 1
+        && active_children.is_empty()
+        && parsed.str("--aux-uart-log").is_none()
+        && parsed.str("--uart-input").is_none()
+        && parsed.str("--aux-uart-input").is_none()
+        && parsed.str_all("--uart-input-at").is_empty()
+        && parsed.str_all("--aux-uart-input-at").is_empty()
+        && !diag.trace_enabled(TraceCategory::Exec)
+        && !diag.trace_enabled(TraceCategory::Cpu);
+    if mttcg.enabled && !active_children.is_empty() {
+        warn!(
+            target: "boot",
+            "active child domains force the sequential boot loop; MTTCG disabled"
+        );
+    }
+    if mttcg.enabled && !mttcg_active {
+        warn!(
+            target: "boot",
+            "MTTCG requires at least two harts, no exec/cpu trace, no --aux-uart-log \
+             and no scripted UART input; using the sequential loop"
+        );
+    }
+
+    // K230 UARTs use the DesignWare APB register layout (reg-shift=2,
+    // reg-io-width=4); plain 16550 units keep the byte-spaced default.
+    let uart_shift = view.unit_config_u64("uart0", "reg_shift", 0) as u32;
+    let boot_uart = match build_boot_uart(
+        view.unit("uart0"),
+        "uart0",
+        uart_shift,
+        &rhetsim_component::DomainPath::root(),
+        manifest_dir,
+    ) {
+        Ok(uart) => uart,
+        Err(err) => {
+            error!(target: "boot", "failed to build UART0: {err}");
+            std::process::exit(1);
+        }
+    };
+    let uart = Arc::clone(&boot_uart.console);
+    let uart_base = view.target_base("uart0").unwrap_or(0x1000_0000);
+    // Manifest boots may place UART0 on a non-QEMU PLIC source (the K230 uses
+    // source 16). Use the manifest's IRQ connection and fall back to the QEMU
+    // virt source 10 only when the topology does not declare one.
+    let uart_irq = view.irq_number("uart0").unwrap_or(UART_PLIC_IRQ);
+
+    // Guest console: a data path, separate from simulator logs. In batch mode
+    // stream UART bytes as they are produced (stdout or --uart-log file);
+    // interactive mode writes them straight to the terminal from the device.
+    let uart_log_path = parsed.str("--uart-log");
+    let mut console_out: Option<Box<dyn IoWrite>> = if interactive {
+        None
+    } else if let Some(path) = uart_log_path.as_deref() {
+        match std::fs::File::create(path) {
+            Ok(file) => Some(Box::new(file)),
+            Err(e) => {
+                error!(target: "console", "Failed to create UART log '{path}': {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        Some(Box::new(std::io::stdout()))
+    };
+
+    // Optional second UART (the K230 big-core console lives on uart3). Its
+    // output is drained to a separate file; the console path owns uart0.
+    let aux_uart_id = parsed
+        .str("--aux-uart")
+        .unwrap_or_else(|| "uart3".to_string());
+    let aux_uart_log_path = parsed.str("--aux-uart-log");
+    let mut aux_console_out: Option<Box<dyn IoWrite>> = match aux_uart_log_path.as_deref() {
+        Some(path) => match std::fs::File::create(path) {
+            Ok(file) => Some(Box::new(file)),
+            Err(e) => {
+                error!(target: "console", "Failed to create aux UART log '{path}': {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
+    // Batch-mode scripted input: push the file bytes into a UART's receive
+    // FIFO once virtual time reaches the requested delay. Used to drive guest
+    // consoles without an interactive stdin.
+    let read_input = |path: &str| match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => {
+            error!(target: "console", "Failed to read UART input '{path}': {e}");
+            std::process::exit(1);
+        }
+    };
+    let uart_input = parsed.str("--uart-input").map(|path| read_input(&path));
+    let aux_uart_input = parsed.str("--aux-uart-input").map(|path| read_input(&path));
+    let aux_uart_input_fifo = parsed.str("--aux-uart-input-fifo");
+    if aux_uart_input_fifo.is_some() && aux_console_out.is_none() {
+        error!(
+            target: "console",
+            "--aux-uart-input-fifo requires --aux-uart-log (the aux UART is only \
+             instantiated when its output is captured)"
+        );
+        std::process::exit(2);
+    }
+    let uart_input_at = parsed
+        .num("--uart-input-delay-ms", 0)
+        .saturating_mul(timebase_hz / 1000);
+    let aux_input_at = parsed
+        .num("--aux-uart-input-delay-ms", 0)
+        .saturating_mul(timebase_hz / 1000);
+    // Extra timed chunks: a login prompt flushes pending console input when it
+    // hands the tty to the shell, so login and commands must arrive separately.
+    let timed_uart_inputs = parse_timed_uart_inputs(parsed, "--uart-input-at", timebase_hz);
+    let timed_aux_inputs = parse_timed_uart_inputs(parsed, "--aux-uart-input-at", timebase_hz);
+    let child_paths: Vec<rhetsim_component::DomainPath> = active_children
+        .iter()
+        .map(|child| child.path.clone())
+        .collect();
+    let child_uart_inputs = match parse_child_uart_inputs(parsed, timebase_hz, &child_paths) {
+        Ok(specs) => specs
+            .into_iter()
+            .map(|spec| {
+                let data = read_input(&spec.path.to_string_lossy());
+                (spec.child, spec.at_ticks, data)
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            error!(target: "console", "{error}");
+            std::process::exit(2);
+        }
+    };
+    let child_stop_markers = match parse_child_stop_markers(parsed, &child_paths) {
+        Ok(markers) => markers,
+        Err(error) => {
+            error!(target: "console", "{error}");
+            std::process::exit(2);
+        }
+    };
+    let dump_at_ticks = parsed.str("--dump-mem-at-ms").map(|value| {
+        let millis: u64 = value.trim().parse().unwrap_or_else(|_| {
+            error!(target: "boot", "invalid --dump-mem-at-ms '{value}'");
+            std::process::exit(2);
+        });
+        millis.saturating_mul(timebase_hz / 1000)
+    });
+
+    let _raw_guard = if interactive {
+        info!(target: "boot", "Booting interactive (Ctrl-A X to quit)...");
+        uart.set_console(true);
+        Some(RawTermGuard::enter())
+    } else {
+        None
+    };
+
+    // The stdin reader outlives individual boots. Ctrl-A X raises the current
+    // boot's stop flag, so a rebooted guest keeps its console.
+    let stop_slot: Arc<Mutex<Arc<AtomicBool>>> =
+        Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
+    let stdin_thread = if interactive {
+        let uart_ref = uart.clone();
+        let slot_ref = stop_slot.clone();
+        Some(std::thread::spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 64];
+            let mut ctrl_a = false;
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for &b in &buf[..n] {
+                            if ctrl_a {
+                                ctrl_a = false;
+                                if b == b'x' || b == b'X' {
+                                    if let Ok(stop) = slot_ref.lock() {
+                                        stop.store(true, Ordering::Relaxed);
+                                    }
+                                    return;
+                                }
+                                uart_ref.push_input(&[0x01, b]);
+                                continue;
+                            }
+                            if b == 0x01 {
+                                ctrl_a = true;
+                                continue;
+                            }
+                            uart_ref.push_input(&[b]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    // Live keyboard input for the auxiliary UART. The reader opens a FIFO and
+    // pushes bytes into whichever aux UART the current boot instantiated; the
+    // slot is replaced on every reboot.
+    let aux_uart_slot: Arc<Mutex<Option<Arc<dyn ConsoleIo>>>> = Arc::new(Mutex::new(None));
+    let _aux_input_thread = match aux_uart_input_fifo {
+        Some(path) => {
+            if !require_fifo(&path, "--aux-uart-input-fifo") {
+                std::process::exit(2);
+            }
+            let slot = Arc::clone(&aux_uart_slot);
+            Some(std::thread::spawn(move || aux_uart_fifo_loop(&path, slot)))
+        }
+        None => None,
+    };
+
+    let mut all_output = Vec::new();
+    let mut steps_total = 0u64;
+    let mut idle_ticks_total = 0u64;
+    let mut reboots = 0u64;
+    let mut poweroff = false;
+    let mut guest_failure = false;
+    let mut reset_exhausted = false;
+    // A media-target run (--k230-media-jobs) ends when the modelled capture
+    // loop completes its pinned workload, which is before Linux reaches its
+    // init process; the media chain is that run's success criterion.
+    let mut media_chain_completed = false;
+    // With --child-stop-marker the run succeeds only when every configured
+    // child marker was reached; root termination is not the success signal.
+    let mut child_stop_completed = false;
+    // Always overwritten after the first boot; the loop runs at least once.
+    #[allow(unused_assignments)]
+    let mut exit_time_ns = 0u64;
+    // A reboot recreates the devices, including CLINT time. Offset the
+    // timeline so the unified clock stays monotonic across reboots.
+    let mut timeline_base_ns = 0u64;
+
+    report::timeline::record(
+        timeline_output,
+        0,
+        rhetsim_core::time::ClockDomain::Sim,
+        "boot.start",
+        format!(
+            "manifest={} max_steps={} harts={}",
+            view.name(),
+            max_steps,
+            num_harts
+        ),
+    );
+    // Always overwritten after the first boot; the loop runs at least once.
+    #[allow(unused_assignments)]
+    let mut last_pc = fw_addr;
+    #[allow(unused_assignments)]
+    let mut last_mode = 0u8;
+    #[allow(unused_assignments)]
+    let mut last_halted = false;
+
+    // Keep the last boot's DRAM for --dump-mem at exit.
+    #[allow(unused_assignments)]
+    let mut dump_dram: Option<Arc<dyn HostMemory>> = None;
+    #[allow(unused_assignments)]
+    let mut dump_base = 0u64;
+
+    loop {
+        if let Err(error) = reset_boot_boundaries(&mut boundaries) {
+            error!(target: "boot", "{error}");
+            std::process::exit(1);
+        }
+        boot::power::publish_power_states(&mut boundaries, &power);
+        let boot_stop = Arc::new(AtomicBool::new(false));
+        if interactive {
+            if let Ok(mut slot) = stop_slot.lock() {
+                *slot = boot_stop.clone();
+            }
+        }
+        let finisher = Arc::new(SiFiveTest::with_stop(boot_stop.clone()));
+
+        let (dram_target, dram_host) = match build_boot_dram(
+            dram_desc,
+            dram_size,
+            dram_base,
+            &rhetsim_component::DomainPath::root(),
+            manifest_dir,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                error!(target: "boot", "cannot build DRAM: {error}");
+                std::process::exit(1);
+            }
+        };
+        dump_dram = Some(Arc::clone(&dram_host));
+        dump_base = dram_base;
+        let clint = Arc::new(rhetsim_intc_clint::Clint::new(
+            &clint_desc.id,
+            clint_harts,
+            clint_base,
+        ));
+        clint.set_local_core_view(local_core_view);
+        let plic = Arc::new(rhetsim_intc_plic::Plic::new(
+            &plic_desc.id,
+            plic_sources,
+            plic_contexts,
+            plic_base,
+        ));
+        plic.set_auto_complete_claims(plic_auto_complete);
+        plic.set_local_core_view(local_core_view);
+        let mut bus = MemBus::new("sys-bus");
+        bus.map(Arc::clone(&dram_target), dram_base, MemAttrs::rw(), None)
+            .unwrap();
+        bus.map(
+            clint.clone() as Arc<dyn MemTarget>,
+            clint_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(
+            plic.clone() as Arc<dyn MemTarget>,
+            plic_base,
+            MemAttrs::rw(),
+            None,
+        )
+        .unwrap();
+        bus.map(boot_uart.target.clone(), uart_base, MemAttrs::rw(), None)
+            .unwrap();
+
+        // Second UART for the big-core console (K230 uart3). It is only
+        // instantiated when its output is captured, so single-console boots
+        // keep the same device set.
+        let aux_uart: Option<Arc<dyn ConsoleIo>> = if aux_console_out.is_some() {
+            let shift = view.unit_config_u64(&aux_uart_id, "reg_shift", 0) as u32;
+            let base = view.target_base(&aux_uart_id).unwrap_or(0x9140_3000);
+            let aux = match build_boot_uart(
+                view.unit(&aux_uart_id),
+                &aux_uart_id,
+                shift,
+                &rhetsim_component::DomainPath::root(),
+                manifest_dir,
+            ) {
+                Ok(uart) => uart,
+                Err(err) => {
+                    error!(target: "boot", "failed to build {}: {err}", aux_uart_id);
+                    std::process::exit(1);
+                }
+            };
+            if let Some(irq) = view.irq_number(&aux_uart_id) {
+                if let Err(err) = aux.realize_irq(plic.clone() as Arc<dyn IrqSink>, irq) {
+                    error!(target: "boot", "failed to realize {}: {err}", aux_uart_id);
+                    std::process::exit(1);
+                }
+            }
+            bus.map(aux.target.clone(), base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(target: "boot", "  AUX UART @ 0x{:08X}  ({})", base, aux_uart_id);
+            if let Ok(mut slot) = aux_uart_slot.lock() {
+                *slot = Some(Arc::clone(&aux.console));
+            }
+            Some(Arc::clone(&aux.console))
+        } else {
+            None
+        };
+
+        // Optional SDHCI host. The SD card is backed by an in-memory copy of
+        // the image passed with --sd-image (guest writes do not reach the
+        // file); without the flag the slot is empty.
+        if let Some(desc) = view.first_of_kind("rhetsim-io-sdhci") {
+            let sd_base = view.target_base(&desc.id).unwrap_or(0x9158_0000);
+            let sd_irq = view.irq_number(&desc.id).unwrap_or(142);
+            let disk: Option<Box<dyn rhetsim_disk_image::BlockDevice>> =
+                match parsed.str("--sd-image") {
+                    Some(path) => match std::fs::read(&path) {
+                        Ok(data) => Some(Box::new(rhetsim_disk_image::MemoryDisk::new(data))),
+                        Err(error) => {
+                            error!(target: "loader", "Failed to read SD image '{path}': {error}");
+                            std::process::exit(1);
+                        }
+                    },
+                    None => None,
+                };
+            let sdhci = Arc::new(rhetsim_io_sdhci::Sdhci::new(&desc.id, sd_base, disk));
+            sdhci.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, sd_irq));
+            bus.map(
+                sdhci.clone() as Arc<dyn MemTarget>,
+                sd_base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  SDHCI   @ 0x{:08X}  (IRQ {})", sd_base, sd_irq);
+        }
+
+        // ISP register file. Built before the I2C controllers so the OV5647
+        // stream-enable write can be used as the synthetic frame clock.
+        let mut isp_unit = None;
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-isp") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9000_0000);
+            let isp = Arc::new(rhetsim_io_k230_media::K230Isp::new(&desc.id, base));
+            isp.set_initiator(cfg_u64(&desc.config, "initiator_id", 5) as u32);
+            for (port, default_irq) in [("mi", 127u32), ("fe", 128), ("irq", 129)] {
+                let irq = view
+                    .irq_number_for_port(&desc.id, port)
+                    .unwrap_or(default_irq);
+                isp.attach_irq_port(port, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            bus.map(
+                isp.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  ISP     @ 0x{:08X}  (IRQ 127..129)", base);
+            isp_unit = Some(isp);
+        }
+
+        // DesignWare I2C controllers with their attached register-file
+        // slaves (the media path probes OV5647 on i2c3 and LT9611 on i2c4).
+        for desc in view.units_of_kind("rhetsim-io-i2c-dw") {
+            let base = view
+                .target_base(&desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x9140_5000);
+            let i2c = build_i2c(&desc.id, &desc.config, base, isp_unit.as_ref());
+            if let Some(irq) = view.irq_number(&desc.id) {
+                i2c.set_irq_line(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            let i2c = Arc::new(i2c);
+            bus.map(
+                i2c.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  I2C     @ 0x{:08X}  ({})", base, desc.id);
+        }
+
+        // GPIO banks and the CMU/RMU/SYSCTL window used by the media path.
+        for desc in view.units_of_kind("rhetsim-io-gpio-k230") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9140_B000);
+            let gpio = Arc::new(rhetsim_misc_k230::K230Gpio::new(&desc.id, base));
+            bus.map(
+                gpio.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  GPIO    @ 0x{:08X}  ({})", base, desc.id);
+        }
+        if let Some(desc) = view.first_of_kind("rhetsim-misc-k230-sysctl") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9110_0000);
+            let sysctl = Arc::new(rhetsim_misc_k230::K230Sysctl::new(&desc.id, base));
+            bus.map(
+                sysctl.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  SYSCTL  @ 0x{:08X}", base);
+        }
+
+        // Optional K230 mailbox / IPCM doorbell. Four interrupt groups map to
+        // PLIC sources 109..112; both cores share each group's line.
+        if let Some(desc) = view.first_of_kind("rhetsim-io-mailbox") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9110_4000);
+            let mailbox = Arc::new(rhetsim_io_mailbox::Mailbox::new(&desc.id, base));
+            for group in 0..rhetsim_io_mailbox::MAILBOX_GROUPS {
+                let port = format!("irq{group}");
+                let irq = view
+                    .irq_number_for_port(&desc.id, &port)
+                    .unwrap_or(109 + group as u32);
+                mailbox.set_irq_line(group, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            bus.map(
+                mailbox.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(
+                target: "boot",
+                "  MAILBOX @ 0x{:08X}  (IRQ 109..112)",
+                base
+            );
+        }
+
+        // K230 TRNG. The model existed but the boot path never mapped it, so
+        // the kernel's hwrng read zeroes through the unmapped window.
+        if let Some(desc) = view.first_of_kind("rhetsim-io-rng") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9121_3000);
+            let rng = Arc::new(rhetsim_io_rng::Rng::new(&desc.id, base));
+            bus.map(rng as Arc<dyn MemTarget>, base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(target: "boot", "  RNG     @ 0x{:08X}", base);
+        }
+
+        // K230 register windows with no modelled behaviour (VO, PDMA, timers,
+        // WDT/tsensor, PUF/RSA, NOC, ADC, USB). Mapping them completes the
+        // boot path's address map and keeps the unmapped-MMIO trace quiet;
+        // the default reads as zero, matching the previous unmapped behaviour.
+        for desc in view.units_of_kind("rhetsim-misc-k230-regs") {
+            let base = view
+                .target_base(&desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0);
+            let size = cfg_u64(&desc.config, "size", 0x1000);
+            let readback = cfg_bool(&desc.config, "readback", false);
+            let regs = Arc::new(rhetsim_misc_k230::K230Regs::new(
+                &desc.id, base, size, readback,
+            ));
+            bus.map(regs as Arc<dyn MemTarget>, base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(target: "boot", "  REGS    @ 0x{:08X}  ({})", base, desc.id);
+        }
+
+        let mut npu_unit: Option<BootNpu> = None;
+        if let Some(desc) = npu_desc {
+            let npu_base = view
+                .target_base(&desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x1000_1000);
+            let npu_irq = view.irq_number(&desc.id).unwrap_or(11);
+            let npu = match build_boot_npu(desc, npu_base, npu_irq, manifest_dir) {
+                Ok(npu) => npu,
+                Err(err) => {
+                    error!(target: "boot", "failed to build NPU: {err}");
+                    std::process::exit(1);
+                }
+            };
+            bus.map(npu.target.clone(), npu_base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(
+                target: "boot",
+                "  NPU     @ 0x{:08X}  (IRQ {})",
+                npu_base, npu_irq
+            );
+            npu_unit = Some(npu);
+        }
+
+        // K230 KPU L2 and shared SRAM windows. The nncase runtime and the
+        // KPU use these as work memory; they are mapped like DRAM so guest
+        // `/dev/mem` mappings and device DMA both resolve.
+        for desc in view.units_of_kind("rhetsim-mem-sram") {
+            let base = view
+                .target_base(&desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0);
+            let size = cfg_usize(&desc.config, "size", 4096);
+            let sram = Arc::new(rhetsim_mem_sram::Sram::with_base(&desc.id, size, base));
+            bus.map(sram as Arc<dyn MemTarget>, base, MemAttrs::rw(), None)
+                .unwrap();
+            info!(
+                target: "boot",
+                "  SRAM    @ 0x{:08X}  ({} KiB)",
+                base,
+                size / 1024
+            );
+        }
+
+        // K230 KPU and AI2D. Both are programmed through /dev/mem MMIO; the
+        // vendor kernel drivers only poll and acknowledge interrupts. Timed
+        // devices share one platform clock; the timing coordinator advances it
+        // with the CLINT time base.
+        let ns_per_tick = 1_000_000_000 / TIMEBASE_HZ;
+        let device_clock = Clock::manual();
+        let mut kpu_unit: Option<KpuUnit> = None;
+        let mut kpu_config = serde_json::Value::Null;
+        if let Some(desc) = view.first_of_kind("rhetsim-accel-kpu") {
+            kpu_config = desc.config.clone();
+            let base = view
+                .target_base(&desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x8040_0000);
+            let irq = view.irq_number(&desc.id).unwrap_or(189);
+            let fidelity = match boot_unit_fidelity(desc) {
+                Ok(level) => level,
+                Err(error) => {
+                    error!(target: "boot", "KPU fidelity: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match fidelity {
+                FidelityLevel::Functional => {
+                    let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
+                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+                    kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let kpu = Arc::new(kpu);
+                    bus.map(
+                        kpu.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    kpu_unit = Some(KpuUnit::Functional(kpu));
+                }
+                level => {
+                    let timing = rhetsim_perf_kpu::timing::KpuTiming::for_fidelity(level)
+                        .expect("timed fidelity level")
+                        .with_config(&desc.config);
+                    let mut kpu = rhetsim_perf_kpu::KpuPerf::with_clock(
+                        &desc.id,
+                        base,
+                        timing,
+                        device_clock.clone(),
+                        ns_per_tick,
+                        TimingKind::Loose,
+                    );
+                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
+                    kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let kpu = Arc::new(kpu);
+                    bus.map(
+                        kpu.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    kpu_unit = Some(KpuUnit::Performance(kpu));
+                }
+            }
+            info!(
+                target: "boot",
+                "  KPU     @ 0x{:08X}  (IRQ {}, model={})",
+                base,
+                irq,
+                kpu_unit.as_ref().map(|kpu| kpu.model_name()).unwrap_or("none")
+            );
+        }
+
+        let mut ai2d_unit: Option<Ai2dUnit> = None;
+        let mut ai2d_config = serde_json::Value::Null;
+        if let Some(desc) = view.first_of_kind("rhetsim-accel-ai2d") {
+            ai2d_config = desc.config.clone();
+            let base = view
+                .target_base(&desc.id)
+                .or_else(|| desc.config.get("base").and_then(|value| value.as_u64()))
+                .unwrap_or(0x8040_0C00);
+            let irq = view.irq_number(&desc.id).unwrap_or(191);
+            let fidelity = match boot_unit_fidelity(desc) {
+                Ok(level) => level,
+                Err(error) => {
+                    error!(target: "boot", "AI2D fidelity: {error}");
+                    std::process::exit(1);
+                }
+            };
+            match fidelity {
+                FidelityLevel::Functional => {
+                    let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
+                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+                    ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let ai2d = Arc::new(ai2d);
+                    bus.map(
+                        ai2d.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    ai2d_unit = Some(Ai2dUnit::Functional(ai2d));
+                }
+                level => {
+                    let timing = rhetsim_perf_ai2d::Ai2dTiming::for_fidelity(level)
+                        .expect("timed fidelity level")
+                        .with_config(&desc.config);
+                    let mut ai2d = rhetsim_perf_ai2d::Ai2dPerf::with_clock(
+                        &desc.id,
+                        base,
+                        timing,
+                        device_clock.clone(),
+                        ns_per_tick,
+                        TimingKind::Loose,
+                    );
+                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
+                    ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+                    let ai2d = Arc::new(ai2d);
+                    bus.map(
+                        ai2d.clone() as Arc<dyn MemTarget>,
+                        base,
+                        MemAttrs::rw(),
+                        None,
+                    )
+                    .unwrap();
+                    ai2d_unit = Some(Ai2dUnit::Performance(ai2d));
+                }
+            }
+            info!(
+                target: "boot",
+                "  AI2D    @ 0x{:08X}  (IRQ {}, model={})",
+                base,
+                irq,
+                ai2d_unit
+                    .as_ref()
+                    .map(|ai2d| ai2d.model_name())
+                    .unwrap_or("none")
+            );
+        }
+
+        let timing = TimingCoordinator::new("boot-timing");
+        if let Some(kpu) = &kpu_unit {
+            if let Err(error) = kpu.add_timing(&timing) {
+                error!(target: "boot", "cannot register KPU timing: {error}");
+                std::process::exit(1);
+            }
+        }
+        if let Some(ai2d) = &ai2d_unit {
+            if let Err(error) = ai2d.add_timing(&timing) {
+                error!(target: "boot", "cannot register AI2D timing: {error}");
+                std::process::exit(1);
+            }
+        }
+        let advance_devices = |now_tick: u64| -> bool {
+            match timing.advance_ticks(now_tick, ns_per_tick) {
+                Ok(advance) => advance.events > 0,
+                Err(error) => {
+                    error!(target: "boot", "timing advance failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        };
+        let next_device_tick = || timing.next_event_ns().map(|ns| ns.div_ceil(ns_per_tick));
+
+        // Media pipeline: CSI/VI and ISP register files plus the DeWarp/VSE
+        // frame writer. The VSE injects deterministic frames into the VB
+        // buffers programmed by the kernel and raises IRQ 204.
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-csi") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9000_9000);
+            let csi = Arc::new(rhetsim_io_k230_media::K230Csi::new(&desc.id, base));
+            bus.map(
+                csi.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  CSI     @ 0x{:08X}", base);
+        }
+        let mut vse_unit = None;
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-vse") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9000_8000);
+            let vse = Arc::new(rhetsim_io_k230_media::K230Vse::new(&desc.id, base));
+            vse.set_initiator(cfg_u64(&desc.config, "initiator_id", 4) as u32);
+            for (port, default_irq) in [("dwe", 130u32), ("irq", 204)] {
+                let irq = view
+                    .irq_number_for_port(&desc.id, port)
+                    .unwrap_or(default_irq);
+                vse.attach_irq_port(port, IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
+            }
+            bus.map(
+                vse.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  VSE     @ 0x{:08X}  (IRQ 204)", base);
+            vse_unit = Some(vse);
+        }
+        if let Some(desc) = view.first_of_kind("rhetsim-io-k230-dsi") {
+            let base = view.target_base(&desc.id).unwrap_or(0x9085_0000);
+            let dsi = Arc::new(rhetsim_io_k230_media::K230Dsi::new(&desc.id, base));
+            bus.map(
+                dsi.clone() as Arc<dyn MemTarget>,
+                base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(target: "boot", "  DSI     @ 0x{:08X}", base);
+        }
+
+        // The finisher inherits the QEMU virt address, which some boards use
+        // for real devices (the K230 vendor IPCM shared zone lives at
+        // 0x100000). Platforms that own that window get the relocated syscon
+        // window selected above.
+        if test_base != 0 {
+            bus.map(
+                finisher.clone() as Arc<dyn MemTarget>,
+                test_base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+        }
+
+        for device in &devices {
+            let backend = match VirtioBlk::from_path(Path::new(&device.disk)) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    error!(
+                        target: "boot",
+                        "cannot open virtio-blk disk '{}': {err}", device.disk
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(
+                Arc::clone(&dram_host),
+                dram_base,
+                dram_size as u64,
+            ));
+            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, device.irq);
+            let mmio = Arc::new(VirtioMmio::new(
+                device.base,
+                device.size,
+                Box::new(backend),
+                guest_mem,
+                irq,
+            ));
+            bus.map(
+                mmio as Arc<dyn MemTarget>,
+                device.base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            info!(
+                target: "boot",
+                "  virtio-blk @ 0x{:08X} (IRQ {}) <- {}",
+                device.base, device.irq, device.disk
+            );
+        }
+
+        let mut net_mmios: Vec<Arc<VirtioMmio>> = Vec::new();
+        if let Some(kind) = net_kind.clone() {
+            let backend = match VirtioNet::with_kind(VIRTIO_NET_MAC, kind, Arc::new(NullKicker)) {
+                Ok(backend) => backend,
+                Err(err) => {
+                    error!(target: "boot", "cannot create virtio-net backend: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(
+                Arc::clone(&dram_host),
+                dram_base,
+                dram_size as u64,
+            ));
+            let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, net_irq);
+            let mmio = Arc::new(VirtioMmio::new(
+                net_base,
+                VIRTIO_MMIO_SIZE,
+                Box::new(backend),
+                guest_mem,
+                irq,
+            ));
+            bus.map(
+                mmio.clone() as Arc<dyn MemTarget>,
+                net_base,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            net_mmios.push(mmio);
+            info!(target: "boot", "  virtio-net @ 0x{:08X} (IRQ {})", net_base, net_irq);
+        }
+
+        let mut pci_host: Option<Arc<Mutex<PciHost>>> = None;
+        if !pci_devices.is_empty() {
+            let pci = Arc::new(Mutex::new(PciHost::with_ecam_base(PCI_ECAM_BASE)));
+            for (index, spec) in pci_devices.iter().enumerate() {
+                let bdf = match pci.lock() {
+                    Ok(mut host) => match host.next_bdf() {
+                        Some(bdf) => bdf,
+                        None => {
+                            error!(target: "boot", "no free PCIe root port");
+                            std::process::exit(1);
+                        }
+                    },
+                    Err(_) => {
+                        error!(target: "boot", "PCI host bridge lock poisoned");
+                        std::process::exit(1);
+                    }
+                };
+                let guest_mem: Arc<dyn GuestMem> = Arc::new(DramGuestMem::new(
+                    Arc::clone(&dram_host),
+                    dram_base,
+                    dram_size as u64,
+                ));
+                let irq_base = PCI_INTX_IRQ_BASE + index as u32 * PCI_INTX_LINES_PER_PORT;
+                let irq = IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq_base);
+                let (label, backend): (&str, Box<dyn VirtioBackend>) = match spec {
+                    PciDeviceSpec::Blk { disk } => {
+                        let blk = match VirtioBlk::from_path(Path::new(disk)) {
+                            Ok(blk) => blk,
+                            Err(err) => {
+                                error!(
+                                    target: "boot",
+                                    "cannot open PCIe virtio-blk disk '{disk}': {err}"
+                                );
+                                std::process::exit(1);
+                            }
+                        };
+                        ("virtio-blk", Box::new(blk))
+                    }
+                    PciDeviceSpec::Net { kind } => {
+                        let net = match VirtioNet::with_kind(
+                            VIRTIO_PCI_NET_MAC,
+                            kind.clone(),
+                            Arc::new(NullKicker),
+                        ) {
+                            Ok(net) => net,
+                            Err(err) => {
+                                error!(
+                                    target: "boot",
+                                    "cannot create PCIe virtio-net backend: {err}"
+                                );
+                                std::process::exit(1);
+                            }
+                        };
+                        ("virtio-net", Box::new(net))
+                    }
+                };
+                let mut device = VirtioPci::new(bdf, backend, guest_mem, Arc::new(NullMsiSender));
+                device.set_intx_line(irq);
+                match pci.lock() {
+                    Ok(mut host) => {
+                        if let Err(err) = host.add_device(Box::new(device)) {
+                            error!(target: "boot", "cannot attach PCIe {label}: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(_) => {
+                        error!(target: "boot", "PCI host bridge lock poisoned");
+                        std::process::exit(1);
+                    }
+                }
+                info!(
+                    target: "boot",
+                    "  pci {label} @ {:02x}:{:02x}.{} (INTx IRQ {})",
+                    bdf.0, bdf.1, bdf.2, irq_base
+                );
+            }
+            bus.map(
+                Arc::new(PciEcamTarget {
+                    pci: pci.clone(),
+                    base: PCI_ECAM_BASE,
+                    size: PCI_ECAM_SIZE,
+                }) as Arc<dyn MemTarget>,
+                PCI_ECAM_BASE,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            bus.map(
+                Arc::new(PciMmioTarget {
+                    pci: pci.clone(),
+                    base: PCI_MMIO_BASE,
+                    size: PCI_MMIO_SIZE,
+                }) as Arc<dyn MemTarget>,
+                PCI_MMIO_BASE,
+                MemAttrs::rw(),
+                None,
+            )
+            .unwrap();
+            pci_host = Some(pci);
+        }
+        if let Err(error) = install_root_boundary_views(
+            &root_views,
+            &mut bus,
+            Arc::clone(&plic),
+            &plic_desc.id,
+            dram_base,
+            dram_size as u64,
+        ) {
+            error!(target: "boot", "{error}");
+            std::process::exit(1);
+        }
+        if let Err(error) = arm_boot_boundaries(&mut boundaries) {
+            error!(target: "boot", "{error}");
+            std::process::exit(1);
+        }
+        let mut child_machines = match boot::power::prepare_boot_children(
+            &active_children,
+            &mut child_scopes,
+            &power,
+            manifest_dir,
+            !jit_disabled,
+            reboots > 0,
+        ) {
+            Ok(machines) => machines,
+            Err(error) => {
+                error!(target: "boot", "{error}");
+                std::process::exit(1);
+            }
+        };
+        if !boot.sequence.is_empty() {
+            let mut backend = boot::sequence::CliBootBackend {
+                children: &active_children,
+                machines: &mut child_machines,
+                scopes: &mut child_scopes,
+                power: &mut power,
+                boundaries: &mut boundaries,
+                logs: &mut child_logs,
+                console_out: &mut console_out,
+                all_output: &mut all_output,
+                manifest_dir,
+                jit: !jit_disabled,
+                root_released: false,
+            };
+            if let Err(error) = rhetsim_runtime::BootSequencer::run(&mut backend, &boot.sequence) {
+                error!(target: "boot", "boot sequence: {error}");
+                std::process::exit(1);
+            }
+            info!(
+                target: "boot",
+                "boot sequence: {} step(s) complete (root_released={})",
+                boot.sequence.len(),
+                backend.root_released
+            );
+        }
+        let bus = Arc::new(bus);
+        if let Some(npu) = &npu_unit {
+            if let Err(err) = realize_boot_unit(
+                &npu.unit,
+                Some(Arc::clone(&bus)),
+                Some((plic.clone() as Arc<dyn IrqSink>, npu.irq)),
+            ) {
+                error!(target: "boot", "failed to realize NPU: {err}");
+                std::process::exit(1);
+            }
+        }
+        if let Some(kpu) = &kpu_unit {
+            kpu.set_bus(Arc::clone(&bus));
+        }
+        if let Some(ai2d) = &ai2d_unit {
+            ai2d.set_bus(Arc::clone(&bus));
+        }
+        if let Some(vse) = &vse_unit {
+            vse.set_bus(Arc::clone(&bus));
+            if let Some(limit) = media_frame_limit {
+                vse.set_frame_limit(limit);
+            }
+        }
+        if let Some(isp) = &isp_unit {
+            isp.set_bus(Arc::clone(&bus));
+            if let Some(limit) = media_frame_limit {
+                isp.set_frame_limit(limit);
+            }
+        }
+
+        // The UART IRQ comes from the manifest (QEMU virt uses source 10; the
+        // K230 uses source 16). Per hart, PLIC context 2*hart is the M-mode
+        // output (MEIP) and 2*hart+1 is the S-mode output (SEIP).
+        if let Err(err) = boot_uart.realize_irq(plic.clone() as Arc<dyn IrqSink>, uart_irq) {
+            error!(target: "boot", "failed to realize UART0: {err}");
+            std::process::exit(1);
+        }
+
+        let mut cpus: Vec<rhetsim_cpu_riscv::RiscvCpu> = Vec::with_capacity(num_harts);
+        for (hart, desc) in cpu_descs.iter().enumerate() {
+            let hart_mem_base = cfg_u64(&desc.config, "mem_base", dram_base);
+            let cpu_type = match cfg_riscv_cpu_type(&desc.config) {
+                Ok(cpu_type) => cpu_type,
+                Err(err) => {
+                    error!(target: "boot", "{}", err);
+                    std::process::exit(1);
+                }
+            };
+            let mut cpu = rhetsim_cpu_riscv::RiscvCpu::with_bus_type(
+                &desc.id,
+                bus.clone(),
+                hart_mem_base,
+                cpu_type,
+            );
+            let time_clint = clint.clone();
+            cpu.set_time_source(Arc::new(move || time_clint.mtime()));
+            cpu.set_hartid(if local_core_view { 0 } else { hart as u64 });
+            cpu.set_initiator(hart as u32);
+            cpu.set_irq_line(
+                RiscvIrqLine::MTimer,
+                Arc::new(ClintLine::new(clint.clone(), hart, true)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MSoft,
+                Arc::new(ClintLine::new(clint.clone(), hart, false)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::MExt,
+                Arc::new(PlicContextLine::new(plic.clone(), hart * 2)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::SExt,
+                Arc::new(PlicContextLine::new(plic.clone(), hart * 2 + 1)),
+            );
+            // K230-style supervisor CLINT windows (sip/stimecmp). On other
+            // platforms the compare registers stay at their reset value and
+            // the lines never assert.
+            cpu.set_irq_line(
+                RiscvIrqLine::SSoft,
+                Arc::new(ClintLine::new_supervisor_soft(clint.clone(), hart)),
+            );
+            cpu.set_irq_line(
+                RiscvIrqLine::STimer,
+                Arc::new(ClintLine::new_supervisor_timer(clint.clone(), hart)),
+            );
+            cpus.push(cpu);
+        }
+
+        // Per-instruction trace must not run through cached JIT basic blocks.
+        if diag.trace_enabled(TraceCategory::Exec) || diag.trace_enabled(TraceCategory::Cpu) {
+            info!(target: "boot", "instruction trace enabled; JIT disabled");
+            for cpu in &mut cpus {
+                cpu.set_jit_enabled(false);
+            }
+        }
+        if parsed.flag("--no-jit") {
+            info!(target: "boot", "JIT disabled by --no-jit");
+            for cpu in &mut cpus {
+                cpu.set_jit_enabled(false);
+            }
+        }
+
+        let mut mttcg_mode = if mttcg_active {
+            mttcg.effective_mode(!jit_disabled)
+        } else {
+            mttcg::MttcgMode::Safe
+        };
+        if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast && !cfg!(target_arch = "x86_64") {
+            warn!(
+                target: "boot",
+                "MTTCG fast mode is only validated on x86-64; using safe mode"
+            );
+            mttcg_mode = mttcg::MttcgMode::Safe;
+        }
+
+        // Firmware, kernel and DTB are shared in DRAM; load them through hart 0.
+        let fw_result = load_image(&mut cpus[0], &fw_data, fw_addr, dram_base, "Firmware");
+        let _kernel_result =
+            load_image(&mut cpus[0], &kernel_data, kernel_addr, dram_base, "Kernel");
+        cpus[0].load_binary(&dtb_data, dtb_addr - dram_base);
+        info!(target: "loader", "  DTB       {:>8} bytes -> 0x{:08X} (raw)", dtb_data.len(), dtb_addr);
+        trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", dtb_addr), size = dtb_data.len(), "load dtb raw");
+
+        if let Some(data) = initrd_data.as_ref() {
+            cpus[0].load_binary(data, initrd_addr - dram_base);
+            info!(target: "loader", "  Initrd    {:>8} bytes -> 0x{:08X} (raw)", data.len(), initrd_addr);
+            trace!(target: trace_cat::LOADER, addr = format_args!("0x{:08X}", initrd_addr), size = data.len(), "load initrd raw");
+        }
+
+        let entry_pc = fw_result.entry.unwrap_or(fw_addr);
+
+        // Big-core firmware (K230 RT-Smart): loaded next to the little-core
+        // image and started on the harts the little-core DTB does not cover.
+        let big_entry = if let Some(data) = big_core_data.as_deref() {
+            let loaded = load_image(&mut cpus[0], data, big_core_addr, dram_base, "Big core");
+            loaded.entry.unwrap_or(big_core_addr)
+        } else {
+            0
+        };
+
+        // MTTCG safe mode routes every guest access through the locked bus, so
+        // the direct-DRAM fast path is disabled there. Fast mode uses a raw
+        // shared DRAM buffer plus the direct pointer.
+        if mttcg_active && mttcg_mode == mttcg::MttcgMode::Fast {
+            match dram_host.enable_mttcg_raw() {
+                Some(dm) => info!(
+                    target: "boot",
+                    "MTTCG fast mode: raw DRAM at 0x{:08X} ({} MiB)",
+                    dm.base(),
+                    dm.size() / (1024 * 1024)
+                ),
+                None => {
+                    warn!(
+                        target: "boot",
+                        "DRAM buffer is not 8-byte aligned; falling back to MTTCG safe mode"
+                    );
+                    mttcg_mode = mttcg::MttcgMode::Safe;
+                }
+            }
+        }
+        let use_direct_dram = !mttcg_active || mttcg_mode == mttcg::MttcgMode::Fast;
+        let direct_dram = if use_direct_dram {
+            Some(dram_host.host_info())
+        } else {
+            None
+        };
+        for (hart, cpu) in cpus.iter_mut().enumerate() {
+            if let Some((dram_ptr, dram_host_base, dram_sz)) = direct_dram {
+                cpu.set_dram_direct(dram_ptr, dram_host_base, dram_sz);
+            }
+            cpu.set_reg(10, if local_core_view { 0 } else { hart as u64 }); // a0 = hartid
+            if hart > 0 && big_core_data.is_some() {
+                // The big-core image carries its own FW_FDT; a1 is unused.
+                cpu.set_reg(11, 0);
+                cpu.set_pc(big_entry);
+            } else {
+                cpu.set_reg(11, dtb_addr); // a1 = DTB
+                cpu.set_pc(entry_pc);
+            }
+        }
+        info!(target: "boot", "  Entry PC  0x{:08X} ({} harts)", entry_pc, num_harts);
+        if big_core_data.is_some() {
+            info!(
+                target: "boot",
+                "  Big core  0x{:08X} (harts 1..{})",
+                big_entry, num_harts
+            );
+        }
+
+        if !interactive {
+            if reboots == 0 {
+                info!(target: "boot", "Booting... (max {} steps)", max_steps);
+            } else {
+                info!(target: "boot", "Rebooting... (max {} steps)", max_steps);
+            }
+        }
+
+        let mut boot_steps = 0u64;
+        let mut boot_idle_ticks = 0u64;
+
+        if mttcg_active {
+            let mut boot_output = Vec::new();
+            let poll_net = || {
+                for net in &net_mmios {
+                    net.poll_rx();
+                }
+                if let Some(pci) = &pci_host {
+                    if let Ok(mut host) = pci.lock() {
+                        host.poll_rx();
+                    }
+                }
+            };
+            let poll_io: Option<&dyn Fn()> = if net_mmios.is_empty() && pci_host.is_none() {
+                None
+            } else {
+                Some(&poll_net)
+            };
+            let device_poll = || {
+                advance_devices(clint.mtime());
+            };
+            let device_next = || next_device_tick();
+            let stats = match mttcg::run_mttcg_boot(
+                &mut cpus,
+                clint.clone(),
+                plic.clone(),
+                uart.clone(),
+                boot_stop.clone(),
+                max_steps,
+                interactive,
+                &mttcg,
+                mttcg_mode,
+                &mut console_out,
+                &mut boot_output,
+                poll_io,
+                Some(&device_poll),
+                Some(&device_next),
+                timeline_output.map(|output| Arc::clone(&output.handle)),
+            ) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    error!(target: "boot", "MTTCG failed: {err}");
+                    std::process::exit(1);
+                }
+            };
+            all_output.extend_from_slice(&boot_output);
+            boot_steps = stats.steps;
+            boot_idle_ticks = stats.idle_ticks;
+        } else {
+            let batch = 10_000u64;
+            let mut idle_rounds = 0u64;
+            let mut next_progress = 10_000_000u64;
+            let mut idle_batches = 0u32;
+            let output_base = all_output.len();
+            let mut last_uart_len = all_output.len();
+            let mut uart_input_sent = false;
+            let mut aux_input_sent = false;
+            let mut timed_uart_sent = vec![false; timed_uart_inputs.len()];
+            let mut timed_aux_sent = vec![false; timed_aux_inputs.len()];
+            let mut dump_done = false;
+            let mut media_kpu_baseline: Option<u64> = None;
+            let mut media_limit_steps: Option<u64> = None;
+            let mut aux_tail: Vec<u8> = Vec::new();
+            let mut ai_done_seen = false;
+            let mut child_input_sent = vec![false; child_uart_inputs.len()];
+            let mut child_marker_seen = vec![false; child_stop_markers.len()];
+            let mut child_tails: Vec<Vec<u8>> = vec![Vec::new(); child_machines.len()];
+            let child_tail_len = child_stop_markers
+                .iter()
+                .map(|(_, marker)| marker.len())
+                .max()
+                .unwrap_or(0)
+                .max(64);
+
+            while cpus.iter().any(|c| !c.is_halted())
+                && boot_steps < max_steps
+                && !boot_stop.load(Ordering::Relaxed)
+            {
+                boot::power::service_power_requests(
+                    &mut boundaries,
+                    &mut power,
+                    &active_children,
+                    &mut child_machines,
+                    &mut child_scopes,
+                    manifest_dir,
+                    !jit_disabled,
+                );
+                // Complete any modeled acceleration job whose deadline has
+                // arrived before the stop hook reads jobs().
+                if advance_devices(clint.mtime()) {
+                    for cpu in cpus.iter_mut() {
+                        if !cpu.is_halted() {
+                            let _ = cpu.wake_from_wfi();
+                        }
+                    }
+                }
+                // Media-chain stop hook: once the modelled frame sources have
+                // produced the requested number of frames, wait for the demo's
+                // inference to finish, then stop. The demo runs model.run() and
+                // only then calls kd_mpi_vicap_dump_release, so reaching the
+                // pinned kmodel's KPU job count is a deterministic completion
+                // signal; it stops the run before the demo's 1000 ms dump
+                // timeout. With an explicit job target the media chain defines
+                // the end of the run; without one, keep the legacy behaviour
+                // of also waiting for the Linux init marker.
+                if let Some(limit) = media_frame_limit {
+                    let media_frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
+                        + isp_unit.as_ref().map(|isp| isp.frames()).unwrap_or(0);
+                    let linux_ready = all_output
+                        .windows(K230_MEDIA_INIT_MARKER.len())
+                        .any(|window| window == K230_MEDIA_INIT_MARKER);
+                    if media_frames >= limit {
+                        let jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
+                        if media_kpu_baseline.is_none() {
+                            media_kpu_baseline = Some(jobs);
+                            media_limit_steps = Some(boot_steps);
+                        }
+                        let stopped = boot_stop.load(Ordering::Relaxed);
+                        let jobs_done = match media_job_target {
+                            Some(target) => jobs >= target,
+                            None => jobs > media_kpu_baseline.unwrap_or(0) && linux_ready,
+                        };
+                        if !stopped && jobs_done {
+                            media_chain_completed = media_job_target.is_some();
+                            info!(
+                                target: "boot",
+                                "k230-media: frame limit reached: frames={} kpu_jobs={}",
+                                media_frames, jobs
+                            );
+                            boot_stop.store(true, Ordering::Relaxed);
+                        }
+                        if !stopped {
+                            if let Some(seen) = media_limit_steps {
+                                if boot_steps.saturating_sub(seen) > 1_000_000_000 {
+                                    info!(
+                                        target: "boot",
+                                        "k230-media: frame limit reached without a KPU completion: frames={} kpu_jobs={}",
+                                        media_frames, jobs
+                                    );
+                                    boot_stop.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Scripted UART input becomes visible once virtual time passes
+                // the requested delay; the bytes stay queued in the UART RX FIFO
+                // until the guest reads them.
+                let now = clint.mtime();
+                if let Some(bytes) = uart_input.as_deref() {
+                    if !uart_input_sent && now >= uart_input_at {
+                        uart.push_input(bytes);
+                        uart_input_sent = true;
+                    }
+                }
+                if let Some(bytes) = aux_uart_input.as_deref() {
+                    if !aux_input_sent && now >= aux_input_at {
+                        if let Some(aux) = aux_uart.as_ref() {
+                            aux.push_input(bytes);
+                        }
+                        aux_input_sent = true;
+                    }
+                }
+                for (index, (at, bytes)) in timed_uart_inputs.iter().enumerate() {
+                    if !timed_uart_sent[index] && now >= *at {
+                        uart.push_input(bytes);
+                        timed_uart_sent[index] = true;
+                    }
+                }
+                if let Some(aux) = aux_uart.as_ref() {
+                    for (index, (at, bytes)) in timed_aux_inputs.iter().enumerate() {
+                        if !timed_aux_sent[index] && now >= *at {
+                            aux.push_input(bytes);
+                            timed_aux_sent[index] = true;
+                        }
+                    }
+                }
+                for (index, (child, at, bytes)) in child_uart_inputs.iter().enumerate() {
+                    if child_input_sent[index] || now < *at {
+                        continue;
+                    }
+                    let Some(machine) = child_machines
+                        .get_mut(*child)
+                        .and_then(|machine| machine.as_mut())
+                    else {
+                        // A powered-off child keeps the chunk pending until On.
+                        continue;
+                    };
+                    machine.uart.console.push_input(bytes);
+                    child_input_sent[index] = true;
+                }
+                if !dump_done {
+                    if let Some(at) = dump_at_ticks {
+                        if now >= at {
+                            if let Some(dram) = dump_dram.as_ref() {
+                                dump_guest_memory(dram.as_ref(), dump_base, &mem_dumps);
+                                dump_guest_memory_bin(dram.as_ref(), dump_base, &mem_bin_dumps);
+                            }
+                            dump_done = true;
+                        }
+                    }
+                }
+                // Parked harts must not execute the guest idle loop. When every
+                // non-halted hart is parked, advance virtual time to the next timer
+                // deadline (paced to real time interactively) or wait for input.
+                let root_idle = cpus
+                    .iter()
+                    .all(|c| c.is_halted() || c.is_waiting_for_interrupt());
+                let child_idle = child_machines.iter().all(|machine| match machine {
+                    None => true,
+                    Some(machine) => {
+                        !child_scope_runs(&child_scopes, machine.scope) || machine.is_idle()
+                    }
+                });
+                let all_idle = root_idle && child_idle;
+                let mut tick_time = true;
+                if all_idle {
+                    let mtime_before = clint.mtime();
+                    let mut idle_deadline = next_device_tick();
+                    for machine in child_machines.iter().flatten() {
+                        if !child_scope_runs(&child_scopes, machine.scope) {
+                            continue;
+                        }
+                        if let Some(delta) = machine.next_timer_delta() {
+                            let deadline = mtime_before.saturating_add(delta);
+                            idle_deadline = Some(
+                                idle_deadline.map_or(deadline, |current| current.min(deadline)),
+                            );
+                        }
+                    }
+                    // Do not jump past a pending child UART input in batch mode.
+                    for (index, (child, at, _)) in child_uart_inputs.iter().enumerate() {
+                        if child_input_sent[index] || *at <= mtime_before {
+                            continue;
+                        }
+                        if child_machines
+                            .get(*child)
+                            .is_none_or(|machine| machine.is_none())
+                        {
+                            continue;
+                        }
+                        idle_deadline = Some(idle_deadline.map_or(*at, |current| current.min(*at)));
+                    }
+                    let outcome = idle_wait(&clint, &mut cpus, interactive, idle_deadline);
+                    let mtime_after = clint.mtime();
+                    let idle_delta = mtime_after - mtime_before;
+                    for machine in child_machines.iter_mut().flatten() {
+                        machine.tick(idle_delta);
+                        machine.wake_idle_harts(idle_delta);
+                    }
+                    if advance_devices(mtime_after) {
+                        for cpu in cpus.iter_mut() {
+                            if !cpu.is_halted() {
+                                let _ = cpu.wake_from_wfi();
+                            }
+                        }
+                    }
+                    boot_idle_ticks += mtime_after - mtime_before;
+                    if mtime_after > mtime_before {
+                        report::timeline::record(
+                            timeline_output,
+                            timeline_base_ns.saturating_add(clint_ticks_to_ns(mtime_after)),
+                            rhetsim_core::time::ClockDomain::Sim,
+                            "boot.idle_advance",
+                            format!(
+                                "from_ns={} to_ns={} ticks={}",
+                                clint_ticks_to_ns(mtime_before),
+                                clint_ticks_to_ns(mtime_after),
+                                mtime_after - mtime_before
+                            ),
+                        );
+                    }
+                    match outcome {
+                        IdleOutcome::Woke => {
+                            // When idle_wait advanced time to the wake event, do not
+                            // tick again or a newly armed timer deadline could be
+                            // skipped into the past. A wake from an interrupt that
+                            // was already pending (mtime unchanged) must still let
+                            // virtual time advance: a parked hart that cannot take
+                            // the interrupt would otherwise freeze the clock.
+                            tick_time = mtime_after == mtime_before;
+                        }
+                        IdleOutcome::Continue => {
+                            idle_rounds += 1;
+                            if !interactive && idle_rounds > IDLE_BATCH_ROUNDS {
+                                warn!(target: "boot", "all harts idle with no reachable timer; stopping");
+                                break;
+                            }
+                            continue;
+                        }
+                        IdleOutcome::NoSource => {
+                            // WFI is architecturally allowed to be a NOP.
+                            for cpu in cpus.iter_mut() {
+                                cpu.resume_from_wfi();
+                            }
+                        }
+                    }
+                }
+
+                let mut step = batch;
+                if tick_time {
+                    if let Some(deadline) = next_device_tick() {
+                        let now = clint.mtime();
+                        step = step.min(deadline.saturating_sub(now).max(1));
+                    }
+                    clint.tick(step);
+                    if advance_devices(clint.mtime()) {
+                        for cpu in cpus.iter_mut() {
+                            if !cpu.is_halted() {
+                                let _ = cpu.wake_from_wfi();
+                            }
+                        }
+                    }
+                    for cpu in cpus.iter_mut() {
+                        if !cpu.is_halted() && cpu.is_waiting_for_interrupt() {
+                            // Time passes for a parked hart; its timer may now fire.
+                            cpu.advance_idle_time(step);
+                            cpu.wake_from_wfi();
+                        }
+                    }
+                    for machine in child_machines.iter_mut().flatten() {
+                        machine.tick(step);
+                        machine.wake_idle_harts(step);
+                    }
+                }
+
+                let mut iter_steps = 0u64;
+                for cpu in cpus.iter_mut() {
+                    if cpu.is_halted() || cpu.is_waiting_for_interrupt() {
+                        continue;
+                    }
+                    iter_steps += cpu.exec(step).unwrap();
+                }
+                for machine in child_machines.iter_mut().flatten() {
+                    if !child_scope_runs(&child_scopes, machine.scope) {
+                        continue;
+                    }
+                    match machine.exec(step) {
+                        Ok(retired) => iter_steps += retired,
+                        Err(error) => {
+                            error!(target: "boot", "{error}");
+                            std::process::exit(1);
+                        }
+                    }
+                    machine.log_halt_if_needed();
+                }
+                boot_steps += iter_steps;
+                idle_rounds = 0;
+
+                for net in &net_mmios {
+                    net.poll_rx();
+                }
+                if let Some(pci) = &pci_host {
+                    if let Ok(mut host) = pci.lock() {
+                        host.poll_rx();
+                    }
+                }
+
+                if !interactive {
+                    let out = uart.take_output();
+                    if !out.is_empty() {
+                        if let Some(writer) = console_out.as_mut() {
+                            writer.write_all(&out).unwrap_or_else(|e| {
+                                error!(target: "console", "Failed to write UART output: {e}");
+                                std::process::exit(1);
+                            });
+                            let _ = writer.flush();
+                        }
+                        all_output.extend_from_slice(&out);
+                    }
+                }
+                if let (Some(aux), Some(writer)) = (aux_uart.as_ref(), aux_console_out.as_mut()) {
+                    let out = aux.take_output();
+                    if !out.is_empty() {
+                        writer.write_all(&out).unwrap_or_else(|e| {
+                            error!(target: "console", "Failed to write aux UART output: {e}");
+                            std::process::exit(1);
+                        });
+                        let _ = writer.flush();
+                        aux_tail.extend_from_slice(&out);
+                        // Latch the marker before trimming: the harness may be
+                        // followed by more than the tail window within one
+                        // drained chunk.
+                        if aux_tail
+                            .windows(K230_AI_DONE_MARKER.len())
+                            .any(|window| window == K230_AI_DONE_MARKER)
+                        {
+                            ai_done_seen = true;
+                        }
+                        if aux_tail.len() > 64 {
+                            let excess = aux_tail.len() - 64;
+                            aux_tail.drain(..excess);
+                        }
+                    }
+                }
+                for (index, machine) in child_machines.iter_mut().enumerate() {
+                    let Some(machine) = machine.as_mut() else {
+                        continue;
+                    };
+                    let out = machine.drain_uart();
+                    if out.is_empty() {
+                        continue;
+                    }
+                    if let Some(Some(file)) = child_logs.get_mut(index) {
+                        file.write_all(&out).unwrap_or_else(|error| {
+                            error!(
+                                target: "console",
+                                "Failed to write child UART output: {error}"
+                            );
+                            std::process::exit(1);
+                        });
+                        let _ = file.flush();
+                    }
+                    if child_stop_markers.is_empty() {
+                        continue;
+                    }
+                    let tail = &mut child_tails[index];
+                    tail.extend_from_slice(&out);
+                    for (marker_index, (child, marker)) in child_stop_markers.iter().enumerate() {
+                        if *child != index || child_marker_seen[marker_index] {
+                            continue;
+                        }
+                        if tail_has_marker_line(tail, marker) {
+                            child_marker_seen[marker_index] = true;
+                            info!(
+                                target: "boot",
+                                "child '{}' marker '{}' reached",
+                                machine.path.as_str(),
+                                String::from_utf8_lossy(marker)
+                            );
+                        }
+                    }
+                    if tail.len() > child_tail_len {
+                        let excess = tail.len() - child_tail_len;
+                        tail.drain(..excess);
+                    }
+                }
+                if !child_stop_markers.is_empty()
+                    && !child_stop_completed
+                    && child_marker_seen.iter().all(|seen| *seen)
+                {
+                    child_stop_completed = true;
+                    info!(
+                        target: "boot",
+                        "child stop marker(s) reached; stopping (steps={boot_steps})"
+                    );
+                    boot_stop.store(true, Ordering::Relaxed);
+                }
+                if k230_ai_stop_at_done && !boot_stop.load(Ordering::Relaxed) {
+                    let ai_done = ai_done_seen;
+                    let linux_ready = all_output
+                        .windows(K230_MEDIA_INIT_MARKER.len())
+                        .any(|window| window == K230_MEDIA_INIT_MARKER);
+                    let devices_idle = timing.next_event_ns().is_none();
+                    if ai_done && linux_ready && devices_idle {
+                        info!(
+                            target: "boot",
+                            "k230-ai: done marker reached; stopping (steps={})",
+                            boot_steps
+                        );
+                        boot_stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                if !interactive
+                    && child_stop_markers.is_empty()
+                    && !parsed.flag("--no-init-early-stop")
+                    && all_output[output_base..]
+                        .windows(INIT_OK_MARKER.len())
+                        .any(|w| w == INIT_OK_MARKER)
+                {
+                    info!(target: "boot", "initramfs /init reached; stopping early");
+                    break;
+                }
+
+                if !interactive {
+                    if boot_steps >= next_progress {
+                        let cpu0 = &mut cpus[0];
+                        cpu0.sync_interrupts();
+                        debug!(target: "boot", steps = boot_steps, harts = num_harts,
+                    pc = format_args!("0x{:X}", cpu0.pc()),
+                    mode = cpu0.priv_mode(), uart_bytes = all_output.len(),
+                    mip = format_args!("0x{:X}", cpu0.csr().mip),
+                    mie = format_args!("0x{:X}", cpu0.csr().mie),
+                    mideleg = format_args!("0x{:X}", cpu0.csr().mideleg),
+                    mcause = format_args!("0x{:X}", cpu0.csr().mcause),
+                    mtime = clint.mtime(),
+                    time = cpu0.time(),
+                    sstc = cpu0.csr().sstc_active,
+                    stimecmp = format_args!("0x{:X}", cpu0.csr().stimecmp),
+                    timer_pending = clint.timer_pending(0),
+                    "progress");
+                        for (hart, cpu) in cpus.iter().enumerate().skip(1) {
+                            debug!(target: "boot", hart,
+                            pc = format_args!("0x{:X}", cpu.pc()),
+                            mode = cpu.priv_mode(),
+                            mip = format_args!("0x{:X}", cpu.csr().mip),
+                            "hart state");
+                        }
+                        next_progress += 10_000_000;
+                    }
+
+                    // Only treat an M-mode hart as idle when it is actually
+                    // parked in WFI. OpenSBI can spend a long time scanning a
+                    // large FDT in M-mode without producing console output.
+                    if num_harts == 1
+                        && all_output.len() > 1000
+                        && cpus[0].priv_mode() == csr::PRV_M
+                        && cpus[0].is_waiting_for_interrupt()
+                        && all_output.len() == last_uart_len
+                    {
+                        idle_batches += 1;
+                        if idle_batches > 100 {
+                            warn!(target: "boot", "CPU idle in M-mode for 100 idle polls, stopping.");
+                            break;
+                        }
+                    } else {
+                        idle_batches = 0;
+                    }
+                    last_uart_len = all_output.len();
+                }
+            }
+        }
+
+        if vse_unit.is_some() || isp_unit.is_some() {
+            let jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
+            let frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
+                + isp_unit.as_ref().map(|isp| isp.frames()).unwrap_or(0);
+            let first_sum = if let Some(isp) = isp_unit.as_ref() {
+                isp.first_checksum()
+            } else {
+                vse_unit
+                    .as_ref()
+                    .map(|vse| vse.first_checksum())
+                    .unwrap_or(0)
+            };
+            info!(
+                target: "boot",
+                "k230-media: summary frames={} kpu_jobs={} first_sum=0x{:08x}",
+                frames, jobs, first_sum
+            );
+        }
+        if let Some(kpu) = kpu_unit.as_ref() {
+            info!(
+                target: "boot",
+                "k230-kpu: model={} jobs={} failed_jobs={} kpu_steps={} last_duration_ns={}",
+                kpu.model_name(),
+                kpu.jobs(),
+                kpu.failed_jobs(),
+                kpu.kpu_steps(),
+                kpu.snapshot()
+                    .map(|snapshot| snapshot.last_duration_ns)
+                    .unwrap_or(0)
+            );
+        }
+        if let Some(report_dir) = k230_perf_report.as_deref() {
+            match kpu_unit.as_ref().and_then(|kpu| kpu.snapshot()) {
+                Some(snapshot) => {
+                    let analysis = rhetsim_perf_kpu::Analysis {
+                        work: snapshot.work,
+                        functional_steps: 0,
+                        replay_steps: snapshot.replay_steps,
+                        jobs: snapshot.jobs as usize,
+                    };
+                    let inputs = rhetsim_perf_kpu::report::Inputs {
+                        label: &k230_perf_label,
+                        config: &kpu_config,
+                        analysis: &analysis,
+                        source: rhetsim_perf_kpu::report::ReportSource::Performance,
+                        failed_jobs: snapshot.failed_jobs,
+                    };
+                    if let Err(error) =
+                        rhetsim_perf_kpu::report::write_report(Path::new(report_dir), &inputs)
+                    {
+                        error!(
+                            target: "boot",
+                            "failed to write the K230 perf report: {error}"
+                        );
+                    }
+                }
+                None => error!(
+                    target: "boot",
+                    "--k230-perf-report requires the performance KPU model"
+                ),
+            }
+        }
+        if let Some(ai2d) = ai2d_unit.as_ref() {
+            let work = ai2d.work();
+            info!(
+                target: "boot",
+                "k230-ai2d: model={} jobs={} failed_jobs={} output_pixels={} pad_pixels={} taps={} src_bytes={} dst_bytes={} dma_reads={} dma_writes={} last_duration_ns={}",
+                ai2d.model_name(),
+                ai2d.jobs(),
+                ai2d.failed_jobs(),
+                work.output_pixels,
+                work.pad_pixels,
+                work.taps,
+                work.src_bytes,
+                work.dst_bytes,
+                work.dma_reads,
+                work.dma_writes,
+                ai2d.last_duration_ns()
+            );
+        }
+        if let Some(report_dir) = k230_ai2d_perf_report.as_deref() {
+            match ai2d_unit.as_ref().and_then(|ai2d| ai2d.snapshot()) {
+                Some(snapshot) => {
+                    let inputs = rhetsim_perf_ai2d::report::Inputs {
+                        label: &k230_ai2d_perf_label,
+                        config: &ai2d_config,
+                        snapshot: &snapshot,
+                    };
+                    if let Err(error) =
+                        rhetsim_perf_ai2d::report::write_report(Path::new(report_dir), &inputs)
+                    {
+                        error!(
+                            target: "boot",
+                            "failed to write the K230 AI2D perf report: {error}"
+                        );
+                    }
+                }
+                None => error!(
+                    target: "boot",
+                    "--k230-ai2d-perf-report requires the performance AI2D model"
+                ),
+            }
+        }
+        if let Some(report_dir) = k230_pipeline_perf_report.as_deref() {
+            match (
+                kpu_unit.as_ref().and_then(|kpu| kpu.snapshot()),
+                ai2d_unit.as_ref().and_then(|ai2d| ai2d.snapshot()),
+            ) {
+                (Some(kpu), Some(ai2d)) => {
+                    let inputs = report::pipeline::Inputs {
+                        label: &k230_pipeline_perf_label,
+                        frames: k230_pipeline_frames,
+                        kpu_config: &kpu_config,
+                        ai2d_config: &ai2d_config,
+                        kpu: &kpu,
+                        ai2d: &ai2d,
+                    };
+                    match report::pipeline::write_report(Path::new(report_dir), &inputs) {
+                        Ok(summary) => info!(
+                            target: "boot",
+                            "k230-pipeline: model=performance frames={} ai2d_jobs={} kpu_jobs={} balanced_ns={} accurate_ns={} balanced_fps_milli={} accurate_fps_milli={} balanced_overlapped_ns={} accurate_overlapped_ns={}",
+                            summary.frames,
+                            summary.ai2d_jobs,
+                            summary.kpu_jobs,
+                            summary.balanced_ns,
+                            summary.accurate_ns,
+                            summary.balanced_fps_milli,
+                            summary.accurate_fps_milli,
+                            summary.balanced_overlapped_ns,
+                            summary.accurate_overlapped_ns
+                        ),
+                        Err(error) => error!(
+                            target: "boot",
+                            "failed to write the K230 pipeline perf report: {error}"
+                        ),
+                    }
+                }
+                (kpu, ai2d) => error!(
+                    target: "boot",
+                    "--k230-pipeline-perf-report requires both performance devices (kpu={}, ai2d={})",
+                    if kpu.is_some() { "performance" } else { "functional/missing" },
+                    if ai2d.is_some() { "performance" } else { "functional/missing" }
+                ),
+            }
+        }
+        steps_total += boot_steps;
+        idle_ticks_total += boot_idle_ticks;
+
+        let request = finisher.take_request();
+        last_pc = cpus[0].pc();
+        last_mode = cpus[0].priv_mode();
+        last_halted = cpus.iter().all(|c| c.is_halted());
+
+        match request {
+            Some(ResetRequest::PowerOff) => {
+                info!(target: "boot", "guest poweroff requested");
+                poweroff = true;
+                exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                report::timeline::record(
+                    timeline_output,
+                    exit_time_ns,
+                    rhetsim_core::time::ClockDomain::Sim,
+                    "boot.poweroff",
+                    format!("steps={boot_steps}"),
+                );
+                break;
+            }
+            Some(ResetRequest::Failure) => {
+                error!(target: "boot", "guest reported failure via the SiFive test finisher");
+                guest_failure = true;
+                exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                report::timeline::record(
+                    timeline_output,
+                    exit_time_ns,
+                    rhetsim_core::time::ClockDomain::Sim,
+                    "boot.failure",
+                    format!("steps={boot_steps}"),
+                );
+                break;
+            }
+            Some(ResetRequest::Reset) => {
+                if reboots >= max_reboots {
+                    warn!(target: "boot", "guest reset requested but --max-reboots ({max_reboots}) is exhausted");
+                    reset_exhausted = true;
+                    exit_time_ns =
+                        timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                    report::timeline::record(
+                        timeline_output,
+                        exit_time_ns,
+                        rhetsim_core::time::ClockDomain::Sim,
+                        "boot.reset_exhausted",
+                        format!("reboots={reboots} max_reboots={max_reboots}"),
+                    );
+                    break;
+                }
+                reboots += 1;
+                info!(target: "boot", "guest reset: rebooting ({reboots}/{max_reboots})");
+                report::timeline::record(
+                    timeline_output,
+                    timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime())),
+                    rhetsim_core::time::ClockDomain::Sim,
+                    "boot.reboot",
+                    format!("reboot={reboots}/{max_reboots}"),
+                );
+                timeline_base_ns =
+                    timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                continue;
+            }
+            None => {
+                exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
+                break;
+            }
+        }
+    }
+
+    if dump_at_ticks.is_none() {
+        if let Some(dram) = dump_dram.as_ref() {
+            dump_guest_memory(dram.as_ref(), dump_base, &mem_dumps);
+        }
+    }
+    if let Some(dram) = dump_dram.as_ref() {
+        dump_guest_memory_bin(dram.as_ref(), dump_base, &mem_bin_dumps);
+    }
+
+    report::timeline::record(
+        timeline_output,
+        exit_time_ns,
+        rhetsim_core::time::ClockDomain::Sim,
+        "boot.exit",
+        format!(
+            "steps={steps_total} idle_ticks={idle_ticks_total} poweroff={poweroff} \
+             failure={guest_failure} reset_exhausted={reset_exhausted}"
+        ),
+    );
+    if let Some(output) = timeline_output {
+        report::timeline::finish(output);
+    }
+
+    drop(_raw_guard);
+    drop(stdin_thread);
+
+    if interactive {
+        info!(target: "boot", "Exited ({} steps, {} harts, {} idle ticks)", steps_total, num_harts, idle_ticks_total);
+        if guest_failure {
+            std::process::exit(1);
+        }
+    } else {
+        if let Some(mut writer) = console_out.take() {
+            let _ = writer.flush();
+        }
+        if let Some(path) = uart_log_path.as_deref() {
+            info!(target: "console", "UART output written to {} ({} bytes)", path, all_output.len());
+        }
+
+        info!(target: "boot", steps = steps_total, harts = num_harts,
+            idle_ticks = idle_ticks_total,
+            halted = last_halted,
+            pc = format_args!("0x{:X}", last_pc), mode = last_mode,
+            "simulation finished");
+
+        if guest_failure {
+            std::process::exit(1);
+        }
+        if !child_stop_markers.is_empty() {
+            if child_stop_completed {
+                info!(target: "boot", "Boot SUCCESS: child stop marker(s) reached");
+                return;
+            }
+            warn!(
+                target: "boot",
+                "Boot INCOMPLETE: child stop markers were not reached ({} bytes output in {} steps)",
+                all_output.len(),
+                steps_total
+            );
+            std::process::exit(1);
+        }
+        if poweroff {
+            info!(target: "boot", "Boot SUCCESS: guest powered off");
+            return;
+        }
+        if reset_exhausted {
+            return;
+        }
+
+        let output_str = String::from_utf8_lossy(&all_output);
+        // The kernel prints "Run <init> as init process" once it execs the
+        // configured init; a distribution boot with init=/bin/bash is as much
+        // a success as the platform initramfs' /init. A media-target run stops
+        // at the pinned capture-loop workload instead, before init.
+        if output_str.contains("as init process") {
+            info!(target: "boot", "Boot SUCCESS: Linux started its init process");
+        } else if media_chain_completed {
+            info!(
+                target: "boot",
+                "Boot SUCCESS: media chain completed before the Linux init process"
+            );
+        } else {
+            warn!(target: "boot", "Boot INCOMPLETE: Linux never started an init process ({} bytes output in {} steps)",
+                all_output.len(), steps_total);
+            std::process::exit(1);
+        }
+    }
+}

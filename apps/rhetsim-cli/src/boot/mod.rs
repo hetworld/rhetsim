@@ -3,4 +3,5 @@
 pub(crate) mod child;
 pub(crate) mod plan;
 pub(crate) mod power;
+pub(crate) mod root;
 pub(crate) mod sequence;
