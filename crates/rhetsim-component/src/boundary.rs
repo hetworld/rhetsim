@@ -12,6 +12,7 @@ use crate::registry::DomainPath;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::security::MemSecurity;
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -212,7 +213,7 @@ impl BoundarySideId {
 
 /// Boundary capability bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BoundaryCapabilities(u8);
+pub struct BoundaryCapabilities(u16);
 
 impl BoundaryCapabilities {
     /// Address windows into the boundary shared state.
@@ -223,10 +224,24 @@ impl BoundaryCapabilities {
     pub const SHARED_STATE: Self = Self(1 << 2);
     /// Explicit cross-scope ordering mode.
     pub const SYNC: Self = Self(1 << 3);
-    /// DMA requester/translation port (reserved, F1.5 does not implement it).
+    /// DMA requester/translation port.
     pub const DMA_PORT: Self = Self(1 << 4);
     /// Power-control requests (submitted to the platform PowerManager).
     pub const POWER_CONTROL: Self = Self(1 << 5);
+    /// Function-level reset (PCIe FLR) routed through the boundary.
+    pub const FUNCTION_RESET: Self = Self(1 << 6);
+    /// Fabric/NoC address window.
+    pub const FABRIC_WINDOW: Self = Self(1 << 7);
+    /// Fabric/NoC QoS declaration.
+    pub const QOS: Self = Self(1 << 8);
+    /// IOVA translation domain (SMMU/MPU test double).
+    pub const TRANSLATION: Self = Self(1 << 9);
+    /// IRQ/MSI remap domain (ITS test double).
+    pub const IRQ_REMAP: Self = Self(1 << 10);
+    /// Secure/non-secure boundary.
+    pub const SECURITY: Self = Self(1 << 11);
+    /// The data path is owned by an adapter/device behind the boundary.
+    pub const DECLARATIVE_PATH: Self = Self(1 << 12);
 
     /// Test whether all bits in `other` are present.
     pub fn contains(self, other: Self) -> bool {
@@ -235,13 +250,20 @@ impl BoundaryCapabilities {
 
     /// Stable capability names, in a fixed order.
     pub fn names(self) -> Vec<&'static str> {
-        const NAMES: [(BoundaryCapabilities, &str); 6] = [
+        const NAMES: [(BoundaryCapabilities, &str); 13] = [
             (BoundaryCapabilities::ADDRESS_WINDOW, "address_window"),
             (BoundaryCapabilities::IRQ_ROUTE, "irq_route"),
             (BoundaryCapabilities::SHARED_STATE, "shared_state"),
             (BoundaryCapabilities::SYNC, "sync"),
             (BoundaryCapabilities::DMA_PORT, "dma_port"),
             (BoundaryCapabilities::POWER_CONTROL, "power_control"),
+            (BoundaryCapabilities::FUNCTION_RESET, "function_reset"),
+            (BoundaryCapabilities::FABRIC_WINDOW, "fabric_window"),
+            (BoundaryCapabilities::QOS, "qos"),
+            (BoundaryCapabilities::TRANSLATION, "translation"),
+            (BoundaryCapabilities::IRQ_REMAP, "irq_remap"),
+            (BoundaryCapabilities::SECURITY, "security"),
+            (BoundaryCapabilities::DECLARATIVE_PATH, "declarative_path"),
         ];
         NAMES
             .iter()
@@ -259,6 +281,12 @@ impl std::ops::BitOr for BoundaryCapabilities {
     }
 }
 
+impl std::ops::BitOrAssign for BoundaryCapabilities {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Boundary implementation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -269,6 +297,14 @@ pub enum BoundaryKind {
     /// device domain (F1.12, adapter-first: config/BAR/MSI/DMA data paths
     /// stay in the existing PCI host model).
     PcieFunction,
+    /// One port of a multi-port Fabric/NoC (the Fabric itself is a domain).
+    FabricPort,
+    /// IOVA translation domain (SMMU/MPU test double).
+    TranslationDomain,
+    /// IRQ/MSI remap domain (ITS/vGIC test double).
+    IrqDomain,
+    /// Secure/non-secure boundary.
+    SecurityDomain,
 }
 
 impl BoundaryKind {
@@ -277,6 +313,10 @@ impl BoundaryKind {
         match self {
             Self::Channel => "channel",
             Self::PcieFunction => "pcie_function",
+            Self::FabricPort => "fabric_port",
+            Self::TranslationDomain => "translation_domain",
+            Self::IrqDomain => "irq_domain",
+            Self::SecurityDomain => "security_domain",
         }
     }
 
@@ -291,12 +331,17 @@ impl BoundaryKind {
                     | BoundaryCapabilities::POWER_CONTROL
             }
             Self::PcieFunction => {
-                BoundaryCapabilities::ADDRESS_WINDOW
-                    | BoundaryCapabilities::IRQ_ROUTE
-                    | BoundaryCapabilities::DMA_PORT
+                BoundaryCapabilities::FUNCTION_RESET
                     | BoundaryCapabilities::SYNC
                     | BoundaryCapabilities::POWER_CONTROL
+                    | BoundaryCapabilities::DECLARATIVE_PATH
             }
+            Self::FabricPort => BoundaryCapabilities::FABRIC_WINDOW | BoundaryCapabilities::SYNC,
+            Self::TranslationDomain => {
+                BoundaryCapabilities::TRANSLATION | BoundaryCapabilities::SYNC
+            }
+            Self::IrqDomain => BoundaryCapabilities::IRQ_REMAP | BoundaryCapabilities::SYNC,
+            Self::SecurityDomain => BoundaryCapabilities::SECURITY | BoundaryCapabilities::SYNC,
         }
     }
 }
@@ -342,6 +387,16 @@ pub struct BoundarySide {
     pub irq_sink: Option<UnitId>,
 }
 
+/// Read-only observation of a boundary, used by boot sequencing and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryProbe {
+    /// Read one Channel shared data register from the boundary-owned state.
+    DataRegister {
+        /// Register index (0..CHANNEL_DATA_REGS).
+        index: u8,
+    },
+}
+
 /// A platform-owned cross-domain interaction surface.
 pub trait Boundary: Send {
     /// Boundary id.
@@ -379,6 +434,21 @@ pub trait Boundary: Send {
         _state: DomainPowerState,
     ) -> OmniResult<()> {
         Err(OmniError::NotSupported("boundary power state"))
+    }
+
+    /// Read a boundary-owned observation without consuming protocol state.
+    fn probe(&self, _side: BoundarySideId, _probe: &BoundaryProbe) -> OmniResult<u64> {
+        Err(OmniError::NotSupported("boundary probe"))
+    }
+
+    /// Function-level reset (PCIe FLR), not a domain or device reset.
+    fn reset_function(&mut self, _side: BoundarySideId) -> OmniResult<()> {
+        Err(OmniError::NotSupported("boundary function reset"))
+    }
+
+    /// Security world presented on a side.
+    fn security_world(&self, _side: BoundarySideId) -> OmniResult<MemSecurity> {
+        Err(OmniError::NotSupported("boundary security world"))
     }
 }
 
@@ -794,6 +864,25 @@ impl Boundary for ChannelBoundary {
     fn set_power_state(&mut self, side: BoundarySideId, state: DomainPowerState) -> OmniResult<()> {
         lock_shared(&self.shared)?.power_state[side.index()] = state;
         Ok(())
+    }
+
+    fn probe(&self, _side: BoundarySideId, probe: &BoundaryProbe) -> OmniResult<u64> {
+        match probe {
+            BoundaryProbe::DataRegister { index } => {
+                let shared = lock_shared(&self.shared)?;
+                shared
+                    .data
+                    .get(usize::from(*index))
+                    .copied()
+                    .map(u64::from)
+                    .ok_or_else(|| {
+                        OmniError::InvalidConfig(format!(
+                            "boundary '{}': data register {} is out of range",
+                            self.id, index
+                        ))
+                    })
+            }
+        }
     }
 }
 
@@ -1350,11 +1439,13 @@ mod tests {
         assert_eq!(boundary.kind(), BoundaryKind::PcieFunction);
         assert_eq!(boundary.kind().name(), "pcie_function");
         let caps = boundary.capabilities();
-        assert!(caps.contains(BoundaryCapabilities::ADDRESS_WINDOW));
-        assert!(caps.contains(BoundaryCapabilities::IRQ_ROUTE));
-        assert!(caps.contains(BoundaryCapabilities::DMA_PORT));
+        assert!(caps.contains(BoundaryCapabilities::FUNCTION_RESET));
+        assert!(caps.contains(BoundaryCapabilities::DECLARATIVE_PATH));
         assert!(caps.contains(BoundaryCapabilities::SYNC));
         assert!(caps.contains(BoundaryCapabilities::POWER_CONTROL));
+        assert!(!caps.contains(BoundaryCapabilities::ADDRESS_WINDOW));
+        assert!(!caps.contains(BoundaryCapabilities::IRQ_ROUTE));
+        assert!(!caps.contains(BoundaryCapabilities::DMA_PORT));
         assert!(!caps.contains(BoundaryCapabilities::SHARED_STATE));
 
         assert_eq!(boundary.state(), BoundaryState::Created);

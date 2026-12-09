@@ -9,6 +9,7 @@
 extern crate self as rhetsim_component;
 
 pub mod boundary;
+pub mod boundary_ext;
 pub mod catalog;
 pub mod class;
 pub mod clock;
@@ -29,9 +30,14 @@ pub use rhetsim_core::metrics::{MetricDesc, MetricKind, MetricSample, MetricUnit
 pub use boundary::{
     encode_power_status, Boundary, BoundaryCapabilities, BoundaryId, BoundaryKind,
     BoundaryPowerCompletion, BoundaryPowerPhase, BoundaryPowerRequest, BoundaryPowerResult,
-    BoundarySide, BoundarySideId, BoundaryState, ChannelBoundary, ChannelBuild,
+    BoundaryProbe, BoundarySide, BoundarySideId, BoundaryState, ChannelBoundary, ChannelBuild,
     DeclarativeBoundary, CHANNEL_REG_POWER_ACK, CHANNEL_REG_POWER_REQ, CHANNEL_REG_POWER_STATE,
     CHANNEL_REG_POWER_STATUS, CHANNEL_WINDOW_MIN, CHANNEL_WINDOW_SIZE,
+};
+pub use boundary_ext::{
+    FabricPortBoundary, FabricRoute, FunctionResetSink, IrqDomainBoundary, IrqDomainState,
+    IrqRoute, PcieFunctionBoundary, PcieFunctionRouting, RemapMsiSender, SecurityBoundary,
+    TranslationDomainBoundary, TranslationState,
 };
 pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};
 pub use class::{
