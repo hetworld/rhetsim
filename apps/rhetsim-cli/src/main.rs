@@ -1,9 +1,7 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
 mod args;
-mod boot_power;
-mod boot_sequence;
-mod child_boot;
+mod boot;
 mod dc1_adapter;
 mod em1_adapter;
 mod logging;
@@ -11,9 +9,8 @@ mod mttcg;
 mod options_generated {
     include!(concat!(env!("OUT_DIR"), "/options_generated.rs"));
 }
-mod pipeline_report;
 mod quick;
-mod timeline;
+mod report;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -714,7 +711,7 @@ fn main() {
         }
     }
 
-    let timeline_output = timeline::from_args(&parsed);
+    let timeline_output = report::timeline::from_args(&parsed);
 
     // The EM-1 adapter folds the K230 soc/little/big description into the
     // single dual-core machine `boot_riscv_linux` boots. Preflight listings
@@ -904,7 +901,7 @@ fn main() {
                 report_checker(built.checker.as_ref());
                 error!(target: "sched", "Simulation error: {e}");
                 if let Some(output) = &timeline_output {
-                    timeline::finish(output);
+                    report::timeline::finish(output);
                 }
                 std::process::exit(1);
             }
@@ -935,7 +932,7 @@ fn main() {
             target: "sched",
             "guest reset: rebooting ({reboots}/{max_reboots})"
         );
-        timeline::record(
+        report::timeline::record(
             timeline_output.as_ref(),
             scheduler.now_ns(),
             rhetsim_core::time::ClockDomain::Sim,
@@ -946,7 +943,7 @@ fn main() {
     }
 
     if let Some(output) = &timeline_output {
-        timeline::finish(output);
+        report::timeline::finish(output);
     }
 }
 
@@ -1955,7 +1952,7 @@ pub(crate) struct ActiveChildSpec<'a> {
     pub(crate) view: DomainView<'a>,
     pub(crate) boot: rhetsim_manifest::BootDesc,
     pub(crate) scope: ScopeId,
-    pub(crate) assets: child_boot::ChildBootAssets,
+    pub(crate) assets: boot::child::ChildBootAssets,
     pub(crate) views: Vec<BootBoundaryViewHandle>,
 }
 
@@ -2210,7 +2207,7 @@ pub(crate) fn boot_riscv_linux(
     max_steps: u64,
     interactive: bool,
     diag: &logging::Options,
-    timeline_output: Option<&timeline::TimelineOutput>,
+    timeline_output: Option<&report::timeline::TimelineOutput>,
     em1: Option<&em1_adapter::Em1Binding>,
 ) {
     let root_views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
@@ -2379,7 +2376,7 @@ pub(crate) fn boot_riscv_linux(
             );
             std::process::exit(1);
         };
-        let assets = match child_boot::resolve_child_boot_assets(&child_view, boot_plan) {
+        let assets = match boot::child::resolve_child_boot_assets(&child_view, boot_plan) {
             Ok(assets) => assets,
             Err(error) => {
                 error!(
@@ -3014,7 +3011,7 @@ pub(crate) fn boot_riscv_linux(
     // timeline so the unified clock stays monotonic across reboots.
     let mut timeline_base_ns = 0u64;
 
-    timeline::record(
+    report::timeline::record(
         timeline_output,
         0,
         rhetsim_core::time::ClockDomain::Sim,
@@ -3045,7 +3042,7 @@ pub(crate) fn boot_riscv_linux(
             error!(target: "boot", "{error}");
             std::process::exit(1);
         }
-        boot_power::publish_power_states(&mut boundaries, &power);
+        boot::power::publish_power_states(&mut boundaries, &power);
         let boot_stop = Arc::new(AtomicBool::new(false));
         if interactive {
             if let Ok(mut slot) = stop_slot.lock() {
@@ -3751,7 +3748,7 @@ pub(crate) fn boot_riscv_linux(
             error!(target: "boot", "{error}");
             std::process::exit(1);
         }
-        let mut child_machines = match boot_power::prepare_boot_children(
+        let mut child_machines = match boot::power::prepare_boot_children(
             &active_children,
             &mut child_scopes,
             &power,
@@ -3766,7 +3763,7 @@ pub(crate) fn boot_riscv_linux(
             }
         };
         if !boot.sequence.is_empty() {
-            let mut backend = boot_sequence::CliBootBackend {
+            let mut backend = boot::sequence::CliBootBackend {
                 children: &active_children,
                 machines: &mut child_machines,
                 scopes: &mut child_scopes,
@@ -4067,7 +4064,7 @@ pub(crate) fn boot_riscv_linux(
                 && boot_steps < max_steps
                 && !boot_stop.load(Ordering::Relaxed)
             {
-                boot_power::service_power_requests(
+                boot::power::service_power_requests(
                     &mut boundaries,
                     &mut power,
                     &active_children,
@@ -4249,7 +4246,7 @@ pub(crate) fn boot_riscv_linux(
                     }
                     boot_idle_ticks += mtime_after - mtime_before;
                     if mtime_after > mtime_before {
-                        timeline::record(
+                        report::timeline::record(
                             timeline_output,
                             timeline_base_ns.saturating_add(clint_ticks_to_ns(mtime_after)),
                             rhetsim_core::time::ClockDomain::Sim,
@@ -4622,7 +4619,7 @@ pub(crate) fn boot_riscv_linux(
                 ai2d_unit.as_ref().and_then(|ai2d| ai2d.snapshot()),
             ) {
                 (Some(kpu), Some(ai2d)) => {
-                    let inputs = pipeline_report::Inputs {
+                    let inputs = report::pipeline::Inputs {
                         label: &k230_pipeline_perf_label,
                         frames: k230_pipeline_frames,
                         kpu_config: &kpu_config,
@@ -4630,7 +4627,7 @@ pub(crate) fn boot_riscv_linux(
                         kpu: &kpu,
                         ai2d: &ai2d,
                     };
-                    match pipeline_report::write_report(Path::new(report_dir), &inputs) {
+                    match report::pipeline::write_report(Path::new(report_dir), &inputs) {
                         Ok(summary) => info!(
                             target: "boot",
                             "k230-pipeline: model=performance frames={} ai2d_jobs={} kpu_jobs={} balanced_ns={} accurate_ns={} balanced_fps_milli={} accurate_fps_milli={} balanced_overlapped_ns={} accurate_overlapped_ns={}",
@@ -4671,7 +4668,7 @@ pub(crate) fn boot_riscv_linux(
                 info!(target: "boot", "guest poweroff requested");
                 poweroff = true;
                 exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
-                timeline::record(
+                report::timeline::record(
                     timeline_output,
                     exit_time_ns,
                     rhetsim_core::time::ClockDomain::Sim,
@@ -4684,7 +4681,7 @@ pub(crate) fn boot_riscv_linux(
                 error!(target: "boot", "guest reported failure via the SiFive test finisher");
                 guest_failure = true;
                 exit_time_ns = timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
-                timeline::record(
+                report::timeline::record(
                     timeline_output,
                     exit_time_ns,
                     rhetsim_core::time::ClockDomain::Sim,
@@ -4699,7 +4696,7 @@ pub(crate) fn boot_riscv_linux(
                     reset_exhausted = true;
                     exit_time_ns =
                         timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime()));
-                    timeline::record(
+                    report::timeline::record(
                         timeline_output,
                         exit_time_ns,
                         rhetsim_core::time::ClockDomain::Sim,
@@ -4710,7 +4707,7 @@ pub(crate) fn boot_riscv_linux(
                 }
                 reboots += 1;
                 info!(target: "boot", "guest reset: rebooting ({reboots}/{max_reboots})");
-                timeline::record(
+                report::timeline::record(
                     timeline_output,
                     timeline_base_ns.saturating_add(clint_ticks_to_ns(clint.mtime())),
                     rhetsim_core::time::ClockDomain::Sim,
@@ -4737,7 +4734,7 @@ pub(crate) fn boot_riscv_linux(
         dump_guest_memory_bin(dram.as_ref(), dump_base, &mem_bin_dumps);
     }
 
-    timeline::record(
+    report::timeline::record(
         timeline_output,
         exit_time_ns,
         rhetsim_core::time::ClockDomain::Sim,
@@ -4748,7 +4745,7 @@ pub(crate) fn boot_riscv_linux(
         ),
     );
     if let Some(output) = timeline_output {
-        timeline::finish(output);
+        report::timeline::finish(output);
     }
 
     drop(_raw_guard);
@@ -6896,16 +6893,20 @@ kind = "rhetsim-cpu-riscv"
             rhetsim_component::ScopeOrigin::Domain(rhetsim_component::DomainPath::new("dpu0")),
         );
         assert!(!child_scope_runs(std::slice::from_ref(&scope), 3));
-        boot_power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, false)
-            .expect("first start");
+        boot::power::prepare_child_scope(
+            &mut scope,
+            rhetsim_component::DomainPowerState::On,
+            false,
+        )
+        .expect("first start");
         assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
 
-        boot_power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, true)
+        boot::power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, true)
             .expect("restart from running");
         assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
 
         scope.stop().expect("stop");
-        boot_power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, true)
+        boot::power::prepare_child_scope(&mut scope, rhetsim_component::DomainPowerState::On, true)
             .expect("restart from stopped");
         assert!(child_scope_runs(std::slice::from_ref(&scope), 3));
     }

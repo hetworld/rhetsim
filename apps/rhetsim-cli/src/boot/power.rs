@@ -4,7 +4,7 @@
 //! them through the platform PowerManager and applies the resulting
 //! transition to the active child's dedicated scope and ChildMachine.
 
-use crate::child_boot::ChildMachine;
+use crate::boot::child::ChildMachine;
 use crate::ActiveChildSpec;
 use rhetsim_component::{
     Boundary, BoundaryCapabilities, BoundaryPowerCompletion, BoundaryPowerRequest,
@@ -680,7 +680,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
+            assets: crate::boot::child::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -748,7 +748,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
+            assets: crate::boot::child::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -808,7 +808,7 @@ targets = [
                 view,
                 boot,
                 scope: 1,
-                assets: crate::child_boot::ChildBootAssets::bare_metal(
+                assets: crate::boot::child::ChildBootAssets::bare_metal(
                     hello_program(),
                     0x4000_0000,
                 ),
@@ -871,7 +871,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
+            assets: crate::boot::child::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -930,7 +930,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
+            assets: crate::boot::child::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -989,7 +989,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
+            assets: crate::boot::child::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];
@@ -1041,7 +1041,7 @@ targets = [
             view,
             boot,
             scope: 1,
-            assets: crate::child_boot::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
+            assets: crate::boot::child::ChildBootAssets::bare_metal(hello_program(), 0x4000_0000),
             views: Vec::new(),
         };
         let children = [spec];

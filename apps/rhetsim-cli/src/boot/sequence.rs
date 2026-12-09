@@ -5,7 +5,7 @@
 //! boundaries through `Boundary::probe`.  Root execution starts only after
 //! the sequence returns, so a `Release { root }` step unblocks the AP.
 
-use crate::child_boot::ChildMachine;
+use crate::boot::child::ChildMachine;
 use crate::ActiveChildSpec;
 use rhetsim_component::{
     Boundary, BoundaryProbe, BoundarySideId, DomainPath, DomainPowerState, PowerAction,
@@ -69,7 +69,7 @@ impl CliBootBackend<'_, '_> {
         {
             return Ok(());
         }
-        let machine = crate::boot_power::build_child_machine(
+        let machine = crate::boot::power::build_child_machine(
             &self.children[child],
             self.manifest_dir,
             self.jit,

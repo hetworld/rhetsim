@@ -23,9 +23,9 @@ pub(crate) const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
 pub(crate) const DEBUG_EXIT_PORT: u16 = 0xf4;
 
 pub(crate) fn run(config: &QuickConfig, parsed: &ParsedArgs) -> Result<(), String> {
-    let timeline_output = crate::timeline::from_args(parsed);
+    let timeline_output = crate::report::timeline::from_args(parsed);
     if let Some(output) = &timeline_output {
-        crate::timeline::record(
+        crate::report::timeline::record(
             Some(output),
             0,
             rhetsim_core::time::ClockDomain::KvmHost,
@@ -52,14 +52,14 @@ pub(crate) fn run(config: &QuickConfig, parsed: &ParsedArgs) -> Result<(), Strin
                 ),
             );
         }
-        crate::timeline::finish(output);
+        crate::report::timeline::finish(output);
     }
     result
 }
 
 /// Attach the process-wide E2 timeline to a KVM CPU (and its inner SoC).
 pub(crate) fn attach_timeline(cpu: &mut KvmCpu) {
-    if let Some(handle) = crate::timeline::active() {
+    if let Some(handle) = crate::report::timeline::active() {
         cpu.set_timeline(handle);
     }
 }

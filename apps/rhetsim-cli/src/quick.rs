@@ -643,7 +643,7 @@ fn try_run(parsed: &ParsedArgs, diag: &crate::logging::Options) -> Result<(), St
     } else {
         parsed.num("--steps", 100_000_000)
     };
-    let timeline_output = crate::timeline::from_args(parsed);
+    let timeline_output = crate::report::timeline::from_args(parsed);
     let expanded = rhetsim_manifest::Expander::new()
         .expand(&manifest)
         .map_err(|error| format!("expand quick manifest: {error}"))?;
