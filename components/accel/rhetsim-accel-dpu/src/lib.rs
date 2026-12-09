@@ -23,6 +23,7 @@ use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::checker::{Checker, CheckerMode, MemChecker, Violation};
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::function_reset::FunctionResetSink;
 use rhetsim_core::iommu::{DeviceId, DomainId, Iommu, IommuAccess, IommuPerms, IrqRemapTable};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
@@ -241,6 +242,8 @@ pub struct RiscvSocOptions {
     pub vf_net: Option<VfNetConfig>,
     /// Platform-visible execution gate. `None` creates a running gate.
     pub run_gate: Option<Arc<DpuRunGate>>,
+    /// Optional function-reset routing owned by a `pcie_function` boundary.
+    pub flr_sink: Option<Arc<dyn FunctionResetSink>>,
 }
 
 impl Default for RiscvSocOptions {
@@ -256,6 +259,7 @@ impl Default for RiscvSocOptions {
             sriov_vfs: 1,
             vf_net: None,
             run_gate: None,
+            flr_sink: None,
         }
     }
 }
@@ -325,6 +329,7 @@ pub struct RiscvSocDevice {
     host_bridge: HostTimeBridge,
     timeline: Option<TimelineHandle>,
     run_gate: Arc<DpuRunGate>,
+    flr_sink: Option<Arc<dyn FunctionResetSink>>,
 }
 
 impl RiscvSocDevice {
@@ -361,6 +366,7 @@ impl RiscvSocDevice {
             data[0x5c..0x60].copy_from_slice(&0x12u32.to_le_bytes());
             data[0x62..0x64].copy_from_slice(&0x2012u16.to_le_bytes());
         }
+        config.enable_flr(0x50)?;
         let RiscvSocOptions {
             guest_mem,
             guest_size,
@@ -372,6 +378,7 @@ impl RiscvSocDevice {
             sriov_vfs,
             vf_net,
             run_gate,
+            flr_sink,
         } = options;
         // VFs become modern virtio-net functions when a backend and outer
         // guest memory are available; otherwise they keep the generic
@@ -632,6 +639,7 @@ impl RiscvSocDevice {
             host_bridge: HostTimeBridge::new(0),
             timeline: None,
             run_gate,
+            flr_sink,
         })
     }
 
@@ -1133,8 +1141,10 @@ impl PciFunction for RiscvSocDevice {
 
     fn config_write(&mut self, offset: usize, size: usize, value: u32) {
         let mut flush = false;
+        let mut flr = false;
         if let Ok(mut state) = self.state.lock() {
             state.config.write(offset, size, value);
+            flr = state.config.take_flr();
             let enabled = {
                 let data = state.config.data_mut();
                 // Table size is read-only; keep the enable and function-mask
@@ -1151,6 +1161,12 @@ impl PciFunction for RiscvSocDevice {
         }
         if flush {
             msix::flush_pending(&self.state);
+        }
+        if flr {
+            let _ = self.reset_function();
+            if let Some(sink) = &self.flr_sink {
+                let _ = sink.reset_function();
+            }
         }
     }
 
@@ -1631,6 +1647,55 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[1].addr, 0xFEE0_0000);
         assert_eq!(sent[1].data, 0xAA);
+    }
+
+    struct CountingSink {
+        resets: std::sync::atomic::AtomicU32,
+    }
+
+    impl FunctionResetSink for CountingSink {
+        fn reset_function(&self) -> OmniResult<()> {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn guest_pf_flr_resets_the_function_and_signals_the_sink() {
+        let recorder = Arc::new(Recorder::default());
+        let sink = Arc::new(CountingSink {
+            resets: std::sync::atomic::AtomicU32::new(0),
+        });
+        let mut device = RiscvSocDevice::new_with_options(
+            (1, 0, 9),
+            recorder,
+            RiscvSocOptions {
+                flr_sink: Some(Arc::clone(&sink) as Arc<dyn FunctionResetSink>),
+                ..RiscvSocOptions::default()
+            },
+        )
+        .expect("device");
+        assert_ne!(device.config_read(0x54, 4) & (1 << 28), 0, "FLR cap");
+        device
+            .program_irq_remap(
+                0,
+                MsiDesc {
+                    addr: 0xFEED_0000,
+                    data: 0xBB,
+                    vector: 0,
+                },
+            )
+            .expect("program remap");
+        assert!(device.irq_remap(0).is_ok());
+
+        device.config_write(0x58, 2, 0x8000);
+        assert_eq!(device.config_read(0x58, 2) & 0x8000, 0, "self-clearing");
+        assert_eq!(device.config_read(0x04, 2), 0, "command register resets");
+        assert!(device.irq_remap(0).is_err(), "remap invalidated by FLR");
+        assert_eq!(sink.resets.load(Ordering::SeqCst), 1);
+
+        device.config_write(0x58, 2, 0x8000);
+        assert_eq!(sink.resets.load(Ordering::SeqCst), 2, "latch re-arms");
     }
 
     #[test]

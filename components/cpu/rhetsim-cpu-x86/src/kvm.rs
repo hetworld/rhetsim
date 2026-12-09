@@ -36,6 +36,7 @@ use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};
 use rhetsim_core::backend::execution::ExecutionBackend;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::function_reset::FunctionResetSink;
 use rhetsim_core::irq::{MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemTarget};
 use rhetsim_core::time::TimelineHandle;
@@ -791,6 +792,8 @@ pub struct KvmCpu {
     riscv_soc_gate: Option<Arc<DpuRunGate>>,
     /// Optional virtio-net backend for the SoC's SR-IOV VFs.
     riscv_soc_vf_net: Option<NetBackendKind>,
+    /// Function-reset routing for the inner SoC endpoint.
+    riscv_soc_flr_sink: Option<Arc<dyn FunctionResetSink>>,
     /// Optional E2 timeline; forwarded to the inner SoC for time bridging.
     timeline: Option<TimelineHandle>,
     /// Host-side RX kick state for socket/TAP net backends.
@@ -1121,6 +1124,7 @@ impl KvmCpu {
             riscv_soc_firmware: None,
             riscv_soc_gate: None,
             riscv_soc_vf_net: None,
+            riscv_soc_flr_sink: None,
             timeline: None,
             rx: Arc::new(RxKickerState::new()),
             irqchip,
@@ -1293,6 +1297,11 @@ impl KvmCpu {
         self.riscv_soc_vf_net = kind;
     }
 
+    /// Route function-level resets (FLR) of the inner SoC endpoint.
+    pub fn set_riscv_soc_flr_sink(&mut self, sink: Option<Arc<dyn FunctionResetSink>>) {
+        self.riscv_soc_flr_sink = sink;
+    }
+
     /// Attach the heterogeneous PCIe endpoint with its four-hart RISC-V SoC.
     ///
     /// The device gets the guest-memory view so its DMA engine can copy
@@ -1390,6 +1399,7 @@ impl KvmCpu {
                 sriov_vfs: 1,
                 vf_net,
                 run_gate: None,
+                flr_sink: self.riscv_soc_flr_sink.clone(),
             },
         )?;
         self.riscv_soc_gate = Some(soc.run_gate());

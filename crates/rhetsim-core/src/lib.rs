@@ -11,6 +11,7 @@ pub mod dataflow;
 pub mod diag;
 pub mod dma_port;
 pub mod error;
+pub mod function_reset;
 pub mod host;
 pub mod iommu;
 pub mod irq;
@@ -36,6 +37,7 @@ pub mod prelude {
     pub use crate::dataflow::{DataDesc, DataEndpoint, DataOp};
     pub use crate::dma_port::{DmaFault, DmaPortLookup};
     pub use crate::error::{OmniError, OmniResult};
+    pub use crate::function_reset::{FunctionResetLookup, FunctionResetSink};
     pub use crate::host::{ConsoleIo, HostMemory};
     pub use crate::iommu::{DeviceId, DomainId, Iommu, IommuAccess, IommuPerms, IrqRemapTable};
     pub use crate::irq::{IrqLine, IrqLineSource, IrqSink, IrqSource, MsiSender};

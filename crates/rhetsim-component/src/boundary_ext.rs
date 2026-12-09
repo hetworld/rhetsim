@@ -221,11 +221,20 @@ pub struct TranslationDomainBoundary {
 impl TranslationDomainBoundary {
     /// Create a translation boundary with default-deny state.
     pub fn new(id: BoundaryId, sides: [BoundarySide; 2]) -> Self {
+        Self::with_state(id, sides, Arc::new(TranslationState::new()))
+    }
+
+    /// Create a translation boundary over shared state.
+    pub fn with_state(
+        id: BoundaryId,
+        sides: [BoundarySide; 2],
+        translation: Arc<TranslationState>,
+    ) -> Self {
         Self {
             id,
             sides,
             state: BoundaryState::Created,
-            translation: Arc::new(TranslationState::new()),
+            translation,
         }
     }
 
@@ -401,11 +410,20 @@ pub struct IrqDomainBoundary {
 impl IrqDomainBoundary {
     /// Create an IRQ-domain boundary with `intid_base`/`vectors`.
     pub fn new(id: BoundaryId, sides: [BoundarySide; 2], intid_base: u32, vectors: u32) -> Self {
+        Self::with_state(
+            id,
+            sides,
+            Arc::new(IrqDomainState::new(intid_base, vectors)),
+        )
+    }
+
+    /// Create an IRQ-domain boundary over shared state.
+    pub fn with_state(id: BoundaryId, sides: [BoundarySide; 2], irq: Arc<IrqDomainState>) -> Self {
         Self {
             id,
             sides,
             state: BoundaryState::Created,
-            irq: Arc::new(IrqDomainState::new(intid_base, vectors)),
+            irq,
         }
     }
 
@@ -529,12 +547,7 @@ impl Boundary for SecurityBoundary {
     }
 }
 
-/// Receiver for a function-level reset (PCIe FLR).
-pub trait FunctionResetSink: Send + Sync {
-    /// Reset the function's translation/IRQ state without touching the
-    /// device domain or its harts.
-    fn reset_function(&self) -> OmniResult<()>;
-}
+pub use rhetsim_core::function_reset::FunctionResetSink;
 
 /// Translation/IRQ state owned by one PCIe function.
 pub struct PcieFunctionRouting {
@@ -811,9 +824,24 @@ mod tests {
         translation
             .map(0x200, 0x0, 0x1000, 0x9000_0000, IommuPerms::rw())
             .expect("map 200");
+        let irq = Arc::new(IrqDomainState::new(0, 8));
+        for stream in [0x100, 0x200] {
+            irq.program(
+                stream,
+                0,
+                stream & 0x7,
+                MsiDesc {
+                    addr: 0,
+                    data: stream,
+                    vector: 0,
+                },
+                None,
+            )
+            .expect("program IRQ route");
+        }
         let routing = Arc::new(PcieFunctionRouting::new(
-            Some(translation.clone()),
-            None,
+            Some(Arc::clone(&translation)),
+            Some(Arc::clone(&irq)),
             0x100,
         ));
         let mut boundary =
@@ -825,6 +853,8 @@ mod tests {
         assert!(translation
             .translate(0x200, 0, 4, IommuAccess::Read)
             .is_ok());
+        assert!(irq.deliver(0x100, 0).is_err(), "function vector removed");
+        assert!(irq.deliver(0x200, 0).is_ok(), "peer stream survives");
         assert_eq!(routing.epoch(), 1);
     }
 

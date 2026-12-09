@@ -226,6 +226,8 @@ pub struct PciConfig {
     bar0_probing: bool,
     bar1_probing: bool,
     sriov: Option<SriovState>,
+    pcie_cap: Option<usize>,
+    flr_pending: bool,
 }
 
 impl PciConfig {
@@ -277,6 +279,8 @@ impl PciConfig {
             bar0_probing: false,
             bar1_probing: false,
             sriov: None,
+            pcie_cap: None,
+            flr_pending: false,
         }
     }
 
@@ -379,6 +383,22 @@ impl PciConfig {
                 self.data[byte_offset] = ((value >> (8 * index)) & 0xff) as u8;
             }
         }
+        // Function-level reset: Device Control bit 15 self-clears and arms
+        // the latch; the command register (memory/IO enable) is cleared as
+        // observed by the guest.
+        if let Some(cap) = self.pcie_cap {
+            let control = cap + 0x08;
+            if Self::overlaps(offset, size, control, 2) {
+                let mut device_control =
+                    u16::from_le_bytes([self.data[control], self.data[control + 1]]);
+                if device_control & 0x8000 != 0 {
+                    device_control &= !0x8000;
+                    self.data[control..control + 2].copy_from_slice(&device_control.to_le_bytes());
+                    self.data[0x04..0x06].copy_from_slice(&0u16.to_le_bytes());
+                    self.flr_pending = true;
+                }
+            }
+        }
     }
 
     fn bar0_mask(&self) -> u32 {
@@ -405,6 +425,40 @@ impl PciConfig {
 
     fn is_writable(offset: usize) -> bool {
         matches!(offset, 0x04..=0x05 | 0x3c | 0x40..=0xbf)
+    }
+
+    /// Advertise and latch function-level reset (FLR).
+    ///
+    /// `cap_offset` is the standard PCIe capability; Device Control lives at
+    /// `cap_offset + 0x08`. The FLR capability bit (Device Capabilities bit
+    /// 28) is set here and a guest write of Device Control bit 15 sets the
+    /// [`PciConfig::take_flr`] latch after self-clearing.
+    pub fn enable_flr(&mut self, cap_offset: usize) -> OmniResult<()> {
+        if cap_offset + 0x10 > CONFIG_SPACE_SIZE || self.data[cap_offset] != 0x10 {
+            return Err(OmniError::InvalidConfig(format!(
+                "no PCIe capability at {cap_offset:#x} for FLR"
+            )));
+        }
+        let capabilities = u32::from_le_bytes([
+            self.data[cap_offset + 4],
+            self.data[cap_offset + 5],
+            self.data[cap_offset + 6],
+            self.data[cap_offset + 7],
+        ]);
+        self.data[cap_offset + 4..cap_offset + 8]
+            .copy_from_slice(&(capabilities | (1 << 28)).to_le_bytes());
+        self.pcie_cap = Some(cap_offset);
+        Ok(())
+    }
+
+    /// Whether a function-level reset is pending.
+    pub fn flr_pending(&self) -> bool {
+        self.flr_pending
+    }
+
+    /// Take the pending FLR latch.
+    pub fn take_flr(&mut self) -> bool {
+        std::mem::take(&mut self.flr_pending)
     }
 
     /// Enable an SR-IOV extended capability with up to [`MAX_VFS`] VFs.
@@ -474,6 +528,7 @@ impl PciConfig {
                 self.data[0x57],
             ]);
             self.data[0x54..0x58].copy_from_slice(&(dc | (1 << 28)).to_le_bytes());
+            self.pcie_cap = Some(0x50);
         }
         let mut vf_config = [[0u8; 256]; MAX_VFS];
         for vf in &mut vf_config {
@@ -1197,6 +1252,28 @@ mod tests {
         assert_eq!(config.read(0x10, 4), 0xffff_c000);
         config.write(0x10, 4, 0x8000_1234);
         assert_eq!(config.bar0_base(), 0x8000_0000);
+    }
+
+    #[test]
+    fn function_level_reset_latches_and_self_clears() {
+        let mut config = PciConfig::new(0x1af4, 0x1042, 1, 0x010000, 0x4000);
+        let data = config.data_mut();
+        data[0x34] = 0x50;
+        data[0x50] = 0x10;
+        data[0x52] = 0x02;
+        config.enable_flr(0x50).expect("enable FLR");
+        assert_ne!(config.read(0x54, 4) & (1 << 28), 0, "FLR capability");
+
+        config.write(0x04, 2, 0x2); // memory enable
+        config.write(0x58, 2, 0x8000); // Device Control FLR bit
+        assert!(config.flr_pending());
+        assert_eq!(config.read(0x58, 2) & 0x8000, 0, "FLR bit self-clears");
+        assert_eq!(config.read(0x04, 2) & 0x2, 0, "command register resets");
+
+        assert!(config.take_flr());
+        assert!(!config.flr_pending());
+        config.write(0x58, 2, 0x0000);
+        assert!(!config.flr_pending(), "plain writes do not latch");
     }
 
     #[test]
