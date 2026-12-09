@@ -26,6 +26,24 @@ pub(crate) fn boot_riscv_linux(
         "boot asset plan: {} domain(s)",
         plan.boot_assets.domains.len()
     );
+    let profile = match profiles::resolve(view.profile()) {
+        Ok(profile) => profile,
+        Err(error) => {
+            error!(target: "boot", "{error}");
+            std::process::exit(2);
+        }
+    };
+    if profile.name() != "generic" {
+        info!(target: "boot", "machine profile: {}", profile.name());
+    }
+    let mut hooks = match profile.hooks(parsed) {
+        Ok(hooks) => hooks,
+        Err(error) => {
+            error!(target: "boot", "{error}");
+            std::process::exit(1);
+        }
+    };
+    let frame_limit = hooks.frame_limit();
     if !boundaries.is_empty() {
         info!(
             target: "boot",
@@ -287,13 +305,13 @@ pub(crate) fn boot_riscv_linux(
     // The K230 PLIC auto-completes a claim read: the vendor RT-Smart handler
     // claims in a loop and never writes the completion register.
     let plic_auto_complete = cfg_bool(&plic_desc.config, "auto_complete_claims", false);
-    // The K230's two core subsystems have separate hart-id namespaces: each
-    // sees local hart 0 and its own M/S CLINT/PLIC view. That arrangement only
-    // holds when the extra hart runs its own firmware; a standard multi-hart
-    // cluster booting one OpenSBI image keeps distinct hartids 0..N-1.
+    // Some platforms give each core subsystem its own hart-id namespace; the
+    // profile decides whether the manifest's local_core_view flags apply. The
+    // arrangement only holds when the extra hart runs its own firmware; a
+    // standard multi-hart cluster booting one OpenSBI image keeps distinct
+    // hartids 0..N-1.
     let local_core_view = big_core_fw_path.is_some()
-        && (cfg_bool(&clint_desc.config, "local_core_view", false)
-            || cfg_bool(&plic_desc.config, "local_core_view", false));
+        && profile.local_core_view(&clint_desc.config, &plic_desc.config);
     let big_core_addr = if parsed.flag("--big-core-addr") {
         parsed.addr("--big-core-addr", 0x0020_0000u64)
     } else if let Some(binding) = em1 {
@@ -310,47 +328,6 @@ pub(crate) fn boot_riscv_linux(
                 std::process::exit(1);
             }
         });
-    // Optional media-chain stop hook: stop after N VSE frames once the model
-    // has run, so the media test does not need the full loop budget.
-    let media_frame_limit = parsed
-        .str("--k230-media-frames")
-        .and_then(|value| value.parse::<u64>().ok());
-    let media_job_target = parsed
-        .str("--k230-media-jobs")
-        .and_then(|value| value.parse::<u64>().ok());
-    let k230_perf_report = parsed.str("--k230-perf-report");
-    let k230_perf_label = parsed
-        .str("--k230-perf-label")
-        .unwrap_or_else(|| "k230".to_string());
-    let k230_ai2d_perf_report = parsed.str("--k230-ai2d-perf-report");
-    let k230_ai2d_perf_label = parsed
-        .str("--k230-ai2d-perf-label")
-        .unwrap_or_else(|| "k230-ai2d".to_string());
-    let k230_pipeline_perf_report = parsed.str("--k230-pipeline-perf-report");
-    let k230_pipeline_perf_label = parsed
-        .str("--k230-pipeline-perf-label")
-        .unwrap_or_else(|| "k230-pipeline".to_string());
-    let k230_pipeline_frames = parsed
-        .str("--k230-pipeline-frames")
-        .map(|value| {
-            value.parse::<u64>().unwrap_or_else(|_| {
-                error!(
-                    target: "boot",
-                    "--k230-pipeline-frames expects a positive integer, got '{value}'"
-                );
-                std::process::exit(1);
-            })
-        })
-        .unwrap_or(1);
-    if k230_pipeline_frames == 0 {
-        error!(target: "boot", "--k230-pipeline-frames must be positive");
-        std::process::exit(1);
-    }
-    let k230_ai_stop_at_done = parsed.flag("--k230-ai-stop-at-done");
-    if k230_ai_stop_at_done && parsed.str("--aux-uart-log").is_none() {
-        error!(target: "boot", "--k230-ai-stop-at-done requires --aux-uart-log");
-        std::process::exit(1);
-    }
     if big_core_data.is_some() && num_harts < 2 {
         error!(target: "boot", "big-core firmware requires at least two harts");
         std::process::exit(1);
@@ -498,6 +475,7 @@ pub(crate) fn boot_riscv_linux(
         timebase_hz,
         &active_children,
         manifest_dir,
+        profile.aux_uart_id(),
     );
     let boot::console::ConsoleState {
         boot_uart,
@@ -531,10 +509,6 @@ pub(crate) fn boot_riscv_linux(
     let mut poweroff = false;
     let mut guest_failure = false;
     let mut reset_exhausted = false;
-    // A media-target run (--k230-media-jobs) ends when the modelled capture
-    // loop completes its pinned workload, which is before Linux reaches its
-    // init process; the media chain is that run's success criterion.
-    let mut media_chain_completed = false;
     // With --child-stop-marker the run succeeds only when every configured
     // child marker was reached; root termination is not the success signal.
     let mut child_stop_completed = false;
@@ -572,6 +546,7 @@ pub(crate) fn boot_riscv_linux(
     let mut dump_base = 0u64;
 
     loop {
+        hooks.begin_boot();
         if let Err(error) = reset_boot_boundaries(&mut boundaries) {
             error!(target: "boot", "{error}");
             std::process::exit(1);
@@ -1340,13 +1315,13 @@ pub(crate) fn boot_riscv_linux(
         }
         if let Some(vse) = &vse_unit {
             vse.set_bus(Arc::clone(&bus));
-            if let Some(limit) = media_frame_limit {
+            if let Some(limit) = frame_limit {
                 vse.set_frame_limit(limit);
             }
         }
         if let Some(isp) = &isp_unit {
             isp.set_bus(Arc::clone(&bus));
-            if let Some(limit) = media_frame_limit {
+            if let Some(limit) = frame_limit {
                 isp.set_frame_limit(limit);
             }
         }
@@ -1580,10 +1555,6 @@ pub(crate) fn boot_riscv_linux(
             let mut timed_uart_sent = vec![false; timed_uart_inputs.len()];
             let mut timed_aux_sent = vec![false; timed_aux_inputs.len()];
             let mut dump_done = false;
-            let mut media_kpu_baseline: Option<u64> = None;
-            let mut media_limit_steps: Option<u64> = None;
-            let mut aux_tail: Vec<u8> = Vec::new();
-            let mut ai_done_seen = false;
             let mut child_input_sent = vec![false; child_uart_inputs.len()];
             let mut child_marker_seen = vec![false; child_stop_markers.len()];
             let mut child_tails: Vec<Vec<u8>> = vec![Vec::new(); child_machines.len()];
@@ -1616,53 +1587,21 @@ pub(crate) fn boot_riscv_linux(
                         }
                     }
                 }
-                // Media-chain stop hook: once the modelled frame sources have
-                // produced the requested number of frames, wait for the demo's
-                // inference to finish, then stop. The demo runs model.run() and
-                // only then calls kd_mpi_vicap_dump_release, so reaching the
-                // pinned kmodel's KPU job count is a deterministic completion
-                // signal; it stops the run before the demo's 1000 ms dump
-                // timeout. With an explicit job target the media chain defines
-                // the end of the run; without one, keep the legacy behaviour
-                // of also waiting for the Linux init marker.
-                if let Some(limit) = media_frame_limit {
-                    let media_frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
+                // Platform stop hooks (media frame limits and completion
+                // markers) are policy owned by the machine profile.
+                if frame_limit.is_some() {
+                    let frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
                         + isp_unit.as_ref().map(|isp| isp.frames()).unwrap_or(0);
-                    let linux_ready = all_output
-                        .windows(K230_MEDIA_INIT_MARKER.len())
-                        .any(|window| window == K230_MEDIA_INIT_MARKER);
-                    if media_frames >= limit {
-                        let jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
-                        if media_kpu_baseline.is_none() {
-                            media_kpu_baseline = Some(jobs);
-                            media_limit_steps = Some(boot_steps);
-                        }
-                        let stopped = boot_stop.load(Ordering::Relaxed);
-                        let jobs_done = match media_job_target {
-                            Some(target) => jobs >= target,
-                            None => jobs > media_kpu_baseline.unwrap_or(0) && linux_ready,
-                        };
-                        if !stopped && jobs_done {
-                            media_chain_completed = media_job_target.is_some();
-                            info!(
-                                target: "boot",
-                                "k230-media: frame limit reached: frames={} kpu_jobs={}",
-                                media_frames, jobs
-                            );
-                            boot_stop.store(true, Ordering::Relaxed);
-                        }
-                        if !stopped {
-                            if let Some(seen) = media_limit_steps {
-                                if boot_steps.saturating_sub(seen) > 1_000_000_000 {
-                                    info!(
-                                        target: "boot",
-                                        "k230-media: frame limit reached without a KPU completion: frames={} kpu_jobs={}",
-                                        media_frames, jobs
-                                    );
-                                    boot_stop.store(true, Ordering::Relaxed);
-                                }
-                            }
-                        }
+                    let kpu_jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
+                    if let Some(stop) = hooks.before_exec(&mut profiles::BeforeExec {
+                        steps: boot_steps,
+                        frames,
+                        kpu_jobs,
+                        output: &all_output,
+                        stop: &boot_stop,
+                    }) {
+                        info!(target: "boot", "{}", stop.message);
+                        boot_stop.store(true, Ordering::Relaxed);
                     }
                 }
 
@@ -1892,29 +1831,26 @@ pub(crate) fn boot_riscv_linux(
                         all_output.extend_from_slice(&out);
                     }
                 }
+                let mut aux_chunk = Vec::new();
                 if let (Some(aux), Some(writer)) = (aux_uart.as_ref(), aux_console_out.as_mut()) {
-                    let out = aux.take_output();
-                    if !out.is_empty() {
-                        writer.write_all(&out).unwrap_or_else(|e| {
+                    aux_chunk = aux.take_output();
+                    if !aux_chunk.is_empty() {
+                        writer.write_all(&aux_chunk).unwrap_or_else(|e| {
                             error!(target: "console", "Failed to write aux UART output: {e}");
                             std::process::exit(1);
                         });
                         let _ = writer.flush();
-                        aux_tail.extend_from_slice(&out);
-                        // Latch the marker before trimming: the harness may be
-                        // followed by more than the tail window within one
-                        // drained chunk.
-                        if aux_tail
-                            .windows(K230_AI_DONE_MARKER.len())
-                            .any(|window| window == K230_AI_DONE_MARKER)
-                        {
-                            ai_done_seen = true;
-                        }
-                        if aux_tail.len() > 64 {
-                            let excess = aux_tail.len() - 64;
-                            aux_tail.drain(..excess);
-                        }
                     }
+                }
+                if let Some(stop) = hooks.after_uart(&mut profiles::AfterUart {
+                    steps: boot_steps,
+                    output: &all_output,
+                    aux_output: &aux_chunk,
+                    devices_idle: timing.next_event_ns().is_none(),
+                    stop: &boot_stop,
+                }) {
+                    info!(target: "boot", "{}", stop.message);
+                    boot_stop.store(true, Ordering::Relaxed);
                 }
                 for (index, machine) in child_machines.iter_mut().enumerate() {
                     let Some(machine) = machine.as_mut() else {
@@ -1968,21 +1904,6 @@ pub(crate) fn boot_riscv_linux(
                         "child stop marker(s) reached; stopping (steps={boot_steps})"
                     );
                     boot_stop.store(true, Ordering::Relaxed);
-                }
-                if k230_ai_stop_at_done && !boot_stop.load(Ordering::Relaxed) {
-                    let ai_done = ai_done_seen;
-                    let linux_ready = all_output
-                        .windows(K230_MEDIA_INIT_MARKER.len())
-                        .any(|window| window == K230_MEDIA_INIT_MARKER);
-                    let devices_idle = timing.next_event_ns().is_none();
-                    if ai_done && linux_ready && devices_idle {
-                        info!(
-                            target: "boot",
-                            "k230-ai: done marker reached; stopping (steps={})",
-                            boot_steps
-                        );
-                        boot_stop.store(true, Ordering::Relaxed);
-                    }
                 }
                 if !interactive
                     && child_stop_markers.is_empty()
@@ -2044,11 +1965,11 @@ pub(crate) fn boot_riscv_linux(
             }
         }
 
-        if vse_unit.is_some() || isp_unit.is_some() {
-            let jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
+        let media = if vse_unit.is_some() || isp_unit.is_some() {
             let frames = vse_unit.as_ref().map(|vse| vse.frames()).unwrap_or(0)
                 + isp_unit.as_ref().map(|isp| isp.frames()).unwrap_or(0);
-            let first_sum = if let Some(isp) = isp_unit.as_ref() {
+            let kpu_jobs = kpu_unit.as_ref().map(|kpu| kpu.jobs()).unwrap_or(0);
+            let first_checksum = if let Some(isp) = isp_unit.as_ref() {
                 isp.first_checksum()
             } else {
                 vse_unit
@@ -2056,139 +1977,21 @@ pub(crate) fn boot_riscv_linux(
                     .map(|vse| vse.first_checksum())
                     .unwrap_or(0)
             };
-            info!(
-                target: "boot",
-                "k230-media: summary frames={} kpu_jobs={} first_sum=0x{:08x}",
-                frames, jobs, first_sum
-            );
-        }
-        if let Some(kpu) = kpu_unit.as_ref() {
-            info!(
-                target: "boot",
-                "k230-kpu: model={} jobs={} failed_jobs={} kpu_steps={} last_duration_ns={}",
-                kpu.model_name(),
-                kpu.jobs(),
-                kpu.failed_jobs(),
-                kpu.kpu_steps(),
-                kpu.snapshot()
-                    .map(|snapshot| snapshot.last_duration_ns)
-                    .unwrap_or(0)
-            );
-        }
-        if let Some(report_dir) = k230_perf_report.as_deref() {
-            match kpu_unit.as_ref().and_then(|kpu| kpu.snapshot()) {
-                Some(snapshot) => {
-                    let analysis = rhetsim_perf_kpu::Analysis {
-                        work: snapshot.work,
-                        functional_steps: 0,
-                        replay_steps: snapshot.replay_steps,
-                        jobs: snapshot.jobs as usize,
-                    };
-                    let inputs = rhetsim_perf_kpu::report::Inputs {
-                        label: &k230_perf_label,
-                        config: &kpu_config,
-                        analysis: &analysis,
-                        source: rhetsim_perf_kpu::report::ReportSource::Performance,
-                        failed_jobs: snapshot.failed_jobs,
-                    };
-                    if let Err(error) =
-                        rhetsim_perf_kpu::report::write_report(Path::new(report_dir), &inputs)
-                    {
-                        error!(
-                            target: "boot",
-                            "failed to write the K230 perf report: {error}"
-                        );
-                    }
-                }
-                None => error!(
-                    target: "boot",
-                    "--k230-perf-report requires the performance KPU model"
-                ),
-            }
-        }
-        if let Some(ai2d) = ai2d_unit.as_ref() {
-            let work = ai2d.work();
-            info!(
-                target: "boot",
-                "k230-ai2d: model={} jobs={} failed_jobs={} output_pixels={} pad_pixels={} taps={} src_bytes={} dst_bytes={} dma_reads={} dma_writes={} last_duration_ns={}",
-                ai2d.model_name(),
-                ai2d.jobs(),
-                ai2d.failed_jobs(),
-                work.output_pixels,
-                work.pad_pixels,
-                work.taps,
-                work.src_bytes,
-                work.dst_bytes,
-                work.dma_reads,
-                work.dma_writes,
-                ai2d.last_duration_ns()
-            );
-        }
-        if let Some(report_dir) = k230_ai2d_perf_report.as_deref() {
-            match ai2d_unit.as_ref().and_then(|ai2d| ai2d.snapshot()) {
-                Some(snapshot) => {
-                    let inputs = rhetsim_perf_ai2d::report::Inputs {
-                        label: &k230_ai2d_perf_label,
-                        config: &ai2d_config,
-                        snapshot: &snapshot,
-                    };
-                    if let Err(error) =
-                        rhetsim_perf_ai2d::report::write_report(Path::new(report_dir), &inputs)
-                    {
-                        error!(
-                            target: "boot",
-                            "failed to write the K230 AI2D perf report: {error}"
-                        );
-                    }
-                }
-                None => error!(
-                    target: "boot",
-                    "--k230-ai2d-perf-report requires the performance AI2D model"
-                ),
-            }
-        }
-        if let Some(report_dir) = k230_pipeline_perf_report.as_deref() {
-            match (
-                kpu_unit.as_ref().and_then(|kpu| kpu.snapshot()),
-                ai2d_unit.as_ref().and_then(|ai2d| ai2d.snapshot()),
-            ) {
-                (Some(kpu), Some(ai2d)) => {
-                    let inputs = report::pipeline::Inputs {
-                        label: &k230_pipeline_perf_label,
-                        frames: k230_pipeline_frames,
-                        kpu_config: &kpu_config,
-                        ai2d_config: &ai2d_config,
-                        kpu: &kpu,
-                        ai2d: &ai2d,
-                    };
-                    match report::pipeline::write_report(Path::new(report_dir), &inputs) {
-                        Ok(summary) => info!(
-                            target: "boot",
-                            "k230-pipeline: model=performance frames={} ai2d_jobs={} kpu_jobs={} balanced_ns={} accurate_ns={} balanced_fps_milli={} accurate_fps_milli={} balanced_overlapped_ns={} accurate_overlapped_ns={}",
-                            summary.frames,
-                            summary.ai2d_jobs,
-                            summary.kpu_jobs,
-                            summary.balanced_ns,
-                            summary.accurate_ns,
-                            summary.balanced_fps_milli,
-                            summary.accurate_fps_milli,
-                            summary.balanced_overlapped_ns,
-                            summary.accurate_overlapped_ns
-                        ),
-                        Err(error) => error!(
-                            target: "boot",
-                            "failed to write the K230 pipeline perf report: {error}"
-                        ),
-                    }
-                }
-                (kpu, ai2d) => error!(
-                    target: "boot",
-                    "--k230-pipeline-perf-report requires both performance devices (kpu={}, ai2d={})",
-                    if kpu.is_some() { "performance" } else { "functional/missing" },
-                    if ai2d.is_some() { "performance" } else { "functional/missing" }
-                ),
-            }
-        }
+            Some(profiles::MediaStats {
+                frames,
+                kpu_jobs,
+                first_checksum,
+            })
+        } else {
+            None
+        };
+        hooks.finish(&profiles::Finish {
+            kpu: kpu_unit.as_ref(),
+            kpu_config: &kpu_config,
+            ai2d: ai2d_unit.as_ref(),
+            ai2d_config: &ai2d_config,
+            media,
+        });
         steps_total += boot_steps;
         idle_ticks_total += boot_idle_ticks;
 
@@ -2335,11 +2138,8 @@ pub(crate) fn boot_riscv_linux(
         // at the pinned capture-loop workload instead, before init.
         if output_str.contains("as init process") {
             info!(target: "boot", "Boot SUCCESS: Linux started its init process");
-        } else if media_chain_completed {
-            info!(
-                target: "boot",
-                "Boot SUCCESS: media chain completed before the Linux init process"
-            );
+        } else if let Some(reason) = hooks.completed_without_init() {
+            info!(target: "boot", "Boot SUCCESS: {reason}");
         } else {
             warn!(target: "boot", "Boot INCOMPLETE: Linux never started an init process ({} bytes output in {} steps)",
                 all_output.len(), steps_total);

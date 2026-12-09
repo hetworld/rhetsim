@@ -38,6 +38,7 @@ pub(crate) fn prepare_console(
     timebase_hz: u64,
     active_children: &[ActiveChildSpec<'_>],
     manifest_dir: &Path,
+    aux_uart_default: Option<&str>,
 ) -> ConsoleState {
     // K230 UARTs use the DesignWare APB register layout (reg-shift=2,
     // reg-io-width=4); plain 16550 units keep the byte-spaced default.
@@ -81,10 +82,25 @@ pub(crate) fn prepare_console(
     };
 
     // Optional second UART (the K230 big-core console lives on uart3). Its
-    // output is drained to a separate file; the console path owns uart0.
-    let aux_uart_id = parsed
-        .str("--aux-uart")
-        .unwrap_or_else(|| "uart3".to_string());
+    // output is drained to a separate file; the console path owns uart0. The
+    // machine profile supplies the default unit when the manifest selects one.
+    let aux_uart_id = match parsed.str("--aux-uart") {
+        Some(id) => id,
+        None => match aux_uart_default {
+            Some(id) => id.to_string(),
+            None => {
+                if parsed.str("--aux-uart-log").is_some() {
+                    error!(
+                        target: "console",
+                        "this machine profile has no auxiliary UART; \
+                         pass --aux-uart <unit> or select a profile that defines one"
+                    );
+                    std::process::exit(2);
+                }
+                String::new()
+            }
+        },
+    };
     let aux_uart_log_path = parsed.str("--aux-uart-log");
     let aux_console_out: Option<Box<dyn IoWrite>> = match aux_uart_log_path.as_deref() {
         Some(path) => match std::fs::File::create(path) {

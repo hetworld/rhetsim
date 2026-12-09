@@ -15,6 +15,7 @@ mod mttcg;
 mod options_generated {
     include!(concat!(env!("OUT_DIR"), "/options_generated.rs"));
 }
+mod profiles;
 mod quick;
 mod report;
 #[cfg(target_arch = "x86_64")]
@@ -81,12 +82,6 @@ const IDLE_HORIZON_TICKS: u64 = 3600 * TIMEBASE_HZ;
 const IDLE_BATCH_ROUNDS: u64 = 10_000;
 /// Marker printed by the initramfs /init.
 const INIT_OK_MARKER: &[u8] = b"RHETSIM_INIT_OK";
-/// Linux prints this once it execs the init process; the media-chain stop
-/// keeps the little core running at least this far so the batch boot counts
-/// as a success and the media smoke test sees a real kernel boot.
-const K230_MEDIA_INIT_MARKER: &[u8] = b"as init process";
-/// The AI harness prints this once after all requested inferences complete.
-const K230_AI_DONE_MARKER: &[u8] = b"AI_DONE";
 use goblin::elf::program_header::PT_LOAD;
 use goblin::elf::Elf;
 use tracing::{debug, error, info, trace, warn};
