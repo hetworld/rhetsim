@@ -656,6 +656,7 @@ fn try_run(parsed: &ParsedArgs, diag: &crate::logging::Options) -> Result<(), St
         interactive,
         diag,
         timeline_output.as_ref(),
+        None,
     );
     drop(temp_dtb);
     Ok(())

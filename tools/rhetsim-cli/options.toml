@@ -179,6 +179,11 @@ help = "Non-interactive mode (UART output goes to stdout)"
 help_section = "Manifest options"
 
 [[option]]
+name = "--no-init-early-stop"
+help = "Do not stop batch boot when the root initramfs reaches RHETSIM_INIT_OK (needed when another console must keep running)"
+help_section = "Manifest options"
+
+[[option]]
 name = "--uart-log"
 arg = "<path>"
 help = "Write UART output to file instead of stdout (batch mode)"

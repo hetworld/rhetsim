@@ -4,6 +4,7 @@ mod args;
 mod boot_power;
 mod child_boot;
 mod dc1_adapter;
+mod em1_adapter;
 mod logging;
 mod mttcg;
 mod options_generated {
@@ -589,13 +590,21 @@ fn main() {
 
     let timeline_output = timeline::from_args(&parsed);
 
-    let has_boot = loaded
-        .document
-        .boot()
-        .is_some_and(|boot| boot.firmware.is_some())
+    // The EM-1 adapter folds the K230 soc/little/big description into the
+    // single dual-core machine `boot_riscv_linux` boots. Preflight listings
+    // above keep showing the authored document.
+    let (document, em1) = match em1_adapter::fold(manifest_dir, &loaded.document) {
+        Ok(result) => result,
+        Err(error) => {
+            error!(target: "cli", "EM-1 adapter: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let has_boot = document.boot().is_some_and(|boot| boot.firmware.is_some())
         || parsed.str("--firmware").is_some();
     if has_boot {
-        let expanded = match loaded.document.to_expanded() {
+        let expanded = match document.to_expanded() {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -623,13 +632,14 @@ fn main() {
             interactive,
             &diag,
             timeline_output.as_ref(),
+            em1.as_ref(),
         );
         return;
     }
 
     // A bzImage boot needs seconds of guest time, unlike flat payloads.
     #[cfg(target_arch = "x86_64")]
-    let bzimage_manifest = match &loaded.document {
+    let bzimage_manifest = match &document {
         ManifestDocument::Author(manifest) => {
             crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir)
         }
@@ -660,7 +670,7 @@ fn main() {
     let mut reboots = 0u64;
     let mut sim_now = 0u64;
     loop {
-        let mut built = match build_platform(&loaded.document, manifest_dir, checker_mode) {
+        let mut built = match build_platform(&document, manifest_dir, checker_mode) {
             Ok(r) => r,
             Err(e) => {
                 error!(target: "cli", "Error building platform: {e}");
@@ -2011,6 +2021,7 @@ pub(crate) fn boot_plan<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn boot_riscv_linux(
     plan: &mut BootPlan<'_>,
     manifest_dir: &Path,
@@ -2019,6 +2030,7 @@ pub(crate) fn boot_riscv_linux(
     interactive: bool,
     diag: &logging::Options,
     timeline_output: Option<&timeline::TimelineOutput>,
+    em1: Option<&em1_adapter::Em1Binding>,
 ) {
     let root_views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
     let mut boundaries = std::mem::take(&mut plan.children.boundaries);
@@ -2337,6 +2349,26 @@ pub(crate) fn boot_riscv_linux(
         std::process::exit(1);
     }
     let num_harts = cpu_descs.len();
+    // Optional big-core firmware: the extra harts boot their own image (K230:
+    // big-core OpenSBI with an RT-Smart payload) instead of the little-core
+    // OpenSBI payload. The big-core image uses its embedded FW_FDT. An EM-1
+    // manifest supplies the image through its `big` domain boot description;
+    // an explicit --big-core-firmware still wins. Resolve it before the DTB
+    // hart check so the manifest-supplied image is accounted for.
+    if let Some(binding) = em1 {
+        info!(
+            target: "boot",
+            "EM-1 adapter: little={} big={} boundary={} big-core-firmware={} @ 0x{:08X}",
+            binding.little,
+            binding.big,
+            binding.boundary_id,
+            binding.big_firmware.display(),
+            binding.big_addr
+        );
+    }
+    let big_core_fw_path = parsed
+        .str("--big-core-firmware")
+        .or_else(|| em1.map(|binding| binding.big_firmware.display().to_string()));
     let dtb_harts = match rhetsim_manifest::dtb::count_cpu_nodes_bytes(&dtb_data) {
         Ok(count) => Some(count),
         Err(err) => {
@@ -2348,10 +2380,10 @@ pub(crate) fn boot_riscv_linux(
         if dtb_harts < num_harts {
             // A big-core firmware boots its own hart(s) with an embedded FDT;
             // the little-core DTB then describes only the Linux CPUs.
-            if parsed.str("--big-core-firmware").is_some() {
+            if big_core_fw_path.is_some() {
                 info!(
                     target: "boot",
-                    "DTB describes {dtb_harts} CPUs; the other {} hart(s) run --big-core-firmware",
+                    "DTB describes {dtb_harts} CPUs; the other {} hart(s) run the big-core firmware",
                     num_harts - dtb_harts
                 );
             } else {
@@ -2390,10 +2422,6 @@ pub(crate) fn boot_riscv_linux(
     // The K230 PLIC auto-completes a claim read: the vendor RT-Smart handler
     // claims in a loop and never writes the completion register.
     let plic_auto_complete = cfg_bool(&plic_desc.config, "auto_complete_claims", false);
-    // Optional big-core firmware: the extra harts boot their own image (K230:
-    // big-core OpenSBI with an RT-Smart payload) instead of the little-core
-    // OpenSBI payload. The big-core image uses its embedded FW_FDT.
-    let big_core_fw_path = parsed.str("--big-core-firmware");
     // The K230's two core subsystems have separate hart-id namespaces: each
     // sees local hart 0 and its own M/S CLINT/PLIC view. That arrangement only
     // holds when the extra hart runs its own firmware; a standard multi-hart
@@ -2401,7 +2429,13 @@ pub(crate) fn boot_riscv_linux(
     let local_core_view = big_core_fw_path.is_some()
         && (cfg_bool(&clint_desc.config, "local_core_view", false)
             || cfg_bool(&plic_desc.config, "local_core_view", false));
-    let big_core_addr = parsed.addr("--big-core-addr", 0x0020_0000u64);
+    let big_core_addr = if parsed.flag("--big-core-addr") {
+        parsed.addr("--big-core-addr", 0x0020_0000u64)
+    } else if let Some(binding) = em1 {
+        binding.big_addr
+    } else {
+        0x0020_0000u64
+    };
     let big_core_data = big_core_fw_path
         .as_deref()
         .map(|path| match std::fs::read(path) {
@@ -2453,7 +2487,7 @@ pub(crate) fn boot_riscv_linux(
         std::process::exit(1);
     }
     if big_core_data.is_some() && num_harts < 2 {
-        error!(target: "boot", "--big-core-firmware requires at least two harts");
+        error!(target: "boot", "big-core firmware requires at least two harts");
         std::process::exit(1);
     }
 
@@ -4235,6 +4269,7 @@ pub(crate) fn boot_riscv_linux(
                 }
                 if !interactive
                     && child_stop_markers.is_empty()
+                    && !parsed.flag("--no-init-early-stop")
                     && all_output[output_base..]
                         .windows(INIT_OK_MARKER.len())
                         .any(|w| w == INIT_OK_MARKER)
@@ -6263,6 +6298,108 @@ kind = "rhetsim-io-uart"
         assert_eq!(plan.child_views.len(), 1);
         assert_eq!(plan.children.domains.len(), 1);
         assert_eq!(plan.children.domains[0].path.as_str(), "dpu0");
+    }
+
+    const EM1_DOMAINS: &str = r#"
+[[domains]]
+id = "little"
+parent = "root"
+execution = { local = "deterministic" }
+
+[domains.boot]
+firmware = "fw_jump.bin"
+firmware_addr = 0x80000000
+kernel = "Image"
+kernel_addr = 0x80200000
+initrd = "initramfs.cpio"
+dtb = "k230.dtb"
+
+[[domains]]
+id = "big"
+parent = "root"
+execution = { local = "deterministic" }
+
+[domains.boot]
+firmware = "big-core-fw_payload.bin"
+firmware_addr = 0x200000
+
+[[boundaries]]
+id = "ipcm0"
+kind = "channel"
+declarative = true
+
+[[boundaries.sides]]
+domain = "little"
+
+[[boundaries.sides]]
+domain = "big"
+
+[[power_grants]]
+boundary = "ipcm0"
+side = "a"
+target = "big"
+actions = ["off", "on"]
+"#;
+
+    #[test]
+    fn em1_fold_boots_root_from_little_and_keeps_passive_domains() {
+        let text = format!(
+            r#"
+schema_version = 2
+name = "em1"
+
+[[domains]]
+id = "root"
+{ROOT_UNITS}
+{EM1_DOMAINS}
+"#
+        );
+        let loaded = rhetsim_manifest::load_document_from_str(&text).expect("parse manifest");
+        let manifest_dir = Path::new("/instances/k230/bin");
+        let (document, binding) =
+            em1_adapter::fold(manifest_dir, &loaded.document).expect("fold EM-1");
+        let binding = binding.expect("EM-1 binding");
+        assert_eq!(binding.little, "little");
+        assert_eq!(binding.big, "big");
+        assert_eq!(binding.boundary_id, "ipcm0");
+        assert_eq!(binding.big_addr, 0x200000);
+        assert_eq!(
+            binding.big_firmware,
+            manifest_dir.join("big-core-fw_payload.bin")
+        );
+
+        let ManifestDocument::Expanded(expanded) = document else {
+            panic!("expected expanded manifest");
+        };
+        let plan = boot_plan(&expanded, manifest_dir).expect("EM-1 boot plan");
+        let root_boot = plan.root.boot().expect("root boot from little");
+        assert_eq!(root_boot.firmware.as_deref(), Some("fw_jump.bin"));
+        assert_eq!(root_boot.kernel.as_deref(), Some("Image"));
+        assert_eq!(root_boot.dtb.as_deref(), Some("k230.dtb"));
+        assert!(plan.children.boot_domains.is_empty());
+        assert_eq!(plan.child_views.len(), 2);
+        assert!(plan.child_views.iter().all(|child| child.boot().is_none()));
+        assert!(plan.children.root_views.is_empty());
+        assert_eq!(plan.children.boundaries.len(), 1);
+        let caps = plan.children.boundaries[0].capabilities();
+        assert!(caps.contains(rhetsim_component::BoundaryCapabilities::SYNC));
+        assert!(caps.contains(rhetsim_component::BoundaryCapabilities::POWER_CONTROL));
+        assert!(!caps.contains(rhetsim_component::BoundaryCapabilities::ADDRESS_WINDOW));
+        assert_eq!(plan.children.power.grants().len(), 1);
+        let root_assets = plan
+            .boot_assets
+            .domain(&rhetsim_component::DomainPath::root())
+            .expect("root assets");
+        assert!(root_assets.runnable);
+        let little_assets = plan
+            .boot_assets
+            .domain(&rhetsim_component::DomainPath::new("little"))
+            .expect("little plan");
+        assert_eq!(
+            little_assets.role,
+            rhetsim_manifest::BootDomainRole::PassiveChild
+        );
+        assert!(little_assets.assets.is_empty());
     }
 
     #[test]
