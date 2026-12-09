@@ -53,6 +53,7 @@ impl Conformance {
     pub fn run(self) -> ConformanceReport {
         let mut report = ConformanceReport::new(self.class.kind.clone());
         report.add("metadata", check_metadata(&self.class));
+        report.add("models", check_models(&self.class));
         report.add("config", check_config(&self.class, &self.config));
 
         match TestPlatform::new(
@@ -108,6 +109,48 @@ fn check_metadata(class: &ComponentClass) -> Result<(), String> {
     if let Some(schema) = &class.schema_json {
         if !schema.is_object() {
             return Err("config schema is not an object".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn check_models(class: &ComponentClass) -> Result<(), String> {
+    let mut levels = Vec::new();
+    for model in &class.models {
+        if model.name.is_empty() {
+            return Err("model name is empty".to_string());
+        }
+        if !class.fidelities.contains(&model.fidelity) {
+            return Err(format!(
+                "model '{}' uses undeclared fidelity '{}'",
+                model.name,
+                model.fidelity.name()
+            ));
+        }
+        if levels.contains(&model.fidelity) {
+            return Err(format!(
+                "duplicate model for fidelity '{}'",
+                model.fidelity.name()
+            ));
+        }
+        levels.push(model.fidelity);
+    }
+    if !class.models.is_empty() {
+        for level in &class.fidelities {
+            if !levels.contains(level) {
+                return Err(format!(
+                    "models do not cover declared fidelity '{}'",
+                    level.name()
+                ));
+            }
+        }
+    }
+    for level in class.model_factories.keys() {
+        if !class.fidelities.contains(level) {
+            return Err(format!(
+                "model factory uses undeclared fidelity '{}'",
+                level.name()
+            ));
         }
     }
     Ok(())

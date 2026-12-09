@@ -988,10 +988,11 @@ impl Realizer {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
             };
-            let ComponentFactory::Memory(factory) = &class.factory else {
+            let id = path.qualify(&desc.id);
+            let level = fidelity.get(id.as_str()).copied().unwrap_or_default();
+            let ComponentFactory::Memory(factory) = class.factory_for(level) else {
                 continue;
             };
-            let id = path.qualify(&desc.id);
             let ctx = ComponentBuildCtx {
                 id: &id,
                 domain: path,
@@ -999,7 +1000,7 @@ impl Realizer {
                 config: &desc.config,
                 backend: desc.backend,
                 timing: desc.timing,
-                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
+                fidelity: level,
                 manifest_dir,
                 mem_bus: None,
                 clock: self.clock.clone(),
@@ -1027,7 +1028,8 @@ impl Realizer {
                 }
                 continue;
             };
-            let ComponentFactory::Unit(factory) = &class.factory else {
+            let level = fidelity.get(id.as_str()).copied().unwrap_or_default();
+            let ComponentFactory::Unit(factory) = class.factory_for(level) else {
                 continue;
             };
             if class.caps.contains(UnitCaps::EXECUTABLE) {
@@ -1040,7 +1042,7 @@ impl Realizer {
                 config: &desc.config,
                 backend: desc.backend,
                 timing: desc.timing,
-                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
+                fidelity: level,
                 manifest_dir,
                 mem_bus: None,
                 clock: self.clock.clone(),
@@ -1217,13 +1219,14 @@ impl Realizer {
             let Some(class) = self.class(&desc.kind) else {
                 continue;
             };
-            let ComponentFactory::Unit(factory) = &class.factory else {
-                continue;
-            };
             if !class.caps.contains(UnitCaps::EXECUTABLE) {
                 continue;
             }
             let id = path.qualify(&desc.id);
+            let level = fidelity.get(id.as_str()).copied().unwrap_or_default();
+            let ComponentFactory::Unit(factory) = class.factory_for(level) else {
+                continue;
+            };
             let mem_bus = find_bus_for_initiator(id.as_str(), &buses.mem_buses, &buses_desc);
             let ctx = ComponentBuildCtx {
                 id: &id,
@@ -1232,7 +1235,7 @@ impl Realizer {
                 config: &desc.config,
                 backend: desc.backend,
                 timing: desc.timing,
-                fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
+                fidelity: level,
                 manifest_dir,
                 mem_bus,
                 clock: self.clock.clone(),

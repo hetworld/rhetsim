@@ -11,6 +11,7 @@ use rhetsim_core::host::HostMemory;
 use rhetsim_core::mem::MemTarget;
 use rhetsim_core::metrics::MetricDesc;
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Errors raised while building the catalog or a component class.
@@ -258,8 +259,10 @@ pub struct ComponentClass {
     pub roles: Vec<ComponentRole>,
     /// Runtime capabilities.
     pub caps: UnitCaps,
-    /// Named models (metadata in A1).
+    /// Named models; each level declares its guarantees and metrics.
     pub models: Vec<ModelDesc>,
+    /// Per-fidelity factories. A missing level falls back to `factory`.
+    pub model_factories: BTreeMap<FidelityLevel, ComponentFactory>,
     /// Supported fidelity levels; the first is the default.
     pub fidelities: Vec<FidelityLevel>,
     /// At most one instance per domain when true.
@@ -290,6 +293,7 @@ impl ComponentClass {
             roles: Vec::new(),
             caps: UnitCaps::empty(),
             models: Vec::new(),
+            model_factories: BTreeMap::new(),
             fidelities: vec![FidelityLevel::Functional],
             singleton: false,
             default_execution: ExecutionBinding::Inherit,
@@ -308,6 +312,21 @@ impl ComponentClass {
             .first()
             .copied()
             .unwrap_or(FidelityLevel::Functional)
+    }
+
+    /// Factory used for a resolved fidelity level.
+    pub fn factory_for(&self, level: FidelityLevel) -> &ComponentFactory {
+        self.model_factories.get(&level).unwrap_or(&self.factory)
+    }
+
+    /// Model declared for a fidelity level, if any.
+    pub fn model_for(&self, level: FidelityLevel) -> Option<&ModelDesc> {
+        self.models.iter().find(|model| model.fidelity == level)
+    }
+
+    /// Model name declared for a fidelity level, if any.
+    pub fn model_name(&self, level: FidelityLevel) -> Option<&str> {
+        self.model_for(level).map(|model| model.name.as_str())
     }
 
     /// Plain-data descriptor for tooling and documentation.
@@ -352,6 +371,7 @@ pub struct ComponentClassBuilder {
     roles: Vec<ComponentRole>,
     caps: UnitCaps,
     models: Vec<ModelDesc>,
+    model_factories: BTreeMap<FidelityLevel, ComponentFactory>,
     fidelities: Vec<FidelityLevel>,
     singleton: bool,
     default_execution: ExecutionBinding,
@@ -381,6 +401,32 @@ impl ComponentClassBuilder {
 
     pub fn models(mut self, models: &[ModelDesc]) -> Self {
         self.models = models.to_vec();
+        self
+    }
+
+    /// Add one model declaration.
+    pub fn model(mut self, model: ModelDesc) -> Self {
+        self.models.push(model);
+        self
+    }
+
+    /// Register the factory used when this class is realized at `level`.
+    pub fn unit_model_factory<F>(mut self, level: FidelityLevel, factory: F) -> Self
+    where
+        F: Fn(&ComponentBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> + Send + Sync + 'static,
+    {
+        self.model_factories
+            .insert(level, ComponentFactory::Unit(Arc::new(factory)));
+        self
+    }
+
+    /// Register the memory factory used when this class is realized at `level`.
+    pub fn memory_model_factory<F>(mut self, level: FidelityLevel, factory: F) -> Self
+    where
+        F: Fn(&ComponentBuildCtx<'_>) -> OmniResult<BuiltMemory> + Send + Sync + 'static,
+    {
+        self.model_factories
+            .insert(level, ComponentFactory::Memory(Arc::new(factory)));
         self
     }
 
@@ -456,6 +502,89 @@ impl ComponentClassBuilder {
         } else {
             self.fidelities
         };
+        let mut model_levels: Vec<FidelityLevel> = Vec::new();
+        for model in &self.models {
+            if !fidelities.contains(&model.fidelity) {
+                return Err(ComponentError::InvalidClass {
+                    kind: self.kind,
+                    message: format!(
+                        "model '{}' uses undeclared fidelity '{}'",
+                        model.name,
+                        model.fidelity.name()
+                    ),
+                });
+            }
+            if model_levels.contains(&model.fidelity) {
+                return Err(ComponentError::InvalidClass {
+                    kind: self.kind,
+                    message: format!("duplicate model for fidelity '{}'", model.fidelity.name()),
+                });
+            }
+            model_levels.push(model.fidelity);
+        }
+        if !self.models.is_empty() {
+            for level in &fidelities {
+                if !model_levels.contains(level) {
+                    return Err(ComponentError::InvalidClass {
+                        kind: self.kind,
+                        message: format!(
+                            "models do not cover declared fidelity '{}'",
+                            level.name()
+                        ),
+                    });
+                }
+            }
+        }
+        for level in self.model_factories.keys() {
+            if !fidelities.contains(level) {
+                return Err(ComponentError::InvalidClass {
+                    kind: self.kind,
+                    message: format!("model factory uses undeclared fidelity '{}'", level.name()),
+                });
+            }
+        }
+        let default_is_unit = matches!(&factory, ComponentFactory::Unit(_));
+        for (level, model_factory) in &self.model_factories {
+            let is_unit = matches!(model_factory, ComponentFactory::Unit(_));
+            if is_unit != default_is_unit {
+                return Err(ComponentError::InvalidClass {
+                    kind: self.kind,
+                    message: format!(
+                        "model factory for '{}' has a different shape than the default factory",
+                        level.name()
+                    ),
+                });
+            }
+        }
+        let mut invariant_metrics: BTreeMap<
+            &'static str,
+            (
+                rhetsim_core::metrics::MetricUnit,
+                rhetsim_core::metrics::MetricKind,
+            ),
+        > = BTreeMap::new();
+        for model in &self.models {
+            for metric in &model.metrics {
+                if !metric.invariant {
+                    continue;
+                }
+                match invariant_metrics.get(metric.name) {
+                    Some(&(unit, kind)) if unit == metric.unit && kind == metric.kind => {}
+                    Some(_) => {
+                        return Err(ComponentError::InvalidClass {
+                            kind: self.kind,
+                            message: format!(
+                                "invariant metric '{}' has conflicting definitions across models",
+                                metric.name
+                            ),
+                        });
+                    }
+                    None => {
+                        invariant_metrics.insert(metric.name, (metric.unit, metric.kind));
+                    }
+                }
+            }
+        }
         let schema_json = match self.schema_raw {
             Some(raw) => {
                 let schema: serde_json::Value =
@@ -480,6 +609,7 @@ impl ComponentClassBuilder {
             roles: self.roles,
             caps: self.caps,
             models: self.models,
+            model_factories: self.model_factories,
             fidelities,
             singleton: self.singleton,
             default_execution: self.default_execution,
@@ -535,5 +665,145 @@ mod tests {
         assert_eq!(json["guarantees"]["deferred_completion"], false);
         assert_eq!(json["metrics"][0]["name"], "jobs");
         assert_eq!(json["metrics"][0]["invariant"], true);
+    }
+
+    struct DummyUnit {
+        id: UnitId,
+        kind: &'static str,
+    }
+
+    impl Unit for DummyUnit {
+        fn id(&self) -> &UnitId {
+            &self.id
+        }
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn caps(&self) -> UnitCaps {
+            UnitCaps::empty()
+        }
+    }
+
+    fn make_factory(
+        kind: &'static str,
+    ) -> impl Fn(&ComponentBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> + Send + Sync + 'static {
+        move |ctx| {
+            Ok(Box::new(DummyUnit {
+                id: ctx.id.clone(),
+                kind,
+            }))
+        }
+    }
+
+    fn build_ctx<'a>(
+        id: &'a UnitId,
+        domain: &'a crate::registry::DomainPath,
+        config: &'a serde_json::Value,
+        level: FidelityLevel,
+    ) -> ComponentBuildCtx<'a> {
+        ComponentBuildCtx {
+            id,
+            domain,
+            kind: "dummy",
+            config,
+            backend: Default::default(),
+            timing: Default::default(),
+            fidelity: level,
+            manifest_dir: std::path::Path::new("."),
+            mem_bus: None,
+            clock: None,
+            trace_sink: None,
+        }
+    }
+
+    #[test]
+    fn factory_for_selects_the_model_factory() {
+        let class = ComponentClass::builder("dummy", ComponentCategory::Misc)
+            .fidelities(&[FidelityLevel::Functional, FidelityLevel::Loose])
+            .models(&[
+                ModelDesc::new("functional", FidelityLevel::Functional),
+                ModelDesc::new("loose", FidelityLevel::Loose),
+            ])
+            .unit_factory(make_factory("functional"))
+            .unit_model_factory(FidelityLevel::Loose, make_factory("loose"))
+            .build()
+            .expect("class");
+        let id = UnitId::new("dut");
+        let domain = crate::registry::DomainPath::root();
+        let config = serde_json::json!({});
+        let ctx = build_ctx(&id, &domain, &config, FidelityLevel::Loose);
+        let ComponentFactory::Unit(factory) = class.factory_for(FidelityLevel::Loose) else {
+            panic!("unit factory");
+        };
+        let unit = factory(&ctx).expect("build loose unit");
+        assert_eq!(unit.kind(), "loose");
+        let ComponentFactory::Unit(factory) = class.factory_for(FidelityLevel::Functional) else {
+            panic!("unit factory");
+        };
+        let unit = factory(&ctx).expect("build functional unit");
+        assert_eq!(unit.kind(), "functional");
+        assert_eq!(
+            class.model_name(FidelityLevel::Loose),
+            Some("loose"),
+            "model name"
+        );
+    }
+
+    #[test]
+    fn models_must_cover_declared_fidelities() {
+        let Err(error) = ComponentClass::builder("dummy", ComponentCategory::Misc)
+            .fidelities(&[FidelityLevel::Functional, FidelityLevel::Loose])
+            .models(&[ModelDesc::new("functional", FidelityLevel::Functional)])
+            .unit_factory(make_factory("functional"))
+            .build()
+        else {
+            panic!("missing model must be rejected");
+        };
+        assert!(
+            format!("{error}").contains("do not cover"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn model_factory_level_must_be_declared() {
+        let Err(error) = ComponentClass::builder("dummy", ComponentCategory::Misc)
+            .fidelities(&[FidelityLevel::Functional])
+            .unit_model_factory(FidelityLevel::Loose, make_factory("loose"))
+            .unit_factory(make_factory("functional"))
+            .build()
+        else {
+            panic!("undeclared model factory must be rejected");
+        };
+        assert!(
+            format!("{error}").contains("undeclared fidelity"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn invariant_metric_definitions_must_match_across_models() {
+        const BYTES: MetricDesc = MetricDesc {
+            name: "jobs",
+            unit: MetricUnit::Bytes,
+            kind: MetricKind::Counter,
+            invariant: true,
+            description: "conflicting definition",
+        };
+        let Err(error) = ComponentClass::builder("dummy", ComponentCategory::Misc)
+            .fidelities(&[FidelityLevel::Functional, FidelityLevel::Loose])
+            .models(&[
+                ModelDesc::new("functional", FidelityLevel::Functional).metrics(&[JOBS]),
+                ModelDesc::new("loose", FidelityLevel::Loose).metrics(&[BYTES]),
+            ])
+            .unit_factory(make_factory("functional"))
+            .build()
+        else {
+            panic!("conflicting invariant metrics must be rejected");
+        };
+        assert!(
+            format!("{error}").contains("conflicting definitions"),
+            "unexpected error: {error}"
+        );
     }
 }

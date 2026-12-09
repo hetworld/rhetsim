@@ -37,7 +37,7 @@ pub enum TimingKind {
 ///
 /// 组件描述符声明支持哪些等级，Manifest 选择本次使用哪一个；运行时报告
 /// 实际等级。`Functional`（L0）始终是默认值。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum FidelityLevel {
