@@ -9,7 +9,7 @@ use crate::expanded::{BoundaryDesc, BoundarySideDesc, DomainPlan, ExpandedManife
 use rhetsim_component::registry::DomainPath;
 use rhetsim_component::{
     Boundary, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId, ChannelBoundary,
-    ChannelBuild, PcieFunctionBoundary,
+    ChannelBuild, DeclarativeBoundary,
 };
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::unit::{Unit, UnitId};
@@ -57,6 +57,19 @@ impl BoundarySet {
                 )));
             };
             match desc.kind {
+                BoundaryKind::Channel if desc.declarative => {
+                    // Declarative channel (EM-1 IPCM): the vendor data path
+                    // stays in the machine; the boundary has no side views.
+                    let side_a =
+                        resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
+                    let side_b =
+                        resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
+                    set.runtimes
+                        .push(Box::new(DeclarativeBoundary::declarative_channel(
+                            BoundaryId::new(desc.id.clone()),
+                            [side_a, side_b],
+                        )));
+                }
                 BoundaryKind::Channel => {
                     let (side_a, bus_a) =
                         resolve_side(desc, side_desc_a, BoundarySideId::A, plans)?;
@@ -84,7 +97,8 @@ impl BoundarySet {
                         resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
                     let side_b =
                         resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
-                    set.runtimes.push(Box::new(PcieFunctionBoundary::new(
+                    set.runtimes.push(Box::new(DeclarativeBoundary::new(
+                        BoundaryKind::PcieFunction,
                         BoundaryId::new(desc.id.clone()),
                         [side_a, side_b],
                     )));

@@ -22,7 +22,7 @@ pub use boundary::{
     encode_power_status, Boundary, BoundaryCapabilities, BoundaryId, BoundaryKind,
     BoundaryPowerCompletion, BoundaryPowerPhase, BoundaryPowerRequest, BoundaryPowerResult,
     BoundarySide, BoundarySideId, BoundaryState, ChannelBoundary, ChannelBuild,
-    PcieFunctionBoundary, CHANNEL_REG_POWER_ACK, CHANNEL_REG_POWER_REQ, CHANNEL_REG_POWER_STATE,
+    DeclarativeBoundary, CHANNEL_REG_POWER_ACK, CHANNEL_REG_POWER_REQ, CHANNEL_REG_POWER_STATE,
     CHANNEL_REG_POWER_STATUS, CHANNEL_WINDOW_MIN, CHANNEL_WINDOW_SIZE,
 };
 pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};

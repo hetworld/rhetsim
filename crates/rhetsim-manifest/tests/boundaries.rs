@@ -110,6 +110,7 @@ fn boundary(id: &str, sides: Vec<BoundarySideDesc>) -> BoundaryDesc {
         kind: BoundaryKind::Channel,
         owner: BoundaryOwner::default(),
         sync: BoundarySync::default(),
+        declarative: false,
         sides,
     }
 }
@@ -167,6 +168,7 @@ fn pcie_manifest(owner: BoundaryOwner, sides: Vec<BoundarySideDesc>) -> Expanded
         kind: BoundaryKind::PcieFunction,
         owner,
         sync: BoundarySync::default(),
+        declarative: false,
         sides,
     };
     expanded(domains, vec![boundary])
@@ -230,6 +232,82 @@ fn pcie_function_view_must_name_a_unit() {
         errors.contains("must name a unit in domain 'root'"),
         "{errors}"
     );
+}
+
+fn declarative_side(domain: &str) -> BoundarySideDesc {
+    BoundarySideDesc {
+        domain: domain.to_string(),
+        view: None,
+        bus: None,
+        window_base: 0,
+        window_size: 0,
+        irq: None,
+        irq_sink: None,
+    }
+}
+
+fn declarative_channel(sides: Vec<BoundarySideDesc>) -> ExpandedManifest {
+    let domains = vec![
+        domain("root", None, Vec::new(), vec![mem_bus("dram0")]),
+        domain("little", Some("root"), Vec::new(), Vec::new()),
+        domain("big", Some("root"), Vec::new(), Vec::new()),
+    ];
+    let boundary = BoundaryDesc {
+        id: "ipcm0".to_string(),
+        kind: BoundaryKind::Channel,
+        owner: BoundaryOwner::default(),
+        sync: BoundarySync::default(),
+        declarative: true,
+        sides,
+    };
+    expanded(domains, vec![boundary])
+}
+
+#[test]
+fn declarative_channel_accepts_sibling_domains_without_windows() {
+    let manifest = declarative_channel(vec![declarative_side("little"), declarative_side("big")]);
+    let errors = errors(&manifest);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn declarative_channel_rejects_bus_and_irq_fields() {
+    let mut side_a = declarative_side("little");
+    side_a.bus = Some("dram0".to_string());
+    let mut side_b = declarative_side("big");
+    side_b.irq = Some(109);
+    side_b.irq_sink = Some("plic0".to_string());
+    let manifest = declarative_channel(vec![side_a, side_b]);
+    let errors = errors(&manifest);
+    assert!(
+        errors.contains("is declarative; sides do not take bus/irq/irq_sink"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn declarative_true_is_rejected_on_non_channel_boundaries() {
+    let mut manifest = pcie_manifest(
+        BoundaryOwner::Composite,
+        vec![pcie_side("root", "cpu0"), pcie_side("dpu0", "soc0")],
+    );
+    manifest.boundaries[0].declarative = true;
+    let errors = errors(&manifest);
+    assert!(
+        errors.contains("only channel boundaries support it"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn declarative_channel_roundtrips_through_toml() {
+    let manifest = declarative_channel(vec![declarative_side("little"), declarative_side("big")]);
+    let text = manifest.to_toml().expect("serialize");
+    assert!(text.contains("declarative = true"), "{text}");
+    let reloaded = load_document_from_str(&text).expect("reload");
+    let reloaded = reloaded.document.to_expanded().expect("re-expand");
+    assert!(reloaded.boundaries[0].declarative);
+    assert_eq!(reloaded.boundaries[0].sides.len(), 2);
 }
 
 #[test]

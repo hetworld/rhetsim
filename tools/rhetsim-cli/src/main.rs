@@ -5129,9 +5129,21 @@ fn print_boundaries(
         expanded.name
     );
     for boundary in &expanded.boundaries {
-        let caps = boundary.kind.capabilities().names().join(",");
+        let caps = if boundary.declarative {
+            (rhetsim_component::BoundaryCapabilities::SYNC
+                | rhetsim_component::BoundaryCapabilities::POWER_CONTROL)
+                .names()
+                .join(",")
+        } else {
+            boundary.kind.capabilities().names().join(",")
+        };
+        let declarative = if boundary.declarative {
+            "  declarative=true"
+        } else {
+            ""
+        };
         println!(
-            "  {}  kind={}  owner={}  sync={}  state=declared  caps={caps}",
+            "  {}  kind={}  owner={}  sync={}  state=declared  caps={caps}{declarative}",
             boundary.id,
             boundary.kind.name(),
             boundary.owner.name(),
@@ -5146,9 +5158,12 @@ fn print_boundaries(
                 (Some(line), None) => format!("{line}->-"),
                 _ => "-".to_string(),
             };
-            // A PcieFunction boundary is declarative in F1.12: its PCI data
-            // paths stay in the adapter, so no side window is printed.
-            let window = if boundary.kind == rhetsim_component::BoundaryKind::PcieFunction {
+            // Declarative boundaries own no side window: pcie_function keeps
+            // its PCI data paths in the adapter and a declarative channel
+            // keeps the vendor IPCM data path in the machine.
+            let window = if boundary.kind == rhetsim_component::BoundaryKind::PcieFunction
+                || boundary.declarative
+            {
                 "-".to_string()
             } else {
                 format!("0x{:x}+0x{:x}", side.window_base, side.window_size)

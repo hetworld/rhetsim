@@ -433,6 +433,11 @@ pub struct BoundaryDesc {
     /// Cross-domain ordering mode.
     #[serde(default, skip_serializing_if = "BoundarySync::is_synchronous")]
     pub sync: BoundarySync,
+    /// Declarative boundary: the data path stays in the adapter/device; only
+    /// the relationship, lifecycle and power state are modeled. F1.13
+    /// supports this for `channel` (K230 IPCM).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub declarative: bool,
     /// Exactly two sides, in A/B order.
     #[serde(default)]
     pub sides: Vec<BoundarySideDesc>,

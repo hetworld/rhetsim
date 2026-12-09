@@ -46,6 +46,7 @@ fn boundary(id: &str) -> BoundaryDesc {
         kind: BoundaryKind::Channel,
         owner: BoundaryOwner::default(),
         sync: BoundarySync::default(),
+        declarative: false,
         sides: vec![side("root", 0x1000_0000), side("dpu0", 0x0)],
     }
 }

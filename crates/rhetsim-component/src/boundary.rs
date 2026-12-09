@@ -797,27 +797,44 @@ impl Boundary for ChannelBoundary {
     }
 }
 
-/// Declarative PCIe function boundary (F1.12, adapter-first).
+/// Declarative boundary: relationship, lifecycle and power state only.
 ///
-/// The config space, BARs, MSI-X, DMA and FLR data paths remain owned by the
-/// adapter's PCI device; this boundary carries the two-domain relationship,
-/// lifecycle state and peer power-state observation until real routing is
-/// introduced.
-pub struct PcieFunctionBoundary {
+/// The data path stays in the adapter/device: a PCIe function's config
+/// space/BARs/MSI-X/DMA/FLR (F1.12) or the K230 vendor IPCM mailbox/shared
+/// memory (F1.13). The boundary does not advertise capabilities it does not
+/// route.
+pub struct DeclarativeBoundary {
     id: BoundaryId,
+    kind: BoundaryKind,
     sides: [BoundarySide; 2],
     state: BoundaryState,
     power_states: [DomainPowerState; 2],
+    capabilities: BoundaryCapabilities,
 }
 
-impl PcieFunctionBoundary {
-    /// Build a declarative PCIe function boundary.
-    pub fn new(id: BoundaryId, sides: [BoundarySide; 2]) -> Self {
+impl DeclarativeBoundary {
+    /// Build a declarative boundary of `kind` with that kind's capabilities.
+    pub fn new(kind: BoundaryKind, id: BoundaryId, sides: [BoundarySide; 2]) -> Self {
         Self {
             id,
+            kind,
             sides,
             state: BoundaryState::Created,
             power_states: [DomainPowerState::On; 2],
+            capabilities: kind.capabilities(),
+        }
+    }
+
+    /// Build the declarative channel used by EM-1: the vendor IPCM data path
+    /// remains in the machine, so only sync and power control are modeled.
+    pub fn declarative_channel(id: BoundaryId, sides: [BoundarySide; 2]) -> Self {
+        Self {
+            id,
+            kind: BoundaryKind::Channel,
+            sides,
+            state: BoundaryState::Created,
+            power_states: [DomainPowerState::On; 2],
+            capabilities: BoundaryCapabilities::SYNC | BoundaryCapabilities::POWER_CONTROL,
         }
     }
 
@@ -827,17 +844,17 @@ impl PcieFunctionBoundary {
     }
 }
 
-impl Boundary for PcieFunctionBoundary {
+impl Boundary for DeclarativeBoundary {
     fn id(&self) -> &BoundaryId {
         &self.id
     }
 
     fn kind(&self) -> BoundaryKind {
-        BoundaryKind::PcieFunction
+        self.kind
     }
 
     fn capabilities(&self) -> BoundaryCapabilities {
-        self.kind().capabilities()
+        self.capabilities
     }
 
     fn sides(&self) -> &[BoundarySide; 2] {
@@ -1290,7 +1307,8 @@ mod tests {
 
     #[test]
     fn pcie_function_capabilities_and_lifecycle() {
-        let mut boundary = PcieFunctionBoundary::new(
+        let mut boundary = DeclarativeBoundary::new(
+            BoundaryKind::PcieFunction,
             BoundaryId::new("dpu-pf"),
             [
                 side(BoundarySideId::A, "root", "cpu0", None),
@@ -1322,6 +1340,36 @@ mod tests {
             boundary.power_state(BoundarySideId::B),
             DomainPowerState::On
         );
+        assert_eq!(boundary.state(), BoundaryState::Created);
+    }
+
+    #[test]
+    fn declarative_channel_models_sync_and_power_only() {
+        let mut boundary = DeclarativeBoundary::declarative_channel(
+            BoundaryId::new("ipcm0"),
+            [
+                side(BoundarySideId::A, "little", "ipcm0", None),
+                side(BoundarySideId::B, "big", "ipcm0", None),
+            ],
+        );
+        assert_eq!(boundary.kind(), BoundaryKind::Channel);
+        let caps = boundary.capabilities();
+        assert!(caps.contains(BoundaryCapabilities::SYNC));
+        assert!(caps.contains(BoundaryCapabilities::POWER_CONTROL));
+        assert!(!caps.contains(BoundaryCapabilities::ADDRESS_WINDOW));
+        assert!(!caps.contains(BoundaryCapabilities::IRQ_ROUTE));
+        assert!(!caps.contains(BoundaryCapabilities::SHARED_STATE));
+        assert!(!caps.contains(BoundaryCapabilities::DMA_PORT));
+
+        boundary.arm().expect("arm");
+        boundary
+            .set_power_state(BoundarySideId::B, DomainPowerState::Off)
+            .expect("power state");
+        assert_eq!(
+            boundary.power_state(BoundarySideId::B),
+            DomainPowerState::Off
+        );
+        boundary.reset().expect("reset");
         assert_eq!(boundary.state(), BoundaryState::Created);
     }
 }

@@ -67,6 +67,52 @@ irq_sink = "sink1"
 const ROOT_WINDOW: u64 = 0x1000_0000;
 const CHILD_WINDOW: u64 = 0x0;
 
+const DECLARATIVE_CHANNEL: &str = r#"
+schema_version = 2
+name = "declarative-channel-runtime"
+
+[[domains]]
+id = "root"
+
+[[domains.buses]]
+kind = "mem"
+id = "dram0"
+initiators = []
+targets = []
+
+[[domains]]
+id = "little"
+parent = "root"
+execution = "passive"
+
+[[domains]]
+id = "big"
+parent = "root"
+execution = "passive"
+
+[[boundaries]]
+id = "ipcm0"
+kind = "channel"
+declarative = true
+
+[[boundaries.sides]]
+domain = "little"
+
+[[boundaries.sides]]
+domain = "big"
+"#;
+
+fn realize_declarative_channel() -> Platform {
+    let loaded = load_document_from_str(DECLARATIVE_CHANNEL).expect("load declarative fixture");
+    let ManifestDocument::Expanded(expanded) = loaded.document else {
+        panic!("expected expanded manifest");
+    };
+    let catalog: ComponentCatalog = ComponentCatalog::new();
+    Realizer::with_catalog(Arc::new(catalog))
+        .realize_expanded(&expanded, Path::new(""))
+        .expect("realize declarative platform")
+}
+
 #[derive(Default)]
 struct RecordingSink {
     raised: Mutex<Vec<u32>>,
@@ -340,4 +386,32 @@ fn child_domain_boot_path_retains_boundaries_and_root_views() {
             .state(&rhetsim_component::DomainPath::new("dpu0")),
         Some(rhetsim_manifest::DomainPowerState::On)
     );
+}
+
+#[test]
+fn declarative_channel_realizes_sync_and_power_only() {
+    let platform = realize_declarative_channel();
+    assert_eq!(platform.boundaries().len(), 1);
+    let boundary = platform.boundary("ipcm0").expect("ipcm0");
+    assert_eq!(boundary.kind(), BoundaryKind::Channel);
+    assert_eq!(boundary.state(), BoundaryState::Armed);
+    let caps = boundary.capabilities();
+    assert!(caps.contains(BoundaryCapabilities::SYNC));
+    assert!(caps.contains(BoundaryCapabilities::POWER_CONTROL));
+    assert!(!caps.contains(BoundaryCapabilities::ADDRESS_WINDOW));
+    assert!(!caps.contains(BoundaryCapabilities::IRQ_ROUTE));
+    assert!(!caps.contains(BoundaryCapabilities::SHARED_STATE));
+    assert!(!caps.contains(BoundaryCapabilities::DMA_PORT));
+    assert_eq!(boundary.sides()[0].domain.as_str(), "little");
+    assert_eq!(boundary.sides()[1].domain.as_str(), "big");
+    // No side views are installed for a declarative channel: the domains
+    // realize as empty passive scopes.
+    for domain in ["little", "big"] {
+        let entry = platform
+            .domains
+            .iter()
+            .find(|entry| entry.path.as_str() == domain)
+            .unwrap_or_else(|| panic!("missing domain {domain}"));
+        assert!(entry.units.all_ids().is_empty());
+    }
 }

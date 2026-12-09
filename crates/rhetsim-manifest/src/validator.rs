@@ -430,6 +430,13 @@ impl Validator {
                 ));
             }
             let pcie = boundary.kind == BoundaryKind::PcieFunction;
+            if boundary.declarative && boundary.kind != BoundaryKind::Channel {
+                report.errors.push(format!(
+                    "boundary '{}' uses declarative = true with kind '{}'; only channel boundaries support it",
+                    boundary.id,
+                    boundary.kind.name()
+                ));
+            }
             if pcie {
                 if !boundary.owner.is_composite() {
                     report.errors.push(format!(
@@ -505,6 +512,16 @@ impl Validator {
                     }
                     // The PCIe data paths are declarative in F1.12: no
                     // window, bus or IRQ-line validation applies.
+                    continue;
+                }
+                if boundary.declarative {
+                    if side.bus.is_some() || side.irq.is_some() || side.irq_sink.is_some() {
+                        report.errors.push(format!(
+                            "boundary '{}' is declarative; sides do not take bus/irq/irq_sink (the adapter owns the data path)",
+                            boundary.id
+                        ));
+                    }
+                    // Declarative channels carry no side windows or views.
                     continue;
                 }
 
