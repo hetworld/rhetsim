@@ -590,3 +590,68 @@ rhetsim-cli --manifest platform.toml --validate-only
 | --qmp \<path\> | QMP socket path | Disabled |
 | --dump-topology | Print the Unit/Bus topology after realize and exit | Disabled |
 | --validate-only | Perform only Manifest syntax and semantic validation, do not start simulation | Disabled |
+
+## 9  Model Families (A4)
+
+A component exposes one `ModelDesc` per supported fidelity level. The model
+declares the guarantees the platform and tooling may rely on and the metrics it
+samples; the factory for that level is registered separately, so the
+descriptor stays plain data.
+
+```rust
+use rhetsim_component::class::{ModelDesc, ModelGuarantees};
+use rhetsim_component::{MetricDesc, MetricKind, MetricUnit};
+
+const JOBS: MetricDesc = MetricDesc {
+    name: "jobs",
+    unit: MetricUnit::Count,
+    kind: MetricKind::Counter,
+    invariant: true,
+    description: "completed jobs",
+};
+
+let models = [
+    ModelDesc::new("functional", FidelityLevel::Functional)
+        .guarantees(ModelGuarantees::FUNCTIONAL)
+        .metrics(&[JOBS]),
+    ModelDesc::new("performance", FidelityLevel::Loose)
+        .guarantees(ModelGuarantees::EVENT_TIMED)
+        .metrics(&[JOBS]),
+];
+
+ComponentClass::builder("acme-accel", ComponentCategory::Accelerator)
+    .fidelities(&[FidelityLevel::Functional, FidelityLevel::Loose])
+    .models(&models)
+    .unit_factory(build_functional)                 // default/fallback
+    .unit_model_factory(FidelityLevel::Loose, build_timed)
+    .build()
+```
+
+Notes:
+
+- `factory_for(level)` picks the per-level factory; missing levels fall back to
+  `unit_factory`/`memory_factory`.
+- Metrics marked `invariant` must produce identical values across models on the
+  same workload. `MetricsSource::sample_metrics` is the runtime view;
+  `Unit::metrics_source()` exposes it.
+- `ModelGuarantees::EVENT_TIMED` means completion is deferred to the
+  `TimingModel` (time must advance); `ACCOUNTING` means the model reports
+  duration but completes synchronously.
+- Conformance `cross_model(name, exercise)` runs one workload at every declared
+  level, compares invariant metrics and checks the latency guarantee:
+
+```rust
+Conformance::new(class)
+    .config(serde_json::json!({ "base": DUT_BASE, "initiator_id": 0 }))
+    .cross_model("run_job", |level, platform| {
+        // program the device through MMIO, then, for deferred models:
+        while platform.advance_to_next_event()?.is_some() {}
+        Ok(())
+    })
+    .run()
+    .assert_ok();
+```
+
+- Select models with `fidelity` in the manifest or `--fidelity`; use
+  `--fidelity-for kind=level` for one kind. `config.model` and
+  `timing_profile` still work but warn.

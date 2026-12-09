@@ -124,8 +124,19 @@ pub trait TimingModel: Send + Sync {
     fn advance(&mut self, now_ns: u64) -> OmniResult<()>;
 
     fn timing_kind(&self) -> TimingKind;
+
+    /// Take the completion/IRQ events raised since the last call.
+    fn take_events(&mut self) -> u32 { 0 }
 }
 ```
+
+The K230 performance devices implement this trait: a job arms an absolute
+`next_event_ns`, and advancing to that time completes it and counts one event.
+Drivers that own typed devices (the boot loop) register them with
+`TimingCoordinator` (`rhetsim-core/src/bus/timing_coordinator.rs`), which wraps
+a private `SyncBus` through `SharedTimingModel`/`TimingBridge`; the Scheduler
+binds units to `SyncBus` directly. Both paths share the same advance semantics
+and event accounting.
 
 ### 1.3  Transaction / Completion — Transaction and Completion Interface
 
@@ -183,6 +194,14 @@ Reference L0 adapters: `MemTransaction` (over `MemBus`) and `IrqTransaction`
 > L0 compatibility: functional engines use a placeholder of one work unit per
 > simulated nanosecond so existing scheduler statistics stay stable. L1+ models
 > replace `duration_ns` without changing this interface.
+
+The unified metrics contract (`rhetsim-core/src/metrics.rs`) complements
+`Completion`: components expose `MetricDesc { name, unit, kind, invariant,
+description }` and current `MetricSample` values through
+`Unit::metrics_source()`. Metrics marked `invariant` must match across the
+functional and performance models on the same workload; conformance and the
+closeout gate compare them. `Completion.work_units` remains the
+transaction-level invariant count and `duration_ns` the modeled latency.
 
 ### 1.4  MemTarget / MemSpace — Memory Subsystem
 
@@ -1622,10 +1641,29 @@ pub struct ManifestMeta {
 The `fidelity` field accepts a user-facing preset (`fast` -> functional,
 `balanced` -> loose, `accurate` -> approximate) or an explicit level
 (`functional`, `analytical`, `loose`, `approximate`, `cycle_accurate`). `None`
-uses the component default; requesting a level the component does not support
-fails with the supported set. `Platform` reports both the requested
-preset/level and the resolved actual level. The CLI
-`--fidelity fast|balanced|accurate` overrides every unit in manifest mode.
+uses the component default. Explicit levels are strict: requesting a level the
+component does not support fails with the supported set. Presets are
+preferences: they resolve to the nearest supported level at or below the
+requested rank and record a warning, so a platform-wide `--fidelity balanced`
+still works with functional-only peripherals. `Platform` reports both the
+requested preset/level and the resolved actual level. The CLI
+`--fidelity fast|balanced|accurate|<level>` overrides every unit in manifest
+mode; `--fidelity-for kind=level[,kind=level]` overrides a single component
+kind after the global flag.
+
+A component declares one model per supported level (`ModelDesc`): stable name,
+fidelity level, `ModelGuarantees` (`io_contract`, `preserves_invariant_metrics`,
+`latency_modeled`, `deferred_completion`, `deterministic`) and its metrics.
+Per-fidelity factories live in `ComponentClass.model_factories` and are
+selected by the resolved level (`factory_for`). The descriptor/`--list-units
+--json` exposes the declarations, not the factories.
+
+The deprecated `config.model = "functional"|"performance"` and
+`config.timing_profile` selectors (and the `--k230-kpu-model` /
+`--k230-ai2d-model` flags) are mapped onto fidelity at load when no explicit
+fidelity is present; the flags still work but warn. `performance` with the
+default/`balanced` profile maps to `loose`, and with `accurate` to
+`approximate`.
 
 ### 3.2  UnitDesc — Unit Declaration
 
