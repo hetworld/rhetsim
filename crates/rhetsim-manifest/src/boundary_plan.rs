@@ -13,10 +13,11 @@ use rhetsim_component::registry::DomainPath;
 use rhetsim_component::{
     Boundary, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId, ChannelBoundary,
     ChannelBuild, DeclarativeBoundary, DmaPort, DmaPortRegistry, DmaRequester, FabricPortBoundary,
-    FabricRoute, IrqDomainBoundary, PcieFunctionBoundary, PcieFunctionRouting, SecurityBoundary,
-    TranslationDomainBoundary, TranslationState,
+    FabricRoute, IrqDomainBoundary, IrqDomainState, PcieFunctionBoundary, PcieFunctionRouting,
+    SecurityBoundary, TranslationDomainBoundary, TranslationState,
 };
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::function_reset::{FunctionResetLookup, FunctionResetSink};
 use rhetsim_core::iommu::{DomainId, IommuPerms};
 use rhetsim_core::irq::MsiDesc;
 use rhetsim_core::security::MemSecurity;
@@ -33,6 +34,7 @@ pub(crate) struct BoundarySet {
     pcie_routing: BTreeMap<String, Arc<PcieFunctionRouting>>,
     dma_ports: Arc<DmaPortRegistry>,
     dma_targets: Vec<DmaPortTarget>,
+    pcie_reset: Arc<PcieResetRegistry>,
 }
 
 /// Where a DMA port's accesses must land.
@@ -40,6 +42,20 @@ struct DmaPortTarget {
     port: String,
     domain: DomainPath,
     bus: Option<String>,
+}
+
+/// Function-reset routing keyed by `pcie_function` boundary id.
+#[derive(Default)]
+struct PcieResetRegistry {
+    routing: BTreeMap<String, Arc<PcieFunctionRouting>>,
+}
+
+impl FunctionResetLookup for PcieResetRegistry {
+    fn function_reset(&self, boundary: &str) -> Option<Arc<dyn FunctionResetSink>> {
+        self.routing
+            .get(boundary)
+            .map(|routing| Arc::clone(routing) as Arc<dyn FunctionResetSink>)
+    }
 }
 
 fn perms(perms: IommuPermsDesc) -> IommuPerms {
@@ -76,7 +92,59 @@ impl BoundarySet {
     /// Build boundary runtimes and distribute side views to their domains.
     pub(crate) fn build(expanded: &ExpandedManifest, plans: &[DomainPlan<'_>]) -> OmniResult<Self> {
         let mut set = Self::default();
+        // Translation and IRQ domain state must exist before a PCIe function
+        // or a DMA port references it, so build the shared state in a prepass
+        // and let the runtime loop attach it.
         let mut translations: BTreeMap<String, Arc<TranslationState>> = BTreeMap::new();
+        let mut irq_domains: BTreeMap<String, Arc<IrqDomainState>> = BTreeMap::new();
+        for desc in &expanded.boundaries {
+            match desc.kind {
+                BoundaryKind::TranslationDomain => {
+                    let state = Arc::new(TranslationState::new());
+                    if let Some(translation) = &desc.translation {
+                        for stream in &translation.streams {
+                            state.attach(stream.id, DomainId(stream.id))?;
+                        }
+                        for mapping in &translation.mappings {
+                            state.attach(mapping.stream, DomainId(mapping.stream))?;
+                            state.map(
+                                mapping.stream,
+                                mapping.iova_start,
+                                mapping.iova_end,
+                                mapping.pa_start,
+                                perms(mapping.perms),
+                            )?;
+                        }
+                    }
+                    translations.insert(desc.id.clone(), state);
+                }
+                BoundaryKind::IrqDomain => {
+                    let (intid_base, vectors) = desc
+                        .irq_domain
+                        .as_ref()
+                        .map(|irq| (irq.intid_base, irq.vectors))
+                        .unwrap_or((0, 0));
+                    let state = Arc::new(IrqDomainState::new(intid_base, vectors));
+                    if let Some(irq) = &desc.irq_domain {
+                        for route in &irq.routes {
+                            state.program(
+                                route.stream,
+                                route.vector,
+                                route.intid,
+                                MsiDesc {
+                                    addr: 0,
+                                    data: route.intid,
+                                    vector: route.vector,
+                                },
+                                None,
+                            )?;
+                        }
+                    }
+                    irq_domains.insert(desc.id.clone(), state);
+                }
+                _ => {}
+            }
+        }
         for desc in &expanded.boundaries {
             let [side_desc_a, side_desc_b] = desc.sides.as_slice() else {
                 return Err(OmniError::InvalidConfig(format!(
@@ -131,7 +199,17 @@ impl BoundarySet {
                         .as_ref()
                         .and_then(|pcie| pcie.stream_id)
                         .unwrap_or(0);
-                    let routing = Arc::new(PcieFunctionRouting::new(None, None, stream));
+                    let translation = desc
+                        .pcie
+                        .as_ref()
+                        .and_then(|pcie| pcie.translation.as_ref())
+                        .and_then(|id| translations.get(id).cloned());
+                    let irq = desc
+                        .pcie
+                        .as_ref()
+                        .and_then(|pcie| pcie.irq_domain.as_ref())
+                        .and_then(|id| irq_domains.get(id).cloned());
+                    let routing = Arc::new(PcieFunctionRouting::new(translation, irq, stream));
                     let mut boundary = PcieFunctionBoundary::new(
                         BoundaryId::new(desc.id.clone()),
                         [side_a, side_b],
@@ -183,31 +261,16 @@ impl BoundarySet {
                         resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
                     let side_b =
                         resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
-                    let boundary = TranslationDomainBoundary::new(
-                        BoundaryId::new(desc.id.clone()),
-                        [side_a, side_b],
-                    );
-                    if let Some(translation) = &desc.translation {
-                        for stream in &translation.streams {
-                            boundary
-                                .translation()
-                                .attach(stream.id, DomainId(stream.id))?;
-                        }
-                        for mapping in &translation.mappings {
-                            boundary
-                                .translation()
-                                .attach(mapping.stream, DomainId(mapping.stream))?;
-                            boundary.translation().map(
-                                mapping.stream,
-                                mapping.iova_start,
-                                mapping.iova_end,
-                                mapping.pa_start,
-                                perms(mapping.perms),
-                            )?;
-                        }
-                    }
-                    translations.insert(desc.id.clone(), Arc::clone(boundary.translation()));
-                    set.runtimes.push(Box::new(boundary));
+                    let state = translations
+                        .get(&desc.id)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(TranslationState::new()));
+                    set.runtimes
+                        .push(Box::new(TranslationDomainBoundary::with_state(
+                            BoundaryId::new(desc.id.clone()),
+                            [side_a, side_b],
+                            state,
+                        )));
                 }
                 BoundaryKind::IrqDomain => {
                     let side_a =
@@ -219,28 +282,15 @@ impl BoundarySet {
                         .as_ref()
                         .map(|irq| (irq.intid_base, irq.vectors))
                         .unwrap_or((0, 0));
-                    let boundary = IrqDomainBoundary::new(
+                    let state = irq_domains
+                        .get(&desc.id)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(IrqDomainState::new(intid_base, vectors)));
+                    set.runtimes.push(Box::new(IrqDomainBoundary::with_state(
                         BoundaryId::new(desc.id.clone()),
                         [side_a, side_b],
-                        intid_base,
-                        vectors,
-                    );
-                    if let Some(irq) = &desc.irq_domain {
-                        for route in &irq.routes {
-                            boundary.irq().program(
-                                route.stream,
-                                route.vector,
-                                route.intid,
-                                MsiDesc {
-                                    addr: 0,
-                                    data: route.intid,
-                                    vector: route.vector,
-                                },
-                                None,
-                            )?;
-                        }
-                    }
-                    set.runtimes.push(Box::new(boundary));
+                        state,
+                    )));
                 }
                 BoundaryKind::SecurityDomain => {
                     let side_a =
@@ -328,12 +378,20 @@ impl BoundarySet {
             }
         }
         set.dma_ports = Arc::new(dma_ports);
+        set.pcie_reset = Arc::new(PcieResetRegistry {
+            routing: set.pcie_routing.clone(),
+        });
         Ok(set)
     }
 
     /// Registry handed to `RealizeCtx` and exposed on the platform.
     pub(crate) fn dma_registry(&self) -> Arc<DmaPortRegistry> {
         Arc::clone(&self.dma_ports)
+    }
+
+    /// Function-reset routing handed to component factories.
+    pub(crate) fn function_reset_registry(&self) -> Arc<dyn FunctionResetLookup> {
+        Arc::clone(&self.pcie_reset) as Arc<dyn FunctionResetLookup>
     }
 
     /// Bind every port to its target domain's memory bus.

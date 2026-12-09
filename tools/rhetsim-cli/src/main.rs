@@ -1831,6 +1831,7 @@ fn build_boot_uart(
         fidelity,
         manifest_dir,
         mem_bus: None,
+        function_reset: None,
         clock: None,
         trace_sink: None,
     };
@@ -1880,6 +1881,7 @@ fn build_boot_npu(
         fidelity,
         manifest_dir,
         mem_bus: None,
+        function_reset: None,
         clock: None,
         trace_sink: None,
     };
@@ -1923,6 +1925,7 @@ fn build_boot_dram(
         fidelity,
         manifest_dir,
         mem_bus: None,
+        function_reset: None,
         clock: None,
         trace_sink: None,
     };
@@ -5864,7 +5867,8 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         }
         #[cfg(target_arch = "x86_64")]
         "rhetsim-cpu-x86" => {
-            crate::x86_manifest::create(desc, manifest_dir, bus).map_err(OmniError::InvalidConfig)
+            crate::x86_manifest::create(desc, manifest_dir, bus, ctx.function_reset.clone())
+                .map_err(OmniError::InvalidConfig)
         }
         #[cfg(not(target_arch = "x86_64"))]
         "rhetsim-cpu-x86" => Err(OmniError::InvalidConfig(format!(

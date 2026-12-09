@@ -9,8 +9,8 @@ use rhetsim_core::security::SecurityWorld;
 use rhetsim_manifest::{
     BoundaryDesc, BoundaryKind, BoundaryOwner, BoundarySideDesc, BoundarySideId, BoundarySync,
     BusDesc, DmaPortDesc, DomainDesc, ExpandedManifest, ExpandedUnit, IommuPermsDesc,
-    MemTargetDesc, Realizer, StreamDesc, TranslationDomainDesc, TranslationMapDesc,
-    EXPANDED_SCHEMA_VERSION,
+    MemTargetDesc, PcieFunctionDesc, Realizer, StreamDesc, TranslationDomainDesc,
+    TranslationMapDesc, EXPANDED_SCHEMA_VERSION,
 };
 use std::sync::Arc;
 
@@ -145,8 +145,45 @@ fn manifest() -> ExpandedManifest {
                 Vec::new(),
             ),
         ],
-        boundaries: vec![translation],
+        boundaries: vec![translation, pcie_function()],
         power_grants: Vec::new(),
+    }
+}
+
+fn pcie_function() -> BoundaryDesc {
+    BoundaryDesc {
+        id: "dev0.pf".to_string(),
+        kind: BoundaryKind::PcieFunction,
+        owner: BoundaryOwner::Composite,
+        owner_unit: Some("dram0".to_string()),
+        sync: BoundarySync::default(),
+        declarative: false,
+        sides: vec![
+            BoundarySideDesc {
+                domain: "root".to_string(),
+                view: Some("dram0".to_string()),
+                bus: None,
+                window_base: 0,
+                window_size: 0,
+                irq: None,
+                irq_sink: None,
+            },
+            BoundarySideDesc {
+                domain: "dev0".to_string(),
+                view: Some("npu0".to_string()),
+                bus: None,
+                window_base: 0,
+                window_size: 0,
+                irq: None,
+                irq_sink: None,
+            },
+        ],
+        pcie: Some(PcieFunctionDesc {
+            translation: Some("smmu0".to_string()),
+            irq_domain: None,
+            stream_id: Some(7),
+        }),
+        ..BoundaryDesc::default()
     }
 }
 
@@ -258,4 +295,47 @@ fn unmapped_iova_reports_a_translation_fault() {
     });
     assert_eq!(completion.status, DmaStatus::TranslationFault);
     assert_eq!(port.stats().faults, 1);
+}
+
+#[test]
+fn pcie_function_reset_invalidates_the_shared_translation_stream() {
+    let mut platform = platform();
+    let boundary = platform
+        .boundaries
+        .iter_mut()
+        .find(|boundary| boundary.id().as_str() == "dev0.pf")
+        .expect("pcie_function boundary");
+    boundary
+        .reset_function(BoundarySideId::A)
+        .expect("function reset");
+
+    let port = platform
+        .dma_ports
+        .get("dev0.dma0")
+        .expect("translated port");
+    let (completion, _) = port.read(&DmaRequest {
+        iova: 0x1000,
+        len: 4,
+        direction: DmaDirection::Read,
+        world: SecurityWorld::Normal,
+        tag: 5,
+    });
+    assert_eq!(completion.status, DmaStatus::TranslationFault);
+    assert!(
+        platform
+            .dma_ports
+            .get("dev0.dma1")
+            .expect("identity port")
+            .read(&DmaRequest {
+                iova: 0x8000_0000,
+                len: 4,
+                direction: DmaDirection::Read,
+                world: SecurityWorld::Normal,
+                tag: 6,
+            })
+            .0
+            .status
+            == DmaStatus::Ok,
+        "identity port is unaffected by the function reset"
+    );
 }

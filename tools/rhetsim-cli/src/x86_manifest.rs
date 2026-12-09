@@ -8,6 +8,7 @@
 use crate::x86::{DEBUG_EXIT_PORT, DEFAULT_BZIMAGE_CMDLINE, DEFAULT_BZIMAGE_MEMORY};
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::function_reset::{FunctionResetLookup, FunctionResetSink};
 use rhetsim_core::unit::Unit;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
 use rhetsim_cpu_x86::{CpuMode, InnerOsBundle, KvmCpu};
@@ -45,6 +46,7 @@ pub(crate) fn create(
     desc: &UnitDesc,
     manifest_dir: &Path,
     bus: Option<Arc<MemBus>>,
+    function_reset: Option<Arc<dyn FunctionResetLookup>>,
 ) -> Result<Box<dyn Unit>, String> {
     if desc.backend != BackendKind::Kvm {
         return Err(format!("x86 CPU '{}' requires backend = \"kvm\"", desc.id));
@@ -53,7 +55,7 @@ pub(crate) fn create(
         return Err(format!("x86 CPU '{}': /dev/kvm is not available", desc.id));
     }
     if let Some(path) = config_str(&desc.config, &["firmware", "ovmf", "ovmf_fd"]) {
-        return create_firmware(desc, manifest_dir, bus, path);
+        return create_firmware(desc, manifest_dir, bus, path, function_reset);
     }
     let image_path = config_str(&desc.config, &["payload", "kernel"]).ok_or_else(|| {
         format!(
@@ -66,9 +68,9 @@ pub(crate) fn create(
         .map_err(|error| format!("read x86 payload '{}': {error}", image_path.display()))?;
 
     if BzImage::is_bzimage(&image) {
-        create_bzimage(desc, manifest_dir, bus, &image)
+        create_bzimage(desc, manifest_dir, bus, &image, function_reset)
     } else {
-        create_flat(desc, bus, &image)
+        create_flat(desc, bus, &image, function_reset)
     }
 }
 
@@ -83,6 +85,7 @@ struct RiscvSocOptions {
     inner_uart_input: Option<String>,
     firmware: Option<String>,
     vf_net: Option<rhetsim_cpu_x86::NetBackendKind>,
+    flr_boundary: Option<String>,
 }
 
 fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
@@ -99,6 +102,7 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
     let inner_uart_input =
         config_str(&desc.config, &["riscv_soc_inner_uart_input"]).map(str::to_string);
     let firmware = config_str(&desc.config, &["riscv_soc_firmware"]).map(str::to_string);
+    let flr_boundary = config_str(&desc.config, &["riscv_soc_flr_boundary"]).map(str::to_string);
     let vf_net = config_str(&desc.config, &["riscv_soc_vf_net"])
         .map(|value| {
             rhetsim_cpu_x86::NetBackendKind::parse(value).ok_or_else(|| {
@@ -117,10 +121,11 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
             || virtio_inner
             || iommu
             || vdpa
-            || vf_net.is_some())
+            || vf_net.is_some()
+            || flr_boundary.is_some())
     {
         return Err(format!(
-            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_firmware/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa/riscv_soc_vf_net require riscv_soc = true",
+            "x86 CPU '{}': riscv_soc_inner_os/riscv_soc_inner_uart_log/riscv_soc_firmware/riscv_soc_virtio_blk/riscv_soc_virtio_inner/riscv_soc_iommu/riscv_soc_vdpa/riscv_soc_vf_net/riscv_soc_flr_boundary require riscv_soc = true",
             desc.id
         ));
     }
@@ -164,6 +169,29 @@ fn parse_riscv_soc(desc: &UnitDesc) -> Result<RiscvSocOptions, String> {
         inner_uart_input,
         firmware,
         vf_net,
+        flr_boundary,
+    })
+}
+
+fn resolve_flr_sink(
+    desc: &UnitDesc,
+    options: &RiscvSocOptions,
+    function_reset: Option<&Arc<dyn FunctionResetLookup>>,
+) -> Result<Option<Arc<dyn FunctionResetSink>>, String> {
+    let Some(id) = options.flr_boundary.as_deref() else {
+        return Ok(None);
+    };
+    let lookup = function_reset.ok_or_else(|| {
+        format!(
+            "x86 CPU '{}': riscv_soc_flr_boundary '{id}' requires platform function-reset routing",
+            desc.id
+        )
+    })?;
+    lookup.function_reset(id).map(Some).ok_or_else(|| {
+        format!(
+            "x86 CPU '{}': riscv_soc_flr_boundary '{id}' is not a pcie_function boundary",
+            desc.id
+        )
     })
 }
 
@@ -233,6 +261,7 @@ fn create_bzimage(
     manifest_dir: &Path,
     bus: Option<Arc<MemBus>>,
     image: &[u8],
+    function_reset: Option<Arc<dyn FunctionResetLookup>>,
 ) -> Result<Box<dyn Unit>, String> {
     for key in ["mode", "load_addr", "entry", "stack"] {
         if desc.config.get(key).is_some() {
@@ -265,6 +294,7 @@ fn create_bzimage(
     };
     let acpi = config_bool(&desc.config, &["acpi"]).unwrap_or(true);
     let riscv_soc = parse_riscv_soc(desc)?;
+    let flr_sink = resolve_flr_sink(desc, &riscv_soc, function_reset.as_ref())?;
     let virtio_iommu = config_bool(&desc.config, &["virtio_iommu"]).unwrap_or(false);
     if virtio_iommu && riscv_soc.iommu {
         return Err(format!(
@@ -288,6 +318,7 @@ fn create_bzimage(
     }
     .map_err(|error| error.to_string())?;
     crate::x86::attach_timeline(&mut cpu);
+    cpu.set_riscv_soc_flr_sink(flr_sink);
     cpu.set_io_exit_port(DEBUG_EXIT_PORT);
     let viot_iommu_bdf = if riscv_soc.iommu {
         Some(
@@ -425,6 +456,7 @@ fn create_firmware(
     manifest_dir: &Path,
     bus: Option<Arc<MemBus>>,
     path: &str,
+    function_reset: Option<Arc<dyn FunctionResetLookup>>,
 ) -> Result<Box<dyn Unit>, String> {
     let vcpus = config_usize(&desc.config, &["vcpus", "cpu_count", "smp"]).unwrap_or(1);
     if !(1..=64).contains(&vcpus) {
@@ -445,6 +477,7 @@ fn create_firmware(
     })?;
     let virtio_iommu = config_bool(&desc.config, &["virtio_iommu"]).unwrap_or(false);
     let riscv_soc = parse_riscv_soc(desc)?;
+    let flr_sink = resolve_flr_sink(desc, &riscv_soc, function_reset.as_ref())?;
     if virtio_iommu && riscv_soc.iommu {
         return Err(format!(
             "x86 CPU '{}': virtio_iommu and riscv_soc_iommu are mutually exclusive",
@@ -454,6 +487,7 @@ fn create_firmware(
     let mut cpu = KvmCpu::new_with_irqchip_firmware(&desc.id, memory, vcpus, &firmware)
         .map_err(|error| format!("x86 CPU '{}': {error}", desc.id))?;
     crate::x86::attach_timeline(&mut cpu);
+    cpu.set_riscv_soc_flr_sink(flr_sink);
     if virtio_iommu {
         // The boot disk must stay outside the IOMMU: OVMF does not drive it.
         attach_virtio_disks(&mut cpu, desc, manifest_dir)?;
@@ -498,6 +532,7 @@ fn create_flat(
     desc: &UnitDesc,
     bus: Option<Arc<MemBus>>,
     image: &[u8],
+    _function_reset: Option<Arc<dyn FunctionResetLookup>>,
 ) -> Result<Box<dyn Unit>, String> {
     for key in ["initrd", "cmdline", "append"] {
         if desc.config.get(key).is_some() {

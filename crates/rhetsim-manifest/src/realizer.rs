@@ -97,6 +97,8 @@ pub struct UnitBuildCtx<'a> {
     pub manifest_dir: &'a Path,
     /// 该单元作为 initiator 的 MemBus（若参与内存总线）。
     pub mem_bus: Option<Arc<MemBus>>,
+    /// Function-reset routing for `pcie_function` consumers.
+    pub function_reset: Option<Arc<dyn rhetsim_core::function_reset::FunctionResetLookup>>,
     /// Realizer 为该单元解析出的实际模型保真等级。
     pub fidelity: FidelityLevel,
 }
@@ -1011,6 +1013,7 @@ impl Realizer {
                 fidelity: level,
                 manifest_dir,
                 mem_bus: None,
+                function_reset: None,
                 clock: self.clock.clone(),
                 trace_sink: self.trace_sink.clone(),
             };
@@ -1053,6 +1056,7 @@ impl Realizer {
                 fidelity: level,
                 manifest_dir,
                 mem_bus: None,
+                function_reset: None,
                 clock: self.clock.clone(),
                 trace_sink: self.trace_sink.clone(),
             };
@@ -1246,6 +1250,7 @@ impl Realizer {
                 fidelity: level,
                 manifest_dir,
                 mem_bus,
+                function_reset: Some(boundary_set.function_reset_registry()),
                 clock: self.clock.clone(),
                 trace_sink: self.trace_sink.clone(),
             };

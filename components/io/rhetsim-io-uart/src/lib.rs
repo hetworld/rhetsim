@@ -744,6 +744,7 @@ mod class_tests {
                 fidelity: FidelityLevel::Functional,
                 manifest_dir: std::path::Path::new("."),
                 mem_bus: None,
+                function_reset: None,
                 clock: None,
                 trace_sink: None,
             };

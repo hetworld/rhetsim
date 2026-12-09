@@ -82,6 +82,34 @@ fn fold_expanded(
         .iter()
         .find(|domain| domain.id == "root")
         .ok_or_else(|| "DC-1 manifest has no root domain".to_string())?;
+    let dpu = expanded
+        .domains
+        .iter()
+        .find(|domain| domain.id == dpu_id)
+        .ok_or_else(|| format!("boundary '{}' names unknown domain '{dpu_id}'", boundary.id))?;
+    let has_host = root.units.iter().any(|unit| unit.kind == HOST_KIND);
+    let has_adapter = dpu.units.iter().any(|unit| unit.kind == ADAPTER_KIND);
+    match (has_host, has_adapter) {
+        (false, false) => {
+            // A heterogeneous boundary that is not the DC-1 host/DPU pair
+            // (for example a DC-2 AP/composite topology) keeps its authored
+            // form; the generic realizer owns it.
+            return Ok((expanded.clone(), None));
+        }
+        (false, true) => {
+            return Err(format!(
+                "domain '{dpu_id}' contains a {ADAPTER_KIND} unit but the root domain has no \
+                 {HOST_KIND} unit; remove the pcie_function boundary or add the x86 host"
+            ));
+        }
+        (true, false) => {
+            return Err(format!(
+                "the root domain contains a {HOST_KIND} unit but child domain '{dpu_id}' has no \
+                 {ADAPTER_KIND} unit; remove the pcie_function boundary or add the DPU adapter"
+            ));
+        }
+        (true, true) => {}
+    }
     let hosts: Vec<_> = root
         .units
         .iter()
@@ -102,16 +130,6 @@ fn fold_expanded(
         ));
     }
 
-    let dpu = expanded
-        .domains
-        .iter()
-        .find(|domain| domain.id == dpu_id)
-        .ok_or_else(|| {
-            format!(
-                "DC-1 boundary '{}' names unknown domain '{dpu_id}'",
-                boundary.id
-            )
-        })?;
     if dpu.parent.as_deref() != Some("root") {
         return Err(format!(
             "DC-1 domain '{dpu_id}' must be a direct child of root"
@@ -178,6 +196,7 @@ fn fold_expanded(
         .as_object_mut()
         .expect("host config was normalized above");
     host_config.insert("riscv_soc".to_string(), json!(true));
+    host_config.insert("riscv_soc_flr_boundary".to_string(), json!(boundary.id));
     for (source, target) in MAPPING {
         if let Some(value) = config.get(source) {
             host_config.insert(target.to_string(), value.clone());
@@ -284,6 +303,7 @@ view = "soc0"
         );
         assert_eq!(config["riscv_soc_virtio_inner"], json!(true));
         assert_eq!(config["riscv_soc_virtio_blk"], json!(true));
+        assert_eq!(config["riscv_soc_flr_boundary"], json!("dpu-pf"));
         assert!(host_config(&authored).get("riscv_soc").is_none());
     }
 
@@ -302,6 +322,70 @@ view = "soc0"
         );
         let error = fold(&expanded(&text)).expect_err("inline riscv_soc");
         assert!(error.contains("already declares riscv_soc"), "{error}");
+    }
+
+    const DC2_ARM: &str = r#"
+schema_version = 2
+name = "dc2"
+
+[[domains]]
+id = "root"
+execution = { local = "host_driven" }
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-arm"
+
+[[domains]]
+id = "accel0"
+parent = "root"
+execution = { local = "free_running" }
+
+[[domains.units]]
+id = "npu0"
+kind = "rhetsim-accel-npu"
+
+[[boundaries]]
+id = "accel0.pf"
+kind = "pcie_function"
+owner = "composite"
+
+[[boundaries.sides]]
+domain = "root"
+view = "cpu0"
+
+[[boundaries.sides]]
+domain = "accel0"
+view = "npu0"
+"#;
+
+    #[test]
+    fn non_dc1_pcie_function_is_returned_unchanged() {
+        let authored = expanded(DC2_ARM);
+        let (folded, binding) = fold(&authored).expect("fold");
+        assert!(binding.is_none(), "DC-2 ARM is not the DC-1 topology");
+        assert!(host_config(&folded).get("riscv_soc").is_none());
+    }
+
+    #[test]
+    fn pcie_function_with_only_a_host_reports_an_actionable_error() {
+        let text = DC1.replace(
+            "kind = \"rhetsim-accel-dpu\"",
+            "kind = \"rhetsim-accel-npu\"",
+        );
+        let error = fold(&expanded(&text)).expect_err("half a DC-1 topology");
+        assert!(error.contains("has no"), "{error}");
+        assert!(error.contains("rhetsim-accel-dpu"), "{error}");
+    }
+
+    #[test]
+    fn pcie_function_with_only_an_adapter_reports_an_actionable_error() {
+        let text = DC2_ARM.replace(
+            "kind = \"rhetsim-accel-npu\"",
+            "kind = \"rhetsim-accel-dpu\"",
+        );
+        let error = fold(&expanded(&text)).expect_err("half a DC-1 topology");
+        assert!(error.contains("no rhetsim-cpu-x86"), "{error}");
     }
 
     #[test]

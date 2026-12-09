@@ -32,6 +32,9 @@ pub struct ComponentBuildCtx<'a> {
     pub manifest_dir: &'a Path,
     /// DMA/initiator memory bus, if the component participates in one.
     pub mem_bus: Option<Arc<MemBus>>,
+    /// Function-reset routing, when the platform hosts `pcie_function`
+    /// boundaries.
+    pub function_reset: Option<Arc<dyn rhetsim_core::function_reset::FunctionResetLookup>>,
     /// Deterministic virtual clock provided by the platform.
     pub clock: Option<Clock>,
     /// Optional trace sink for tests and tooling.

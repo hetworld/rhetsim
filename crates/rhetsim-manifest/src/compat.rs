@@ -55,6 +55,7 @@ fn legacy_unit_class(
                 desc: &desc,
                 manifest_dir: ctx.manifest_dir,
                 mem_bus: ctx.mem_bus.clone(),
+                function_reset: ctx.function_reset.clone(),
                 fidelity: ctx.fidelity,
             };
             (registered.factory)(&legacy_ctx)
@@ -85,6 +86,7 @@ fn legacy_memory_class(
                 desc: &desc,
                 manifest_dir: ctx.manifest_dir,
                 mem_bus: ctx.mem_bus.clone(),
+                function_reset: ctx.function_reset.clone(),
                 fidelity: ctx.fidelity,
             };
             let target = (registered.factory)(&legacy_ctx)?;
