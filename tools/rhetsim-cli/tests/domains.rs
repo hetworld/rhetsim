@@ -1074,6 +1074,68 @@ fn list_units_json_reports_descriptors_and_schema() {
 }
 
 #[test]
+fn legacy_kpu_model_normalizes_to_fidelity_and_warns() {
+    let path = fixture(
+        "legacy-kpu-model",
+        r#"
+name = "legacy-kpu"
+[[units]]
+id = "kpu0"
+kind = "rhetsim-accel-kpu"
+[units.config]
+model = "performance"
+"#,
+    );
+    let output = run(&[path.to_str().expect("path"), "--print-expanded"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("fidelity = \"balanced\""),
+        "expanded manifest should carry the derived fidelity:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("deprecated") && stderr.contains("fidelity"),
+        "expected a deprecation warning, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fidelity_for_overrides_a_unit_kind() {
+    let path = fixture(
+        "fidelity-for",
+        r#"
+name = "fidelity-for"
+[[units]]
+id = "kpu0"
+kind = "rhetsim-accel-kpu"
+fidelity = "functional"
+[[units]]
+id = "ai2d0"
+kind = "rhetsim-accel-ai2d"
+fidelity = "functional"
+"#,
+    );
+    let output = run(&[
+        path.to_str().expect("path"),
+        "--print-expanded",
+        "--fidelity-for",
+        "rhetsim-accel-kpu=approximate",
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("fidelity = \"approximate\""),
+        "KPU should take the per-kind override:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("fidelity = \"functional\""),
+        "AI2D should keep its manifest fidelity:\n{stdout}"
+    );
+}
+
+#[test]
 fn print_models_reports_families_guarantees_and_metrics() {
     let output = run(&["--print-models", "--json"]);
     let stderr = String::from_utf8_lossy(&output.stderr);

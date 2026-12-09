@@ -61,26 +61,26 @@ base = 0x80200000
 
 # K230 KPU ("gnne") configuration window and AI2D engine. The vendor kernel
 # drivers are IRQ/poll shims; user space programs the registers through
-# /dev/mem MMIO. `model = "performance"` selects the pure-performance device
-# behind the same MMIO contract (delayed completion, no functional outputs);
-# the default remains the functional golden model.
+# /dev/mem MMIO. `fidelity` selects the model family behind the same MMIO
+# contract: "functional" is the golden model, "loose"/"approximate" select
+# the delayed-completion performance model (no functional outputs).
 [[units]]
-id   = "kpu0"
-kind = "rhetsim-accel-kpu"
+id       = "kpu0"
+kind     = "rhetsim-accel-kpu"
+fidelity = "functional"
 [units.config]
 base         = 0x80400000
 initiator_id = 2
-model        = "functional"
 
 [[units]]
-id   = "ai2d0"
-kind = "rhetsim-accel-ai2d"
-# `model = "performance"` selects the pure-performance AI2D device: same
-# MMIO/IRQ 191 contract, delayed completion, no output writes.
+id       = "ai2d0"
+kind     = "rhetsim-accel-ai2d"
+# Same MMIO/IRQ 191 contract; `fidelity = "loose"` selects the performance
+# model with delayed completion and no output writes.
+fidelity = "functional"
 [units.config]
 base         = 0x80400C00
 initiator_id = 3
-model        = "functional"
 
 # Media pipeline: CSI/VI, ISP and the DeWarp/VSE frame writer. The VSE writes
 # synthetic frames into the VB buffers the kernel programs and raises the
