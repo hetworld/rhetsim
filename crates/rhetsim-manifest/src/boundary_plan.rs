@@ -8,11 +8,13 @@
 use crate::expanded::{
     BoundaryDesc, BoundarySideDesc, DomainPlan, ExpandedManifest, IommuPermsDesc,
 };
+use crate::realizer::DomainRuntime;
 use rhetsim_component::registry::DomainPath;
 use rhetsim_component::{
     Boundary, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId, ChannelBoundary,
-    ChannelBuild, DeclarativeBoundary, FabricPortBoundary, FabricRoute, IrqDomainBoundary,
-    PcieFunctionBoundary, PcieFunctionRouting, SecurityBoundary, TranslationDomainBoundary,
+    ChannelBuild, DeclarativeBoundary, DmaPort, DmaPortRegistry, DmaRequester, FabricPortBoundary,
+    FabricRoute, IrqDomainBoundary, PcieFunctionBoundary, PcieFunctionRouting, SecurityBoundary,
+    TranslationDomainBoundary, TranslationState,
 };
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::iommu::{DomainId, IommuPerms};
@@ -29,6 +31,15 @@ pub(crate) struct BoundarySet {
     runtimes: Vec<Box<dyn Boundary>>,
     bindings: BTreeMap<DomainPath, Vec<BoundaryViewBinding>>,
     pcie_routing: BTreeMap<String, Arc<PcieFunctionRouting>>,
+    dma_ports: Arc<DmaPortRegistry>,
+    dma_targets: Vec<DmaPortTarget>,
+}
+
+/// Where a DMA port's accesses must land.
+struct DmaPortTarget {
+    port: String,
+    domain: DomainPath,
+    bus: Option<String>,
 }
 
 fn perms(perms: IommuPermsDesc) -> IommuPerms {
@@ -65,6 +76,7 @@ impl BoundarySet {
     /// Build boundary runtimes and distribute side views to their domains.
     pub(crate) fn build(expanded: &ExpandedManifest, plans: &[DomainPlan<'_>]) -> OmniResult<Self> {
         let mut set = Self::default();
+        let mut translations: BTreeMap<String, Arc<TranslationState>> = BTreeMap::new();
         for desc in &expanded.boundaries {
             let [side_desc_a, side_desc_b] = desc.sides.as_slice() else {
                 return Err(OmniError::InvalidConfig(format!(
@@ -194,6 +206,7 @@ impl BoundarySet {
                             )?;
                         }
                     }
+                    translations.insert(desc.id.clone(), Arc::clone(boundary.translation()));
                     set.runtimes.push(Box::new(boundary));
                 }
                 BoundaryKind::IrqDomain => {
@@ -247,7 +260,118 @@ impl BoundarySet {
                 }
             }
         }
+
+        // 2. Boundary-owned DMA ports. Translation states are complete now,
+        // so ports may reference any TranslationDomain declared on any
+        // boundary. Target buses are bound after the domains are realized.
+        let mut dma_ports = DmaPortRegistry::new();
+        for desc in &expanded.boundaries {
+            for port in &desc.dma_ports {
+                let requester_side = port.requester_side.index();
+                let target_side = port.target_side.index();
+                let requester_plan = plan_for(plans, &desc.sides[requester_side].domain)
+                    .ok_or_else(|| {
+                        OmniError::InvalidConfig(format!(
+                            "DMA port '{}': unknown requester domain '{}'",
+                            port.id, desc.sides[requester_side].domain
+                        ))
+                    })?;
+                let target_plan =
+                    plan_for(plans, &desc.sides[target_side].domain).ok_or_else(|| {
+                        OmniError::InvalidConfig(format!(
+                            "DMA port '{}': unknown target domain '{}'",
+                            port.id, desc.sides[target_side].domain
+                        ))
+                    })?;
+                let translation = match &port.translation {
+                    Some(id) => Some(translations.get(id).cloned().ok_or_else(|| {
+                        OmniError::InvalidConfig(format!(
+                            "DMA port '{}': unknown translation domain '{id}'",
+                            port.id
+                        ))
+                    })?),
+                    None if port.identity => None,
+                    None => {
+                        return Err(OmniError::InvalidConfig(format!(
+                            "DMA port '{}': set `identity` or reference a translation domain",
+                            port.id
+                        )))
+                    }
+                };
+                let view = if matches!(
+                    desc.kind,
+                    BoundaryKind::FabricPort
+                        | BoundaryKind::TranslationDomain
+                        | BoundaryKind::IrqDomain
+                        | BoundaryKind::SecurityDomain
+                ) {
+                    String::new()
+                } else {
+                    desc.view_id(&desc.sides[requester_side])
+                };
+                let requester = DmaRequester {
+                    side: port.requester_side,
+                    domain: requester_plan.path.clone(),
+                    unit: (!view.is_empty()).then(|| requester_plan.path.qualify(&view)),
+                    stream: port.stream_id,
+                };
+                dma_ports.insert(Arc::new(DmaPort::new(
+                    port.id.clone(),
+                    requester,
+                    translation,
+                )));
+                set.dma_targets.push(DmaPortTarget {
+                    port: port.id.clone(),
+                    domain: target_plan.path.clone(),
+                    bus: port.target_bus.clone(),
+                });
+            }
+        }
+        set.dma_ports = Arc::new(dma_ports);
         Ok(set)
+    }
+
+    /// Registry handed to `RealizeCtx` and exposed on the platform.
+    pub(crate) fn dma_registry(&self) -> Arc<DmaPortRegistry> {
+        Arc::clone(&self.dma_ports)
+    }
+
+    /// Bind every port to its target domain's memory bus.
+    ///
+    /// Domains that were reserved for an adapter (or not realized yet, such
+    /// as the root in the child-domain boot path) leave the port unbound and
+    /// not-ready; a warning records the reason.
+    pub(crate) fn bind_dma_buses(&self, domains: &[DomainRuntime]) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for target in &self.dma_targets {
+            let Some(port) = self.dma_ports.get(&target.port) else {
+                continue;
+            };
+            let Some(runtime) = domains.iter().find(|runtime| runtime.path == target.domain) else {
+                warnings.push(format!(
+                    "DMA port '{}': target domain '{}' was not realized; port stays not-ready",
+                    target.port,
+                    target.domain.as_str()
+                ));
+                continue;
+            };
+            let bus = match target.bus.as_deref() {
+                Some(id) => runtime.buses.mem_buses.get(id).cloned(),
+                None if runtime.buses.mem_buses.len() == 1 => {
+                    runtime.buses.mem_buses.values().next().cloned()
+                }
+                None => None,
+            };
+            match bus {
+                Some(bus) => port.attach_target(bus),
+                None => warnings.push(format!(
+                    "DMA port '{}': target domain '{}' has no unique memory bus; port stays not-ready",
+                    target.port,
+                    target.domain.as_str()
+                )),
+            }
+        }
+        warnings
     }
 
     /// Function-reset routing state for a PCIe boundary.
@@ -292,6 +416,10 @@ fn binding(
         irq_sink: side.irq_sink,
         unit: Some(unit),
     }
+}
+
+fn plan_for<'p, 'm>(plans: &'p [DomainPlan<'m>], domain: &str) -> Option<&'p DomainPlan<'m>> {
+    plans.iter().find(|plan| plan.domain.id == domain)
 }
 
 fn resolve_side(

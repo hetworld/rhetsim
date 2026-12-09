@@ -17,9 +17,9 @@ use crate::validator::Validator;
 use rhetsim_component::class::{ComponentClass, ComponentFactory};
 use rhetsim_component::{
     Boundary, BoundaryCapabilities, BoundarySideId, Clock, Component, ComponentBuildCtx,
-    ComponentCatalog, DomainPath, DomainPowerState, ExecutionBinding, ExecutionScope, PowerAction,
-    PowerGrant, PowerManager, ResolvedExecution, ScopeId, ScopeOrigin, ScopedUnitRegistry,
-    TraceSink,
+    ComponentCatalog, DmaPortRegistry, DomainPath, DomainPowerState, ExecutionBinding,
+    ExecutionScope, PowerAction, PowerGrant, PowerManager, ResolvedExecution, ScopeId, ScopeOrigin,
+    ScopedUnitRegistry, TraceSink,
 };
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -313,6 +313,8 @@ pub struct ChildDomains {
     pub root_views: Vec<BootBoundaryView>,
     /// Boundary runtimes; unarmed until the boot path installs root views.
     pub boundaries: Vec<Box<dyn Boundary>>,
+    /// Boundary-owned DMA ports, keyed by port id.
+    pub dma_ports: Arc<DmaPortRegistry>,
     /// Power state and authorization metadata for the boot path.
     pub power: PowerManager,
     /// Qualified unit id -> resolved model fidelity.
@@ -389,6 +391,8 @@ pub struct Platform {
     pub scopes: Vec<ExecutionScope>,
     /// Platform-owned boundaries, in declaration order.
     pub boundaries: Vec<Box<dyn Boundary>>,
+    /// Boundary-owned DMA ports, keyed by port id.
+    pub dma_ports: Arc<DmaPortRegistry>,
     /// Platform power state and authorization authority.
     pub power: PowerManager,
     pub boot: BootDesc,
@@ -916,7 +920,9 @@ impl Realizer {
             &scope_plan,
             &mut boundary_set,
         )?;
+        warnings.extend(boundary_set.bind_dma_buses(&domains));
         boundary_set.arm()?;
+        let dma_ports = boundary_set.dma_registry();
         let power = build_power_manager(expanded, &plans)?;
 
         let manifest = match author {
@@ -932,6 +938,7 @@ impl Realizer {
             domains,
             scopes: scope_plan.into_scopes(),
             boundaries: boundary_set.into_boundaries(),
+            dma_ports,
             power,
             boot: expanded.root_boot().cloned().unwrap_or_default(),
             manifest,
@@ -1269,7 +1276,7 @@ impl Realizer {
                 let mut ctx = RealizeCtx {
                     mem_space: None,
                     mem_bus,
-                    dma_ports: None,
+                    dma_ports: Some(boundary_set.dma_registry()),
                     irq_router: &mut irq_router,
                     registry: &unit_reg,
                 };
@@ -1364,7 +1371,9 @@ impl Realizer {
                 &mut boundary_set,
             )?);
         }
+        warnings.extend(boundary_set.bind_dma_buses(&domains));
         boundary_set.arm()?;
+        let dma_ports = boundary_set.dma_registry();
         let power = build_power_manager(expanded, &plans)?;
         let manifest = expanded.root_manifest().ok_or_else(|| {
             rhetsim_core::error::OmniError::RealizeFailed(
@@ -1376,6 +1385,7 @@ impl Realizer {
             domains,
             scopes: scope_plan.into_scopes(),
             boundaries: boundary_set.into_boundaries(),
+            dma_ports,
             power,
             boot: expanded.root_boot().cloned().unwrap_or_default(),
             manifest,
@@ -1447,6 +1457,7 @@ impl Realizer {
             &scope_plan,
             &mut boundary_set,
         )?;
+        warnings.extend(boundary_set.bind_dma_buses(&domains));
 
         let mut boot_domains = Vec::new();
         for plan in plans.iter().filter(|plan| booted.contains(&plan.path)) {
@@ -1475,6 +1486,7 @@ impl Realizer {
             .into_iter()
             .map(BootBoundaryView::from_binding)
             .collect();
+        let dma_ports = boundary_set.dma_registry();
         let boundaries = boundary_set.into_boundaries();
         let power = build_power_manager(expanded, &plans)?;
 
@@ -1484,6 +1496,7 @@ impl Realizer {
             scopes: scope_plan.into_scopes(),
             root_views,
             boundaries,
+            dma_ports,
             power,
             fidelity,
             requested_fidelity,
