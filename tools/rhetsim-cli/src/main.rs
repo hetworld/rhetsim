@@ -2,6 +2,7 @@
 
 mod args;
 mod boot_power;
+mod boot_sequence;
 mod child_boot;
 mod dc1_adapter;
 mod em1_adapter;
@@ -630,7 +631,11 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        print_boot_plan(&plan, &expanded.name);
+        let steps = expanded
+            .root_boot()
+            .map(|boot| boot.sequence.as_slice())
+            .unwrap_or(&[]);
+        print_boot_plan(&plan, &expanded.name, steps);
         return;
     }
 
@@ -3760,6 +3765,31 @@ pub(crate) fn boot_riscv_linux(
                 std::process::exit(1);
             }
         };
+        if !boot.sequence.is_empty() {
+            let mut backend = boot_sequence::CliBootBackend {
+                children: &active_children,
+                machines: &mut child_machines,
+                scopes: &mut child_scopes,
+                power: &mut power,
+                boundaries: &mut boundaries,
+                logs: &mut child_logs,
+                console_out: &mut console_out,
+                all_output: &mut all_output,
+                manifest_dir,
+                jit: !jit_disabled,
+                root_released: false,
+            };
+            if let Err(error) = rhetsim_runtime::BootSequencer::run(&mut backend, &boot.sequence) {
+                error!(target: "boot", "boot sequence: {error}");
+                std::process::exit(1);
+            }
+            info!(
+                target: "boot",
+                "boot sequence: {} step(s) complete (root_released={})",
+                boot.sequence.len(),
+                backend.root_released
+            );
+        }
         let bus = Arc::new(bus);
         if let Some(npu) = &npu_unit {
             if let Err(err) = realize_boot_unit(
@@ -5103,10 +5133,8 @@ fn component_registry() -> ComponentRegistry {
 
     // SRAM is a catalog class (`rhetsim-mem-sram`); GDDR still comes from the
     // legacy memory factory until it has one.
-    for kind in ["rhetsim-mem-gddr"] {
-        let desc = ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE);
-        registry.register_memory(desc, Box::new(create_mem_target));
-    }
+    let desc = ComponentDesc::new("rhetsim-mem-gddr", version, UnitCaps::ADDRESSABLE);
+    registry.register_memory(desc, Box::new(create_mem_target));
 
     for kind in [
         "rhetsim-cpu-riscv",
@@ -5397,8 +5425,9 @@ fn print_power(
             .domain_scope(&plan.path)
             .map(|id| id.to_string())
             .unwrap_or_else(|| "-".to_string());
+        let initial = plan.domain.initial_power.name();
         println!(
-            "  {}  always_on={}  scope={scope}  initial=on",
+            "  {}  always_on={}  scope={scope}  initial={initial}",
             plan.path.as_str(),
             plan.domain.always_on
         );
@@ -5418,9 +5447,45 @@ fn print_power(
             grant.target
         );
     }
+    let steps = expanded
+        .root_boot()
+        .map(|boot| boot.sequence.as_slice())
+        .unwrap_or(&[]);
+    print_boot_sequence(steps);
 }
 
-fn print_boot_plan(plan: &rhetsim_manifest::BootAssetPlan, name: &str) {
+fn print_boot_sequence(steps: &[rhetsim_core::unit::BootStep]) {
+    println!("Boot sequence ({} step(s)):", steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        use rhetsim_core::unit::BootStep;
+        let text = match step {
+            BootStep::PowerOn { domain } => format!("power_on {domain}"),
+            BootStep::PowerOff { domain } => format!("power_off {domain}"),
+            BootStep::Reset { domain } => format!("reset {domain}"),
+            BootStep::LoadFirmware { domain } => format!("load_firmware {domain}"),
+            BootStep::WaitReady {
+                domain,
+                boundary,
+                side,
+                register,
+                value,
+                timeout_steps,
+            } => format!(
+                "wait_ready {domain} boundary={boundary} side={} register={register} value={value:#x} timeout={timeout_steps}",
+                side.name()
+            ),
+            BootStep::Release { domain } => format!("release {domain}"),
+            BootStep::Delay { steps } => format!("delay {steps}"),
+        };
+        println!("  {index}  {text}");
+    }
+}
+
+fn print_boot_plan(
+    plan: &rhetsim_manifest::BootAssetPlan,
+    name: &str,
+    steps: &[rhetsim_core::unit::BootStep],
+) {
     println!("Boot asset plan for '{name}':");
     for domain in &plan.domains {
         let source = domain
@@ -5459,6 +5524,7 @@ fn print_boot_plan(plan: &rhetsim_manifest::BootAssetPlan, name: &str) {
     for warning in &plan.warnings {
         println!("  warning: {warning}");
     }
+    print_boot_sequence(steps);
 }
 
 fn execution_binding_name(binding: rhetsim_component::ExecutionBinding) -> String {
