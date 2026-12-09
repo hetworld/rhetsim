@@ -2,6 +2,7 @@
 
 pub(crate) mod child;
 pub(crate) mod children;
+pub(crate) mod console;
 pub(crate) mod plan;
 pub(crate) mod power;
 pub(crate) mod root;
