@@ -76,6 +76,8 @@ pub struct RealizeCtx<'a> {
     pub mem_space: Option<MemSpace>,
     /// 此 Unit 作为 initiator 的 MemBus（DMA/加速器访问客体内存）
     pub mem_bus: Option<Arc<crate::bus::mem_bus::MemBus>>,
+    /// Boundary-owned DMA ports, when the platform hosts any.
+    pub dma_ports: Option<Arc<dyn crate::dma_port::DmaPortLookup>>,
     /// 全局中断路由器引用
     pub irq_router: &'a mut crate::bus::irq_bus::IrqRouter,
     /// 全局 Unit 注册表引用
@@ -88,6 +90,7 @@ impl<'a> RealizeCtx<'a> {
         RealizeCtx {
             mem_space: None,
             mem_bus: self.mem_bus.clone(),
+            dma_ports: self.dma_ports.clone(),
             irq_router: self.irq_router,
             registry: self.registry,
         }

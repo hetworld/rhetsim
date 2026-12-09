@@ -1269,6 +1269,7 @@ impl Realizer {
                 let mut ctx = RealizeCtx {
                     mem_space: None,
                     mem_bus,
+                    dma_ports: None,
                     irq_router: &mut irq_router,
                     registry: &unit_reg,
                 };

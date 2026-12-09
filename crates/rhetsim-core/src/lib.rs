@@ -9,6 +9,7 @@ pub mod checker;
 pub mod coherence;
 pub mod dataflow;
 pub mod diag;
+pub mod dma_port;
 pub mod error;
 pub mod host;
 pub mod iommu;
@@ -33,6 +34,7 @@ pub mod prelude {
     pub use crate::bus::timing_coordinator::{SharedTimingModel, TimingAdvance, TimingCoordinator};
     pub use crate::checker::{Checker, CheckerMode, MemChecker, Violation};
     pub use crate::dataflow::{DataDesc, DataEndpoint, DataOp};
+    pub use crate::dma_port::{DmaFault, DmaPortLookup};
     pub use crate::error::{OmniError, OmniResult};
     pub use crate::host::{ConsoleIo, HostMemory};
     pub use crate::iommu::{DeviceId, DomainId, Iommu, IommuAccess, IommuPerms, IrqRemapTable};

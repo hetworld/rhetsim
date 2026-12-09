@@ -1761,6 +1761,7 @@ pub(crate) fn realize_boot_unit(
     let mut ctx = RealizeCtx {
         mem_space: None,
         mem_bus,
+        dma_ports: None,
         irq_router: &mut irq_router,
         registry: &registry,
     };

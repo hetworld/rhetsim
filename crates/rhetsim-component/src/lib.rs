@@ -16,6 +16,7 @@ pub mod clock;
 pub mod config;
 pub mod context;
 pub mod dma;
+pub mod dma_port;
 pub mod execution;
 pub mod irq;
 pub mod power;
@@ -49,6 +50,10 @@ pub use clock::Clock;
 pub use config::ComponentConfig;
 pub use context::ComponentBuildCtx;
 pub use dma::DmaClient;
+pub use dma_port::{
+    DmaCompletion, DmaDirection, DmaPort, DmaPortClient, DmaPortRegistry, DmaPortStats, DmaRequest,
+    DmaRequester, DmaStatus,
+};
 pub use execution::{ExecutionBinding, ExecutionScopeKind, ResolvedExecution};
 pub use irq::IrqOutput;
 pub use power::{DomainPowerState, PowerAction, PowerGrant, PowerManager, PowerTransition};
@@ -71,6 +76,7 @@ pub mod prelude {
     pub use crate::config::ComponentConfig;
     pub use crate::context::ComponentBuildCtx;
     pub use crate::dma::DmaClient;
+    pub use crate::dma_port::DmaPortClient;
     pub use crate::irq::IrqOutput;
     pub use crate::registry::DomainPath;
     pub use crate::regs::{

@@ -346,10 +346,30 @@ impl MemBus {
             .ok_or(OmniError::AddressNotMapped(addr))
     }
 
-    /// P2 安全检查占位（目前 no-op，保留接口供后续安全世界实现）
-    #[allow(dead_code)]
-    fn check_security(&self, _world: SecurityWorld, _security: MemSecurity) -> OmniResult<()> {
-        Ok(())
+    /// Check that `world` may access the mapping at `addr` as `initiator_id`.
+    ///
+    /// NonSecure memory is open to every world; Secure memory needs the
+    /// Secure or Root world; Realm memory needs the Realm or Root world.
+    pub fn check_security(
+        &self,
+        addr: u64,
+        initiator_id: u32,
+        world: SecurityWorld,
+    ) -> OmniResult<()> {
+        let mapping = self.find(addr, initiator_id)?;
+        let allowed = match mapping.attrs.security {
+            MemSecurity::NonSecure => true,
+            MemSecurity::Secure => matches!(world, SecurityWorld::Secure | SecurityWorld::Root),
+            MemSecurity::Realm => matches!(world, SecurityWorld::Realm | SecurityWorld::Root),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(OmniError::SecurityViolation(
+                format!("{world:?}"),
+                format!("{:?}", mapping.attrs.security),
+            ))
+        }
     }
 }
 
