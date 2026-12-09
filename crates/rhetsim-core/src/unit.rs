@@ -243,6 +243,10 @@ pub trait Unit: Send + Sync {
     fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
         None
     }
+    /// 以 metrics 视图访问此 Unit（统一计数/延迟契约）
+    fn metrics_source(&self) -> Option<&dyn crate::metrics::MetricsSource> {
+        None
+    }
 
     // ── Composite Unit ──────────────────────────────────────
     /// 返回子 Unit 列表（复合单元）

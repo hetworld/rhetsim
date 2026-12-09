@@ -16,6 +16,7 @@ pub mod irq;
 pub mod mem;
 pub mod mem_handle;
 pub mod memory_model;
+pub mod metrics;
 pub mod network;
 pub mod registry;
 pub mod security;
@@ -37,6 +38,7 @@ pub mod prelude {
     pub use crate::irq::{IrqLine, IrqLineSource, IrqSink, IrqSource, MsiSender};
     pub use crate::mem::{MemAccess, MemAccessSize, MemAttrs, MemSpace, MemTarget, MemoryTiming};
     pub use crate::memory_model::{FenceKind, MemoryModel};
+    pub use crate::metrics::{MetricDesc, MetricKind, MetricSample, MetricUnit, MetricsSource};
     pub use crate::registry::UnitRegistry;
     pub use crate::snapshot::{PlatformSnapshot, UnitSnapshot};
     pub use crate::time::{

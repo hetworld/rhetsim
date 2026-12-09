@@ -12,6 +12,9 @@ thiserror = { workspace = true }
 bitflags  = { workspace = true }
 serde     = { workspace = true, optional = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [lints.rust]
 missing_docs = "warn"
 

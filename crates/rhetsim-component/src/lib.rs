@@ -24,6 +24,7 @@ pub mod scope;
 pub mod trace;
 
 pub use rhetsim_core;
+pub use rhetsim_core::metrics::{MetricDesc, MetricKind, MetricSample, MetricUnit, MetricsSource};
 
 pub use boundary::{
     encode_power_status, Boundary, BoundaryCapabilities, BoundaryId, BoundaryKind,
@@ -75,6 +76,9 @@ pub mod prelude {
     pub use rhetsim_core::host::ConsoleIo;
     pub use rhetsim_core::irq::{IrqSink, IrqSourceDesc};
     pub use rhetsim_core::mem::{MemAccessSize, MemTarget};
+    pub use rhetsim_core::metrics::{
+        MetricDesc, MetricKind, MetricSample, MetricUnit, MetricsSource,
+    };
     pub use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 }
 
