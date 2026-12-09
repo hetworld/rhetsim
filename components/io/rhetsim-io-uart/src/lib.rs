@@ -3,15 +3,14 @@
 use rhetsim_component::class::{
     ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
 };
-use rhetsim_component::ComponentConfig;
-use rhetsim_core::backend::timing::FidelityLevel;
-use rhetsim_core::diag::trace as trace_cat;
-use rhetsim_core::error::OmniResult;
-use rhetsim_core::host::ConsoleIo;
-use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
-use rhetsim_core::mem::{MemAccessSize, MemTarget};
-use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
-use rhetsim_core::wake::WakeHook;
+use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_component::rhetsim_core::diag::trace as trace_cat;
+use rhetsim_component::rhetsim_core::error::OmniResult;
+use rhetsim_component::rhetsim_core::host::ConsoleIo;
+use rhetsim_component::rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
+use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_component::rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
+use rhetsim_component::rhetsim_core::wake::WakeHook;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -483,7 +482,7 @@ pub fn register() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rhetsim_core::irq::IrqSink;
+    use rhetsim_component::rhetsim_core::irq::IrqSink;
     use std::sync::Arc;
 
     #[test]
@@ -610,24 +609,28 @@ mod tests {
 }
 
 /// Typed manifest configuration for the 16550-compatible UART.
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(
+    Debug, Clone, Default, serde::Deserialize, serde::Serialize, rhetsim_component::ComponentConfig,
+)]
 #[serde(deny_unknown_fields)]
+#[config(validate = "validate_uart_config")]
 pub struct UartConfig {
+    /// Legacy address hint; the memory bus target owns placement.
+    #[serde(default)]
+    pub base: Option<u64>,
     /// Register stride shift: 0 for byte-spaced 16550, 2 for reg-shift=2.
     #[serde(default)]
     pub reg_shift: u32,
 }
 
-impl ComponentConfig for UartConfig {
-    fn validate(&self) -> Result<(), String> {
-        if self.reg_shift >= 8 {
-            return Err(format!(
-                "reg_shift {} is invalid; expected a shift below 8",
-                self.reg_shift
-            ));
-        }
-        Ok(())
+fn validate_uart_config(config: &UartConfig) -> Result<(), String> {
+    if config.reg_shift >= 8 {
+        return Err(format!(
+            "reg_shift {} is invalid; expected a shift below 8",
+            config.reg_shift
+        ));
     }
+    Ok(())
 }
 
 /// Component class metadata and factory for the UART.

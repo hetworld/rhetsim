@@ -1,0 +1,6 @@
+# Component crates migrated to the CK API. Each entry must depend only on
+# rhetsim-component (plus third-party crates). Add a crate here when it stops
+# using the legacy ComponentRegistry / direct rhetsim-core dependency.
+rhetsim-io-uart
+rhetsim-accel-npu
+rhetsim-mem-dram

@@ -11,10 +11,10 @@ use rhetsim_accel_npu::{
     REG_QUEUE_SIZE, REG_QUEUE_TAIL, REG_STATUS, REG_TOTAL_DURATION_HI, REG_TOTAL_DURATION_LO,
     REG_VERSION, STATUS_ERROR, STATUS_IDLE,
 };
-use rhetsim_core::bus::mem_bus::MemBus;
-use rhetsim_core::error::OmniResult;
-use rhetsim_core::irq::{IrqLine, IrqSink};
-use rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
+use rhetsim_component::rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_component::rhetsim_core::error::OmniResult;
+use rhetsim_component::rhetsim_core::irq::{IrqLine, IrqSink};
+use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_mem_dram::Dram;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;

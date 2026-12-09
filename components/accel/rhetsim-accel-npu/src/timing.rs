@@ -14,7 +14,7 @@
 //! `max(compute, memory)` for overlapping models and `compute + memory` for
 //! serialized models.
 
-use rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
 
 /// One operation's modeled breakdown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -573,6 +573,14 @@ help = "Print this help and exit"
 name = "--list-units"
 help = "List available unit kinds and exit"
 
+[[option]]
+name = "--json"
+help = "Machine-readable output for --list-units (component descriptors)"
+
+[[option]]
+name = "--schema"
+help = "Include config JSON schemas in --list-units --json output"
+
 # --- Static help sections (kept verbatim from the previous usage text) ----
 
 [[static_section]]

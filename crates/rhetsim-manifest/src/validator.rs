@@ -252,6 +252,12 @@ impl Validator {
                     class.default_execution,
                 );
                 let qualified = path.qualify(&unit.id);
+                if let Err(message) = (class.validate_config)(&unit.config) {
+                    report.errors.push(format!(
+                        "unit '{}' (kind '{}'): invalid config: {message}",
+                        qualified, unit.kind
+                    ));
+                }
                 if plan.execution == ExecutionBinding::Passive
                     && class.caps.contains(UnitCaps::EXECUTABLE)
                 {

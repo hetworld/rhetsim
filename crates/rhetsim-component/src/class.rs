@@ -23,7 +23,8 @@ pub enum ComponentError {
 }
 
 /// Broad component category used for discovery and documentation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ComponentCategory {
     Cpu,
     Accelerator,
@@ -58,7 +59,8 @@ impl ComponentCategory {
 }
 
 /// Capability roles advertised to the platform and tooling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ComponentRole {
     MmioDevice,
     IrqSource,
@@ -70,8 +72,24 @@ pub enum ComponentRole {
     TimingModel,
 }
 
+impl ComponentRole {
+    /// Stable name used by listings and descriptors.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MmioDevice => "mmio_device",
+            Self::IrqSource => "irq_source",
+            Self::IrqSink => "irq_sink",
+            Self::DmaInitiator => "dma_initiator",
+            Self::Executable => "executable",
+            Self::Memory => "memory",
+            Self::Composite => "composite",
+            Self::TimingModel => "timing_model",
+        }
+    }
+}
+
 /// A named functional or performance model.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ModelDesc {
     /// Model name shown to users.
     pub name: String,
@@ -87,6 +105,45 @@ impl ModelDesc {
             fidelity,
         }
     }
+}
+
+/// Where a component class came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentSource {
+    /// Linked through `register_component!`.
+    Builtin,
+    /// Synthesized from the legacy component registry.
+    Legacy,
+    /// Inserted by a conformance harness or an external author.
+    External,
+}
+
+/// Plain-data view of one component class for tooling and documentation.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ComponentDescriptor {
+    /// Canonical manifest kind.
+    pub kind: String,
+    /// Component version.
+    pub version: String,
+    /// Broad category.
+    pub category: ComponentCategory,
+    /// Advertised roles.
+    pub roles: Vec<ComponentRole>,
+    /// Runtime capability bits.
+    pub caps: u32,
+    /// Supported fidelity levels.
+    pub fidelities: Vec<FidelityLevel>,
+    /// Named models.
+    pub models: Vec<ModelDesc>,
+    /// At most one instance per domain when true.
+    pub singleton: bool,
+    /// Registration source.
+    pub source: ComponentSource,
+    /// Rust type name of the typed configuration.
+    pub config_type: &'static str,
+    /// Optional draft-07 JSON schema for the configuration.
+    pub schema: Option<serde_json::Value>,
 }
 
 /// A memory component's build result.
@@ -131,12 +188,14 @@ pub struct ComponentClass {
     pub singleton: bool,
     /// Default execution binding when the manifest does not override it.
     pub default_execution: ExecutionBinding,
+    /// Where the class came from.
+    pub source: ComponentSource,
     /// Rust type name of the typed configuration.
     pub config_type: &'static str,
     /// Validates a raw manifest config object.
     pub validate_config: fn(&serde_json::Value) -> Result<(), String>,
-    /// Optional JSON schema (reserved for A3).
-    pub schema_json: Option<&'static str>,
+    /// Optional draft-07 JSON schema for the configuration.
+    pub schema_json: Option<serde_json::Value>,
     /// Component factory.
     pub factory: ComponentFactory,
 }
@@ -154,9 +213,10 @@ impl ComponentClass {
             fidelities: vec![FidelityLevel::Functional],
             singleton: false,
             default_execution: ExecutionBinding::Inherit,
+            source: ComponentSource::Builtin,
             config_type: "",
             validate_config: |_| Ok(()),
-            schema_json: None,
+            schema_raw: None,
             factory: None,
         }
     }
@@ -167,6 +227,23 @@ impl ComponentClass {
             .first()
             .copied()
             .unwrap_or(FidelityLevel::Functional)
+    }
+
+    /// Plain-data descriptor for tooling and documentation.
+    pub fn descriptor(&self) -> ComponentDescriptor {
+        ComponentDescriptor {
+            kind: self.kind.clone(),
+            version: self.version.clone(),
+            category: self.category,
+            roles: self.roles.clone(),
+            caps: self.caps.bits(),
+            fidelities: self.fidelities.clone(),
+            models: self.models.clone(),
+            singleton: self.singleton,
+            source: self.source,
+            config_type: self.config_type,
+            schema: self.schema_json.clone(),
+        }
     }
 }
 
@@ -196,9 +273,10 @@ pub struct ComponentClassBuilder {
     fidelities: Vec<FidelityLevel>,
     singleton: bool,
     default_execution: ExecutionBinding,
+    source: ComponentSource,
     config_type: &'static str,
     validate_config: fn(&serde_json::Value) -> Result<(), String>,
-    schema_json: Option<&'static str>,
+    schema_raw: Option<String>,
     factory: Option<ComponentFactory>,
 }
 
@@ -238,14 +316,20 @@ impl ComponentClassBuilder {
         self
     }
 
-    pub fn config<C: ComponentConfig>(mut self) -> Self {
-        self.config_type = std::any::type_name::<C>();
-        self.validate_config = validate_config_impl::<C>;
+    pub fn source(mut self, source: ComponentSource) -> Self {
+        self.source = source;
         self
     }
 
-    pub fn schema(mut self, schema: &'static str) -> Self {
-        self.schema_json = Some(schema);
+    pub fn config<C: ComponentConfig>(mut self) -> Self {
+        self.config_type = std::any::type_name::<C>();
+        self.validate_config = validate_config_impl::<C>;
+        self.schema_raw = C::schema_json();
+        self
+    }
+
+    pub fn schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema_raw = Some(schema.into());
         self
     }
 
@@ -284,6 +368,23 @@ impl ComponentClassBuilder {
         } else {
             self.fidelities
         };
+        let schema_json = match self.schema_raw {
+            Some(raw) => {
+                let schema: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(|error| ComponentError::InvalidClass {
+                        kind: self.kind.clone(),
+                        message: format!("invalid config schema: {error}"),
+                    })?;
+                if !schema.is_object() {
+                    return Err(ComponentError::InvalidClass {
+                        kind: self.kind,
+                        message: "config schema must be a JSON object".to_string(),
+                    });
+                }
+                Some(schema)
+            }
+            None => None,
+        };
         Ok(ComponentClass {
             kind: self.kind,
             version: self.version,
@@ -294,9 +395,10 @@ impl ComponentClassBuilder {
             fidelities,
             singleton: self.singleton,
             default_execution: self.default_execution,
+            source: self.source,
             config_type: self.config_type,
             validate_config: self.validate_config,
-            schema_json: self.schema_json,
+            schema_json,
             factory,
         })
     }

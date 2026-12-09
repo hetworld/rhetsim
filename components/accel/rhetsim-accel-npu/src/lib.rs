@@ -9,13 +9,12 @@ use crate::timing::{NpuTiming, TimingBreakdown};
 use rhetsim_component::class::{
     ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
 };
-use rhetsim_component::ComponentConfig;
-use rhetsim_core::backend::timing::FidelityLevel;
-use rhetsim_core::bus::mem_bus::MemBus;
-use rhetsim_core::error::OmniResult;
-use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
-use rhetsim_core::mem::{MemAccessSize, MemTarget};
-use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
+use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_component::rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_component::rhetsim_core::error::OmniResult;
+use rhetsim_component::rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
+use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_component::rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// MMIO register offsets.
@@ -680,7 +679,7 @@ impl MemTarget for Npu {
 }
 
 /// Typed manifest configuration for the NPU.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, rhetsim_component::ComponentConfig)]
 #[serde(deny_unknown_fields)]
 pub struct NpuConfig {
     /// MMIO base address.
@@ -740,8 +739,6 @@ impl NpuConfig {
         Some(timing)
     }
 }
-
-impl ComponentConfig for NpuConfig {}
 
 /// Component class metadata and factory for the NPU.
 pub fn npu_class() -> Result<ComponentClass, ComponentError> {

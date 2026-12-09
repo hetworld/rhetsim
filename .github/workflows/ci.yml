@@ -33,6 +33,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Component dependency rule
+        run: scripts/check-component-deps.sh
+
       - name: Build
         run: cargo build --workspace
 

@@ -1030,3 +1030,23 @@ fn list_power_rejects_conflicting_flags() {
     ]);
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn list_units_json_reports_descriptors_and_schema() {
+    let output = run(&["--list-units", "--json", "--schema"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let descriptors: serde_json::Value = serde_json::from_str(&text).expect("json descriptors");
+    let descriptors = descriptors.as_array().expect("descriptor array");
+    let uart = descriptors
+        .iter()
+        .find(|descriptor| descriptor["kind"] == "rhetsim-io-uart")
+        .expect("UART descriptor");
+    assert_eq!(uart["source"], "builtin");
+    assert_eq!(uart["category"], "io");
+    assert!(uart["schema"]["properties"]["reg_shift"].is_object());
+    assert!(descriptors.iter().any(|descriptor| {
+        descriptor["kind"] == "rhetsim-intc-plic" && descriptor["source"] == "legacy"
+    }));
+}

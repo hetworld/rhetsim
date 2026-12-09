@@ -635,9 +635,7 @@ dependencies = [
 name = "rhetsim-accel-npu"
 version = "0.1.0"
 dependencies = [
- "linkme",
  "rhetsim-component",
- "rhetsim-core",
  "rhetsim-mem-dram",
  "serde",
  "serde_json",
@@ -719,10 +717,21 @@ name = "rhetsim-component"
 version = "0.1.0"
 dependencies = [
  "linkme",
+ "rhetsim-component-macros",
  "rhetsim-core",
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "rhetsim-component-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -896,9 +905,7 @@ dependencies = [
 name = "rhetsim-io-uart"
 version = "0.1.0"
 dependencies = [
- "linkme",
  "rhetsim-component",
- "rhetsim-core",
  "serde",
  "serde_json",
  "tracing",
@@ -926,9 +933,7 @@ dependencies = [
 name = "rhetsim-mem-dram"
 version = "0.1.0"
 dependencies = [
- "linkme",
  "rhetsim-component",
- "rhetsim-core",
  "serde",
  "serde_json",
 ]

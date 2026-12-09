@@ -299,6 +299,53 @@ fn signal_suffix_references_are_accepted() {
     assert!(errors(&expanded(vec![root_domain])).is_empty());
 }
 
+#[derive(Debug, serde::Deserialize, rhetsim_component::ComponentConfig)]
+#[serde(deny_unknown_fields)]
+#[config(validate = "validate_strict_config")]
+struct StrictConfig {
+    limit: u32,
+}
+
+fn validate_strict_config(config: &StrictConfig) -> Result<(), String> {
+    if config.limit == 0 {
+        return Err("limit must be positive".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_typed_config_is_validated_before_realize() {
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(
+            ComponentClass::builder("test-strict", ComponentCategory::Misc)
+                .config::<StrictConfig>()
+                .unit_factory(|ctx| {
+                    Ok(Box::new(DummyUnit {
+                        id: ctx.id.clone(),
+                        caps: UnitCaps::empty(),
+                    }))
+                })
+                .build()
+                .expect("strict class"),
+        )
+        .expect("insert class");
+    let mut dev = unit("dev0", "test-strict");
+    dev.config = serde_json::json!({"limit": 0});
+    let manifest = expanded(vec![root(vec![dev])]);
+    let report = Validator::new()
+        .validate_expanded_with_catalog(&manifest, &catalog)
+        .expect("validator");
+    assert!(
+        report
+            .errors
+            .join("; ")
+            .contains("invalid config: limit must be positive"),
+        "{:?}",
+        report.errors
+    );
+}
+
 #[test]
 fn passive_domain_rejects_executable_units_with_catalog() {
     let mut catalog = ComponentCatalog::new();

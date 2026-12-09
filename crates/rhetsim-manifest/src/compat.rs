@@ -9,7 +9,9 @@
 
 use crate::manifest::UnitDesc;
 use crate::realizer::{ComponentRegistry, UnitBuildCtx};
-use rhetsim_component::class::{BuiltMemory, ComponentCategory, ComponentClass, ComponentError};
+use rhetsim_component::class::{
+    BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ComponentSource,
+};
 use rhetsim_component::{ComponentBuildCtx, ComponentCatalog};
 use rhetsim_core::error::OmniError;
 use std::sync::Arc;
@@ -41,6 +43,7 @@ fn legacy_unit_class(
     let lookup_kind = kind.clone();
     ComponentClass::builder(kind, ComponentCategory::Misc)
         .version(version)
+        .source(ComponentSource::Legacy)
         .caps(caps)
         .fidelities(&fidelities)
         .unit_factory(move |ctx| {
@@ -70,6 +73,7 @@ fn legacy_memory_class(
     let lookup_kind = kind.clone();
     ComponentClass::builder(kind, ComponentCategory::Misc)
         .version(version)
+        .source(ComponentSource::Legacy)
         .caps(caps)
         .fidelities(&fidelities)
         .memory_factory(move |ctx| {

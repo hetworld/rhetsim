@@ -1,10 +1,12 @@
-//! RhetSim component object model (A1).
+//! RhetSim component object model (A1/A3).
 //!
-//! This crate is the foundation for the Component Kit. It defines the
-//! component class metadata, typed configuration, the build context, the
-//! self-registration catalog and the scoped registry. It deliberately does
-//! not depend on `rhetsim-manifest`: the manifest layer adapts author
-//! manifests into this model.
+//! This crate is the foundation for the RhetSim Component Kit (RCK). It
+//! defines the component class metadata, typed configuration and schema,
+//! the build context, the self-registration catalog and the scoped
+//! registry. It deliberately does not depend on `rhetsim-manifest`: the
+//! manifest layer adapts author manifests into this model.
+
+extern crate self as rhetsim_component;
 
 pub mod boundary;
 pub mod catalog;
@@ -28,7 +30,8 @@ pub use boundary::{
 pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};
 pub use class::{
     BuiltMemory, Component, ComponentCategory, ComponentClass, ComponentClassBuilder,
-    ComponentError, ComponentFactory, ComponentRole, MemoryFactory, ModelDesc, UnitFactory,
+    ComponentDescriptor, ComponentError, ComponentFactory, ComponentRole, ComponentSource,
+    MemoryFactory, ModelDesc, UnitFactory,
 };
 pub use config::ComponentConfig;
 pub use context::ComponentBuildCtx;
@@ -37,19 +40,39 @@ pub use power::{DomainPowerState, PowerAction, PowerGrant, PowerManager, PowerTr
 pub use registry::{DomainPath, ScopedUnitRegistry};
 pub use scope::{ExecutionScope, ExecutionScopeState, ScopeId, ScopeOrigin};
 
+/// Derive macro for typed component configuration and its JSON schema.
+pub use rhetsim_component_macros::ComponentConfig;
+
+/// Common Component API imports for component authors.
+pub mod prelude {
+    pub use crate::catalog::ComponentCatalog;
+    pub use crate::class::{
+        BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+    };
+    pub use crate::config::ComponentConfig;
+    pub use crate::context::ComponentBuildCtx;
+    pub use crate::registry::DomainPath;
+    pub use rhetsim_core::backend::timing::FidelityLevel;
+    pub use rhetsim_core::diag::TraceCategory;
+    pub use rhetsim_core::error::{OmniError, OmniResult};
+    pub use rhetsim_core::host::ConsoleIo;
+    pub use rhetsim_core::irq::{IrqSink, IrqSourceDesc};
+    pub use rhetsim_core::mem::{MemAccessSize, MemTarget};
+    pub use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+}
+
 #[doc(hidden)]
 pub use linkme;
 
 /// Register a component class factory in the built-in catalog.
 ///
-/// The generated attribute currently requires the calling component crate to
-/// depend on `linkme`; this is the one build-time exception to the "components
-/// only depend on the component model" rule in A1. The dependency can be
-/// hidden later when the registration mechanism changes.
+/// The macro hides the `linkme` dependency: component crates depend only on
+/// `rhetsim-component` and do not need to declare `linkme` themselves.
 #[macro_export]
 macro_rules! register_component {
     ($factory:path, $name:ident) => {
         #[$crate::linkme::distributed_slice($crate::catalog::COMPONENT_CLASSES)]
+        #[linkme(crate = $crate::linkme)]
         static $name: $crate::catalog::ClassFactory = $factory;
     };
 }

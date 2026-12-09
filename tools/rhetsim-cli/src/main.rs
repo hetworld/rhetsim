@@ -191,6 +191,23 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        if parsed.flag("--json") {
+            let include_schema = parsed.flag("--schema");
+            let mut descriptors = catalog.descriptors();
+            if !include_schema {
+                for descriptor in &mut descriptors {
+                    descriptor.schema = None;
+                }
+            }
+            match serde_json::to_string_pretty(&descriptors) {
+                Ok(json) => println!("{json}"),
+                Err(error) => {
+                    eprintln!("rhetsim-cli: serialize descriptors: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         let mut kinds = std::collections::BTreeMap::new();
         for kind in catalog.known_kinds() {
             let levels = catalog

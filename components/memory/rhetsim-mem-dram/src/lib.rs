@@ -3,16 +3,15 @@
 use rhetsim_component::class::{
     BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
 };
-use rhetsim_component::ComponentConfig;
-use rhetsim_core::backend::timing::FidelityLevel;
-use rhetsim_core::backend::transaction::{
+use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_component::rhetsim_core::backend::transaction::{
     Completion, CompletionQueue, Request, RequestOp, TransactionEngine, TransactionId,
 };
-use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::mem::{
+use rhetsim_component::rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_component::rhetsim_core::mem::{
     access_mask, apply_atomic_op, AtomicOp, DirectMemory, MemAccessSize, MemTarget, MemoryTiming,
 };
-use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_component::rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -801,7 +800,7 @@ mod tests {
     }
 }
 
-impl rhetsim_core::host::HostMemory for Dram {
+impl rhetsim_component::rhetsim_core::host::HostMemory for Dram {
     fn base(&self) -> u64 {
         self.base
     }
@@ -828,7 +827,7 @@ impl rhetsim_core::host::HostMemory for Dram {
 }
 
 /// Typed manifest configuration for DRAM.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, rhetsim_component::ComponentConfig)]
 #[serde(deny_unknown_fields)]
 pub struct DramConfig {
     /// Size in bytes.
@@ -850,8 +849,6 @@ pub struct DramConfig {
     #[serde(default)]
     pub queue_depth: Option<u32>,
 }
-
-impl ComponentConfig for DramConfig {}
 
 /// Component class metadata and memory factory for DRAM.
 pub fn dram_class() -> Result<ComponentClass, ComponentError> {
@@ -891,7 +888,7 @@ pub fn dram_class() -> Result<ComponentClass, ComponentError> {
                 Arc::new(Dram::with_base(ctx.id.as_str(), size, base))
             };
             let target: Arc<dyn MemTarget> = dram.clone();
-            let host: Arc<dyn rhetsim_core::host::HostMemory> = dram;
+            let host: Arc<dyn rhetsim_component::rhetsim_core::host::HostMemory> = dram;
             Ok(BuiltMemory {
                 target,
                 host: Some(host),
