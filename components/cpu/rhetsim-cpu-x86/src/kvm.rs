@@ -29,7 +29,8 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use rhetsim_accel_dpu::{
-    InnerOsBundle, RiscvSocDevice, RiscvSocOptions, VfNetConfig, VirtioChainDesc, VirtioService,
+    DpuRunGate, InnerOsBundle, RiscvSocDevice, RiscvSocOptions, VfNetConfig, VirtioChainDesc,
+    VirtioService,
 };
 use rhetsim_bus_pci::{PciHost, ROOT_PORT_GSI_BASE};
 use rhetsim_core::backend::execution::ExecutionBackend;
@@ -38,7 +39,7 @@ use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::irq::{MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemTarget};
 use rhetsim_core::time::TimelineHandle;
-use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_core::unit::{RunGate, Unit, UnitCaps, UnitId};
 use rhetsim_mem_dram::Dram;
 use rhetsim_virtio::{VirtioBackend, VirtioDesc, VirtioPci};
 use rhetsim_virtio_blk::{BlockDevice, VirtioBlk, SECTOR_SIZE};
@@ -786,6 +787,8 @@ pub struct KvmCpu {
     riscv_inner_uart_input: Option<PathBuf>,
     /// Bare-metal firmware for the inner SoC endpoint.
     riscv_soc_firmware: Option<Arc<Vec<u8>>>,
+    /// Execution gate of the attached inner SoC (F1.12).
+    riscv_soc_gate: Option<Arc<DpuRunGate>>,
     /// Optional virtio-net backend for the SoC's SR-IOV VFs.
     riscv_soc_vf_net: Option<NetBackendKind>,
     /// Optional E2 timeline; forwarded to the inner SoC for time bridging.
@@ -1116,6 +1119,7 @@ impl KvmCpu {
             viot_start_bus: 0,
             riscv_inner_uart_input: None,
             riscv_soc_firmware: None,
+            riscv_soc_gate: None,
             riscv_soc_vf_net: None,
             timeline: None,
             rx: Arc::new(RxKickerState::new()),
@@ -1385,8 +1389,10 @@ impl KvmCpu {
                 inner_virtio: virtio_inner,
                 sriov_vfs: 1,
                 vf_net,
+                run_gate: None,
             },
         )?;
+        self.riscv_soc_gate = Some(soc.run_gate());
         soc.attach_timeline(self.timeline.clone());
         let sram = soc.virtio_sram();
         let service = if virtio_inner {
@@ -2433,6 +2439,12 @@ impl Unit for KvmCpu {
 
     fn execution_backend(&mut self) -> Option<&mut dyn ExecutionBackend> {
         Some(self)
+    }
+
+    fn run_gate(&self) -> Option<Arc<dyn RunGate>> {
+        self.riscv_soc_gate
+            .clone()
+            .map(|gate| gate as Arc<dyn RunGate>)
     }
 }
 

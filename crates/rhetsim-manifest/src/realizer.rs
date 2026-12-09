@@ -38,7 +38,7 @@ use rhetsim_core::mem::{MemAttrs, MemTarget};
 use rhetsim_core::mem_handle::UnitMemTarget;
 use rhetsim_core::registry::UnitRegistry;
 use rhetsim_core::snapshot::PlatformSnapshot;
-use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
+use rhetsim_core::unit::{RealizeCtx, RunGate, Unit, UnitCaps, UnitId};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -401,6 +401,8 @@ pub struct Platform {
     pub requested_fidelity: BTreeMap<String, Option<FidelityRequest>>,
     /// 未实现或跳过的声明，供 CLI 记录。
     pub warnings: Vec<String>,
+    /// Adapter-owned domain gates bound by the CLI (F1.12).
+    pub domain_run_gates: BTreeMap<DomainPath, Arc<dyn RunGate>>,
 }
 
 impl Platform {
@@ -456,6 +458,16 @@ impl Platform {
             .iter()
             .find(|boundary| boundary.id().as_str() == id)
             .map(|boundary| boundary.as_ref())
+    }
+
+    /// Bind an adapter-owned execution gate to a domain (F1.12).
+    pub fn bind_domain_run_gate(&mut self, path: DomainPath, gate: Arc<dyn RunGate>) {
+        self.domain_run_gates.insert(path, gate);
+    }
+
+    /// Adapter-owned execution gate for a domain, when one was bound.
+    pub fn domain_run_gate(&self, path: &DomainPath) -> Option<&Arc<dyn RunGate>> {
+        self.domain_run_gates.get(path)
     }
 
     /// Reset all boundaries: clear shared state and deassert IRQ lines.
@@ -859,6 +871,7 @@ impl Realizer {
             fidelity,
             requested_fidelity,
             warnings,
+            domain_run_gates: BTreeMap::new(),
         })
     }
 
@@ -1218,6 +1231,81 @@ impl Realizer {
         manifest_dir: &Path,
     ) -> OmniResult<Platform> {
         self.realize_expanded_domains(expanded, manifest_dir, None)
+    }
+
+    /// Realize an expanded manifest while reserving adapter-owned domains
+    /// (F1.12).
+    ///
+    /// Reserved domains are validated, keep their tree position, execution
+    /// scope and power metadata, but are not realized here: the adapter
+    /// (for DC-1, the x86 PCI host device) owns their runtime. Boundary side
+    /// views are still built for non-reserved domains.
+    pub fn realize_expanded_reserved(
+        &self,
+        expanded: &ExpandedManifest,
+        manifest_dir: &Path,
+        reserved: &[DomainPath],
+    ) -> OmniResult<Platform> {
+        self.check_expanded_with_catalog(expanded)?;
+        let scope_plan = plan_scopes(expanded, &self.catalog)?;
+        let plans = expanded.domain_plan()?;
+        let mut boundary_set = BoundarySet::build(expanded, &plans)?;
+        let mut fidelity = BTreeMap::new();
+        let mut requested_fidelity = BTreeMap::new();
+        let mut warnings = scope_plan.warnings().to_vec();
+        let mut domains = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            if reserved.contains(&plan.path) {
+                let scope = scope_plan.domain_scope(&plan.path);
+                domains.push(DomainRuntime {
+                    path: plan.path.clone(),
+                    parent: plan.parent.clone(),
+                    units: ScopedUnitRegistry::new(plan.path.clone()),
+                    buses: BusSet::new(),
+                    host_memory: BTreeMap::new(),
+                    irq_router: IrqRouter::new(),
+                    execution: ResolvedExecution {
+                        binding: plan.execution,
+                        scope,
+                        mode: scope
+                            .and_then(|sid| scope_plan.scope(sid))
+                            .map(|scope| scope.mode()),
+                    },
+                    components: Vec::new(),
+                });
+                continue;
+            }
+            domains.push(self.realize_domain(
+                plan,
+                manifest_dir,
+                &mut fidelity,
+                &mut requested_fidelity,
+                &mut warnings,
+                &scope_plan,
+                &mut boundary_set,
+            )?);
+        }
+        boundary_set.arm()?;
+        let power = build_power_manager(expanded, &plans)?;
+        let manifest = expanded.root_manifest().ok_or_else(|| {
+            rhetsim_core::error::OmniError::RealizeFailed(
+                "expanded manifest has no root domain".to_string(),
+            )
+        })?;
+        Ok(Platform {
+            name: expanded.name.clone(),
+            domains,
+            scopes: scope_plan.into_scopes(),
+            boundaries: boundary_set.into_boundaries(),
+            power,
+            boot: expanded.root_boot().cloned().unwrap_or_default(),
+            manifest,
+            expanded: expanded.clone(),
+            fidelity,
+            requested_fidelity,
+            warnings,
+            domain_run_gates: BTreeMap::new(),
+        })
     }
 
     /// Realize every non-root domain without realizing the root.

@@ -8,7 +8,8 @@
 use crate::expanded::{BoundaryDesc, BoundarySideDesc, DomainPlan, ExpandedManifest};
 use rhetsim_component::registry::DomainPath;
 use rhetsim_component::{
-    Boundary, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId, ChannelBoundary, ChannelBuild,
+    Boundary, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId, ChannelBoundary,
+    ChannelBuild, PcieFunctionBoundary,
 };
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::unit::{Unit, UnitId};
@@ -55,10 +56,12 @@ impl BoundarySet {
                     desc.id
                 )));
             };
-            let (side_a, bus_a) = resolve_side(desc, side_desc_a, BoundarySideId::A, plans)?;
-            let (side_b, bus_b) = resolve_side(desc, side_desc_b, BoundarySideId::B, plans)?;
             match desc.kind {
                 BoundaryKind::Channel => {
+                    let (side_a, bus_a) =
+                        resolve_side(desc, side_desc_a, BoundarySideId::A, plans)?;
+                    let (side_b, bus_b) =
+                        resolve_side(desc, side_desc_b, BoundarySideId::B, plans)?;
                     let ChannelBuild { boundary, views } = ChannelBoundary::build(
                         BoundaryId::new(desc.id.clone()),
                         [side_a.clone(), side_b.clone()],
@@ -73,6 +76,18 @@ impl BoundarySet {
                         .entry(side_b.domain.clone())
                         .or_default()
                         .push(binding(desc.id.clone(), side_b, bus_b, view_b));
+                }
+                BoundaryKind::PcieFunction => {
+                    // Adapter-first: the PCI function data paths stay in the
+                    // existing host device; the boundary has no side views.
+                    let side_a =
+                        resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
+                    let side_b =
+                        resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
+                    set.runtimes.push(Box::new(PcieFunctionBoundary::new(
+                        BoundaryId::new(desc.id.clone()),
+                        [side_a, side_b],
+                    )));
                 }
             }
         }
@@ -147,6 +162,34 @@ fn resolve_side(
         irq_sink,
     };
     Ok((runtime, bus))
+}
+
+fn resolve_side_without_bus(
+    boundary: &BoundaryDesc,
+    side: &BoundarySideDesc,
+    side_id: BoundarySideId,
+    plans: &[DomainPlan<'_>],
+) -> OmniResult<BoundarySide> {
+    let plan = plans
+        .iter()
+        .find(|plan| plan.domain.id == side.domain)
+        .ok_or_else(|| {
+            OmniError::InvalidConfig(format!(
+                "boundary '{}' side {}: unknown domain '{}'",
+                boundary.id,
+                side_id.name(),
+                side.domain
+            ))
+        })?;
+    Ok(BoundarySide {
+        id: side_id,
+        domain: plan.path.clone(),
+        view: plan.path.qualify(&boundary.view_id(side)),
+        window_base: side.window_base,
+        window_size: side.window_size,
+        irq: side.irq,
+        irq_sink: side.irq_sink.as_deref().map(|sink| plan.path.qualify(sink)),
+    })
 }
 
 fn resolve_mem_bus(

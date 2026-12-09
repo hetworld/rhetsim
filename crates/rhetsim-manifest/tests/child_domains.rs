@@ -305,3 +305,37 @@ fn realize_child_domains_realizes_nested_children_in_canonical_order() {
         .get(&UnitId::new("dpu0.sub0.probe1"))
         .is_some());
 }
+
+#[test]
+fn reserved_domains_keep_scope_and_skip_realization() {
+    let counter = Arc::new(AtomicU32::new(0));
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(probe_class("probe", UnitCaps::ADDRESSABLE, counter.clone()))
+        .expect("insert probe");
+    let manifest = expanded(vec![
+        root(vec![unit("host0", "probe")]),
+        domain(
+            "dpu",
+            Some("root"),
+            ExecutionBinding::Local(ExecutionScopeKind::FreeRunning),
+            vec![unit("soc0", "probe")],
+        ),
+    ]);
+
+    let platform = realizer(catalog)
+        .realize_expanded_reserved(&manifest, Path::new(""), &[DomainPath::new("dpu")])
+        .expect("reserved realize");
+
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    let dpu = platform
+        .domains
+        .iter()
+        .find(|domain| domain.path.as_str() == "dpu")
+        .expect("reserved domain");
+    assert!(dpu.units.inner().all_units().is_empty());
+    assert_eq!(dpu.parent.as_ref().map(|path| path.as_str()), Some("root"));
+    assert!(dpu.execution.scope.is_some());
+    assert_eq!(dpu.execution.mode, Some(ExecutionScopeKind::FreeRunning));
+    assert!(platform.domain_run_gate(&DomainPath::new("dpu")).is_none());
+}

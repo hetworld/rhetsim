@@ -146,7 +146,40 @@ pub enum BootStep {
     },
 }
 
+/// Execution phase of an adapter-owned child domain (F1.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunGatePhase {
+    /// Child execution is allowed.
+    Running,
+    /// Child execution is suspended; state is retained.
+    Paused,
+    /// Child execution is quiesced; state is retained for an adapter rebuild.
+    Quiesced,
+}
+
+/// Host-side execution gate of an adapter-owned child domain.
+///
+/// The adapter keeps ownership of its internal machine; the platform only
+/// asks it to stop, resume, quiesce or reset through this contract.
+pub trait RunGate: Send + Sync {
+    /// Current execution phase.
+    fn phase(&self) -> RunGatePhase;
+    /// Pause execution while retaining state.
+    fn suspend(&self);
+    /// Resume execution after `suspend`.
+    fn resume(&self);
+    /// Quiesce execution while retaining state (adapter Off semantics).
+    fn quiesce(&self);
+    /// Request a reset epoch; the adapter restarts its child machine.
+    fn request_reset(&self);
+    /// Monotonic reset epoch, incremented by `request_reset`.
+    fn reset_epoch(&self) -> u64;
+    /// Completed child execution slices (diagnostics/tests).
+    fn exec_slices(&self) -> u64;
+}
+
 /// 所有硬件实体的统一抽象
+/// Unit trait with lifecycle, bus and host-side views.
 pub trait Unit: Send + Sync {
     /// Unit 的唯一 ID
     fn id(&self) -> &UnitId;
@@ -188,6 +221,10 @@ pub trait Unit: Send + Sync {
     }
     /// 以宿主控制台视图访问此 Unit
     fn console_io(&self) -> Option<Arc<dyn ConsoleIo>> {
+        None
+    }
+    /// 以宿主执行门控视图访问此 Unit（F1.12 适配器子域）
+    fn run_gate(&self) -> Option<Arc<dyn RunGate>> {
         None
     }
     /// 以数据流端点视图访问此 Unit

@@ -140,6 +140,98 @@ fn errors(manifest: &ExpandedManifest) -> String {
         .join("; ")
 }
 
+fn pcie_side(domain: &str, view: &str) -> BoundarySideDesc {
+    BoundarySideDesc {
+        domain: domain.to_string(),
+        view: Some(view.to_string()),
+        bus: None,
+        window_base: 0,
+        window_size: 0,
+        irq: None,
+        irq_sink: None,
+    }
+}
+
+fn pcie_manifest(owner: BoundaryOwner, sides: Vec<BoundarySideDesc>) -> ExpandedManifest {
+    let domains = vec![
+        domain("root", None, vec![unit("cpu0", "test-host")], Vec::new()),
+        domain(
+            "dpu0",
+            Some("root"),
+            vec![unit("soc0", "test-device")],
+            Vec::new(),
+        ),
+    ];
+    let boundary = BoundaryDesc {
+        id: "dpu-pf".to_string(),
+        kind: BoundaryKind::PcieFunction,
+        owner,
+        sync: BoundarySync::default(),
+        sides,
+    };
+    expanded(domains, vec![boundary])
+}
+
+#[test]
+fn pcie_function_accepts_composite_owner_and_unit_anchors() {
+    let manifest = pcie_manifest(
+        BoundaryOwner::Composite,
+        vec![pcie_side("root", "cpu0"), pcie_side("dpu0", "soc0")],
+    );
+    let errors = errors(&manifest);
+    assert!(errors.is_empty(), "{errors}");
+}
+
+#[test]
+fn pcie_function_requires_composite_owner() {
+    let manifest = pcie_manifest(
+        BoundaryOwner::Platform,
+        vec![pcie_side("root", "cpu0"), pcie_side("dpu0", "soc0")],
+    );
+    let errors = errors(&manifest);
+    assert!(errors.contains("requires owner = 'composite'"), "{errors}");
+}
+
+#[test]
+fn pcie_function_requires_root_side_a() {
+    let manifest = pcie_manifest(
+        BoundaryOwner::Composite,
+        vec![pcie_side("dpu0", "soc0"), pcie_side("root", "cpu0")],
+    );
+    let errors = errors(&manifest);
+    assert!(
+        errors.contains("side a must be the root host domain"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn pcie_function_rejects_bus_and_irq_fields() {
+    let mut sides = vec![pcie_side("root", "cpu0"), pcie_side("dpu0", "soc0")];
+    sides[0].irq = Some(1);
+    sides[0].irq_sink = Some("cpu0".to_string());
+    sides[1].bus = Some("dpu-bus".to_string());
+    let manifest = pcie_manifest(BoundaryOwner::Composite, sides);
+    let errors = errors(&manifest);
+    assert!(
+        errors.contains("sides do not take bus/irq/irq_sink"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn pcie_function_view_must_name_a_unit() {
+    let manifest = pcie_manifest(
+        BoundaryOwner::Composite,
+        vec![pcie_side("root", "missing"), pcie_side("dpu0", "soc0")],
+    );
+    let errors = errors(&manifest);
+    assert!(
+        errors.contains("must name a unit in domain 'root'"),
+        "{errors}"
+    );
+}
+
 #[test]
 fn boundary_defaults_and_roundtrip() {
     let text = r#"

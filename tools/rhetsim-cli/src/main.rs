@@ -3,6 +3,7 @@
 mod args;
 mod boot_power;
 mod child_boot;
+mod dc1_adapter;
 mod logging;
 mod mttcg;
 mod options_generated {
@@ -5345,11 +5346,47 @@ fn build_platform(
 ) -> Result<BuiltPlatform, String> {
     let (catalog, registry) = catalog_and_registry()?;
     let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
-    let mut platform = match document {
+    let (document, dc1) = dc1_adapter::fold(document)?;
+    let mut platform = match &document {
         ManifestDocument::Author(manifest) => realizer.realize_with_dir(manifest, manifest_dir),
-        ManifestDocument::Expanded(expanded) => realizer.realize_expanded(expanded, manifest_dir),
+        ManifestDocument::Expanded(expanded) => match &dc1 {
+            Some(binding) => realizer.realize_expanded_reserved(
+                expanded,
+                manifest_dir,
+                std::slice::from_ref(&binding.dpu),
+            ),
+            None => realizer.realize_expanded(expanded, manifest_dir),
+        },
     }
     .map_err(|error| error.to_string())?;
+
+    if let Some(binding) = &dc1 {
+        let host = platform.unit(&binding.host_unit).ok_or_else(|| {
+            format!(
+                "DC-1 host unit '{}' is missing after realization",
+                binding.host_unit
+            )
+        })?;
+        let gate = {
+            let guard = host
+                .lock()
+                .map_err(|_| "unit registry mutex poisoned".to_string())?;
+            guard.run_gate()
+        };
+        let gate = gate.ok_or_else(|| {
+            format!(
+                "DC-1 host unit '{}' has no attached RiscvSoc execution gate",
+                binding.host_unit
+            )
+        })?;
+        if platform.boundary(&binding.boundary_id).is_none() {
+            return Err(format!(
+                "DC-1 boundary '{}' was not realized",
+                binding.boundary_id
+            ));
+        }
+        platform.bind_domain_run_gate(binding.dpu.clone(), gate);
+    }
 
     let checker = if checker_mode == CheckerMode::Off {
         None

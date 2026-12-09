@@ -17,7 +17,7 @@ use crate::layers::ResolvedLayers;
 use crate::manifest::{BootDesc, BusDesc, Manifest, UnitDesc};
 use rhetsim_component::catalog::ComponentCatalog;
 use rhetsim_component::registry::DomainPath;
-use rhetsim_component::{BoundaryCapabilities, ExecutionBinding, PowerAction};
+use rhetsim_component::{BoundaryCapabilities, BoundaryKind, ExecutionBinding, PowerAction};
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::unit::UnitCaps;
 use rhetsim_riscv_isa::RiscvCpuType;
@@ -429,11 +429,20 @@ impl Validator {
                     boundary.sync.name()
                 ));
             }
-            if !boundary.owner.is_platform() {
+            let pcie = boundary.kind == BoundaryKind::PcieFunction;
+            if pcie {
+                if !boundary.owner.is_composite() {
+                    report.errors.push(format!(
+                        "boundary '{}' is a pcie_function and requires owner = 'composite'",
+                        boundary.id
+                    ));
+                }
+            } else if !boundary.owner.is_platform() {
                 report.errors.push(format!(
-                    "boundary '{}' uses owner = '{}'; only platform-owned boundaries are implemented in F1.5",
+                    "boundary '{}' uses owner = '{}'; only platform-owned boundaries are implemented for kind '{}'",
                     boundary.id,
-                    boundary.owner.name()
+                    boundary.owner.name(),
+                    boundary.kind.name()
                 ));
             }
             if boundary.sides.len() != 2 {
@@ -460,6 +469,43 @@ impl Validator {
                         "boundary '{}' sides must be in distinct domains; both use '{}'",
                         boundary.id, side.domain
                     ));
+                }
+
+                if pcie {
+                    if index == 0 && side.domain != "root" {
+                        report.errors.push(format!(
+                            "boundary '{}' is a pcie_function; side a must be the root host domain",
+                            boundary.id
+                        ));
+                    }
+                    if index == 1 && side.domain == "root" {
+                        report.errors.push(format!(
+                            "boundary '{}' is a pcie_function; side b must be a child device domain",
+                            boundary.id
+                        ));
+                    }
+                    if side.bus.is_some() || side.irq.is_some() || side.irq_sink.is_some() {
+                        report.errors.push(format!(
+                            "boundary '{}' is a pcie_function; sides do not take bus/irq/irq_sink (the adapter owns the PCI data paths)",
+                            boundary.id
+                        ));
+                    }
+                    let view = boundary.view_id(side);
+                    if view.is_empty() {
+                        report.errors.push(format!(
+                            "boundary '{}' side {side_name}: view id is empty",
+                            boundary.id
+                        ));
+                    } else if !plan.domain.units.iter().any(|unit| unit.id == view) {
+                        report.errors.push(format!(
+                            "boundary '{}' side {side_name}: view '{view}' must name a unit in domain '{}'",
+                            boundary.id,
+                            plan.path.as_str()
+                        ));
+                    }
+                    // The PCIe data paths are declarative in F1.12: no
+                    // window, bus or IRQ-line validation applies.
+                    continue;
                 }
 
                 let view = boundary.view_id(side);

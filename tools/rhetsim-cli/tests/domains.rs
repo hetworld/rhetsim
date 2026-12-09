@@ -271,6 +271,47 @@ id = "dpu-irq"
 connections = [{ from = "uart0", to = "plic0", irq = 1 }]
 "#;
 
+const DC1_TOPOLOGY: &str = r#"
+schema_version = 2
+name = "dc1"
+
+[[domains]]
+id = "root"
+execution = { local = "host_driven" }
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-x86"
+[domains.units.config]
+firmware = "/img/OVMF.fd"
+
+[[domains]]
+id = "dpu"
+parent = "root"
+execution = { local = "free_running" }
+
+[[domains.units]]
+id = "soc0"
+kind = "rhetsim-accel-dpu"
+[domains.units.config]
+inner_os = "../inner-os/m5d"
+inner_uart_log = "logs/inner-uart.log"
+virtio_inner = true
+
+[[boundaries]]
+id = "dpu-pf"
+kind = "pcie_function"
+owner = "composite"
+
+[[boundaries.sides]]
+domain = "root"
+view = "cpu0"
+
+[[boundaries.sides]]
+domain = "dpu"
+view = "soc0"
+"#;
+
 const BOUNDARY_DOMAINS: &str = r#"
 schema_version = 2
 name = "boundary-domains"
@@ -460,6 +501,46 @@ fn list_domains_prints_v2_tree() {
         "{stdout}"
     );
     assert!(stdout.contains("boot=passive"), "{stdout}");
+}
+
+#[test]
+fn list_domains_reports_dc1_host_and_device() {
+    let path = fixture("dc1", DC1_TOPOLOGY);
+    let output = run(&[path.to_str().expect("path"), "--list-domains"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Domains (2) for 'dc1'"), "{stdout}");
+    assert!(stdout.contains("root  parent=-"), "{stdout}");
+    assert!(stdout.contains("execution=local(host_driven)"), "{stdout}");
+    assert!(
+        stdout.contains("dpu  parent=root  execution=local(free_running)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn list_boundaries_reports_pcie_function() {
+    let path = fixture("dc1", DC1_TOPOLOGY);
+    let output = run(&[path.to_str().expect("path"), "--list-boundaries"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("dpu-pf  kind=pcie_function  owner=composite"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("side a  domain=root  view=cpu0"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("side b  domain=dpu  view=soc0"), "{stdout}");
 }
 
 #[test]

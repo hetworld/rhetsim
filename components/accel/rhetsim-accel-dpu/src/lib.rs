@@ -27,6 +27,7 @@ use rhetsim_core::iommu::{DeviceId, DomainId, Iommu, IommuAccess, IommuPerms, Ir
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
 use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_core::time::{ClockDomain, HostTimeBridge, TimelineHandle};
+use rhetsim_core::unit::{RunGate, RunGatePhase};
 use rhetsim_cpu_riscv::{AtomicMonitor, RiscvCpu, RiscvCpuType, RiscvIrqLine};
 use rhetsim_fdt::{patch_chosen_bytes, ChosenPatch};
 use rhetsim_intc_clint::{Clint, ClintLine};
@@ -41,7 +42,7 @@ use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -148,6 +149,74 @@ impl Default for VfNetConfig {
     }
 }
 
+/// Execution gate for the inner SoC (F1.12 adapter contract).
+///
+/// The platform drives power state changes through [`RunGate`]; the inner
+/// harts and CLINT ticker consult the phase and park while it is not
+/// `Running`. A fresh device starts `Running`, preserving all pre-F1.12
+/// behavior.
+pub struct DpuRunGate {
+    phase: AtomicU8,
+    reset_epoch: AtomicU64,
+    exec_slices: AtomicU64,
+}
+
+impl DpuRunGate {
+    /// Create a running gate.
+    pub fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(0),
+            reset_epoch: AtomicU64::new(0),
+            exec_slices: AtomicU64::new(0),
+        }
+    }
+
+    /// Record one completed hart execution slice.
+    pub(crate) fn record_slice(&self) {
+        self.exec_slices.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Default for DpuRunGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RunGate for DpuRunGate {
+    fn phase(&self) -> RunGatePhase {
+        match self.phase.load(Ordering::Relaxed) {
+            0 => RunGatePhase::Running,
+            1 => RunGatePhase::Paused,
+            _ => RunGatePhase::Quiesced,
+        }
+    }
+
+    fn suspend(&self) {
+        self.phase.store(1, Ordering::Relaxed);
+    }
+
+    fn resume(&self) {
+        self.phase.store(0, Ordering::Relaxed);
+    }
+
+    fn quiesce(&self) {
+        self.phase.store(2, Ordering::Relaxed);
+    }
+
+    fn request_reset(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Relaxed)
+    }
+
+    fn exec_slices(&self) -> u64 {
+        self.exec_slices.load(Ordering::Relaxed)
+    }
+}
+
 /// Options for the endpoint. DMA is enabled when guest memory is supplied.
 pub struct RiscvSocOptions {
     pub guest_mem: Option<Arc<dyn GuestMem>>,
@@ -170,6 +239,8 @@ pub struct RiscvSocOptions {
     /// Virtio-net VF data plane. `None` keeps the generic SR-IOV VF
     /// personality (config space only).
     pub vf_net: Option<VfNetConfig>,
+    /// Platform-visible execution gate. `None` creates a running gate.
+    pub run_gate: Option<Arc<DpuRunGate>>,
 }
 
 impl Default for RiscvSocOptions {
@@ -184,6 +255,7 @@ impl Default for RiscvSocOptions {
             inner_virtio: false,
             sriov_vfs: 1,
             vf_net: None,
+            run_gate: None,
         }
     }
 }
@@ -209,6 +281,7 @@ struct HartContext {
     fence_epoch: Arc<AtomicU64>,
     monitor: Arc<AtomicMonitor>,
     os_mode: bool,
+    gate: Arc<DpuRunGate>,
 }
 
 pub(crate) struct State {
@@ -251,6 +324,7 @@ pub struct RiscvSocDevice {
     workers: Vec<JoinHandle<()>>,
     host_bridge: HostTimeBridge,
     timeline: Option<TimelineHandle>,
+    run_gate: Arc<DpuRunGate>,
 }
 
 impl RiscvSocDevice {
@@ -297,6 +371,7 @@ impl RiscvSocDevice {
             inner_virtio,
             sriov_vfs,
             vf_net,
+            run_gate,
         } = options;
         // VFs become modern virtio-net functions when a backend and outer
         // guest memory are available; otherwise they keep the generic
@@ -488,6 +563,7 @@ impl RiscvSocDevice {
             guest_size,
             Arc::clone(&stop),
         );
+        let run_gate = run_gate.unwrap_or_else(|| Arc::new(DpuRunGate::new()));
         let mut workers = Vec::with_capacity(HART_COUNT + 3);
         workers.push(dma.spawn());
         plic.set_smp_claim(os_mode);
@@ -495,9 +571,12 @@ impl RiscvSocDevice {
         if os_mode {
             let tick_clint = Arc::clone(&clint);
             let tick_stop = Arc::clone(&stop);
+            let tick_gate = Arc::clone(&run_gate);
             workers.push(thread::spawn(move || {
                 while !tick_stop.load(Ordering::Relaxed) {
-                    tick_clint.tick(10_000);
+                    if tick_gate.phase() == RunGatePhase::Running {
+                        tick_clint.tick(10_000);
+                    }
                     thread::sleep(Duration::from_millis(1));
                 }
             }));
@@ -533,6 +612,7 @@ impl RiscvSocDevice {
             fence_epoch,
             monitor,
             os_mode,
+            gate: Arc::clone(&run_gate),
         });
         for hart in 0..HART_COUNT {
             let context = Arc::clone(&context);
@@ -551,7 +631,13 @@ impl RiscvSocDevice {
             workers,
             host_bridge: HostTimeBridge::new(0),
             timeline: None,
+            run_gate,
         })
+    }
+
+    /// Platform-visible execution gate for this endpoint.
+    pub fn run_gate(&self) -> Arc<DpuRunGate> {
+        Arc::clone(&self.run_gate)
     }
 
     /// Inner SoC timebase in Hz (matches the inner device tree).
@@ -1392,6 +1478,10 @@ fn hart_loop(context: Arc<HartContext>, hart: usize) {
         );
     }
     while !context.stop.load(Ordering::Relaxed) && !cpu.is_halted() {
+        if context.gate.phase() != RunGatePhase::Running {
+            thread::sleep(Duration::from_micros(100));
+            continue;
+        }
         if cpu.is_waiting_for_interrupt() && !cpu.wake_from_wfi() {
             thread::sleep(Duration::from_micros(50));
             continue;
@@ -1402,6 +1492,7 @@ fn hart_loop(context: Arc<HartContext>, hart: usize) {
             }
             break;
         }
+        context.gate.record_slice();
     }
 }
 
@@ -2726,5 +2817,25 @@ mod tests {
             submit_inner(&mut device, 0, JOB_OP_CHECKSUM64, safe, 0, 8, 0x99);
         assert_eq!(status, u64::from(STATUS_OK));
         assert_eq!(result, word);
+    }
+
+    #[test]
+    fn run_gate_tracks_phases_epochs_and_slices() {
+        let gate = DpuRunGate::new();
+        assert_eq!(gate.phase(), RunGatePhase::Running);
+        gate.suspend();
+        assert_eq!(gate.phase(), RunGatePhase::Paused);
+        gate.resume();
+        assert_eq!(gate.phase(), RunGatePhase::Running);
+        gate.quiesce();
+        assert_eq!(gate.phase(), RunGatePhase::Quiesced);
+
+        let epoch = gate.reset_epoch();
+        gate.request_reset();
+        assert_eq!(gate.reset_epoch(), epoch + 1);
+
+        assert_eq!(gate.exec_slices(), 0);
+        gate.record_slice();
+        assert_eq!(gate.exec_slices(), 1);
     }
 }

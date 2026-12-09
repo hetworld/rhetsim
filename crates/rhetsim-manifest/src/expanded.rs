@@ -34,6 +34,10 @@ fn boundary_window_size_is_default(size: &u64) -> bool {
     *size == DEFAULT_BOUNDARY_WINDOW_SIZE
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -358,9 +362,12 @@ impl ExpandedUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoundaryOwner {
-    /// Platform-owned boundary (the only owner supported in F1.5).
+    /// Platform-owned boundary.
     #[default]
     Platform,
+    /// Composite-owned boundary (currently the adapter-owned child device,
+    /// F1.12).
+    Composite,
 }
 
 impl BoundaryOwner {
@@ -368,12 +375,18 @@ impl BoundaryOwner {
     pub fn name(self) -> &'static str {
         match self {
             Self::Platform => "platform",
+            Self::Composite => "composite",
         }
     }
 
     /// Whether this is the default owner.
     pub fn is_platform(&self) -> bool {
         *self == Self::Platform
+    }
+
+    /// Whether a composite child owns this boundary.
+    pub fn is_composite(&self) -> bool {
+        *self == Self::Composite
     }
 }
 
@@ -445,6 +458,7 @@ pub struct BoundarySideDesc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bus: Option<String>,
     /// Window base address in the side domain.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub window_base: u64,
     /// Window size in bytes.
     #[serde(

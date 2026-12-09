@@ -265,6 +265,10 @@ impl std::ops::BitOr for BoundaryCapabilities {
 pub enum BoundaryKind {
     /// MMIO windows plus shared state and bidirectional IRQ routes.
     Channel,
+    /// PCIe function connecting a host domain to an adapter-owned child
+    /// device domain (F1.12, adapter-first: config/BAR/MSI/DMA data paths
+    /// stay in the existing PCI host model).
+    PcieFunction,
 }
 
 impl BoundaryKind {
@@ -272,6 +276,7 @@ impl BoundaryKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Channel => "channel",
+            Self::PcieFunction => "pcie_function",
         }
     }
 
@@ -282,6 +287,13 @@ impl BoundaryKind {
                 BoundaryCapabilities::ADDRESS_WINDOW
                     | BoundaryCapabilities::IRQ_ROUTE
                     | BoundaryCapabilities::SHARED_STATE
+                    | BoundaryCapabilities::SYNC
+                    | BoundaryCapabilities::POWER_CONTROL
+            }
+            Self::PcieFunction => {
+                BoundaryCapabilities::ADDRESS_WINDOW
+                    | BoundaryCapabilities::IRQ_ROUTE
+                    | BoundaryCapabilities::DMA_PORT
                     | BoundaryCapabilities::SYNC
                     | BoundaryCapabilities::POWER_CONTROL
             }
@@ -785,6 +797,95 @@ impl Boundary for ChannelBoundary {
     }
 }
 
+/// Declarative PCIe function boundary (F1.12, adapter-first).
+///
+/// The config space, BARs, MSI-X, DMA and FLR data paths remain owned by the
+/// adapter's PCI device; this boundary carries the two-domain relationship,
+/// lifecycle state and peer power-state observation until real routing is
+/// introduced.
+pub struct PcieFunctionBoundary {
+    id: BoundaryId,
+    sides: [BoundarySide; 2],
+    state: BoundaryState,
+    power_states: [DomainPowerState; 2],
+}
+
+impl PcieFunctionBoundary {
+    /// Build a declarative PCIe function boundary.
+    pub fn new(id: BoundaryId, sides: [BoundarySide; 2]) -> Self {
+        Self {
+            id,
+            sides,
+            state: BoundaryState::Created,
+            power_states: [DomainPowerState::On; 2],
+        }
+    }
+
+    /// Last observed power state for a side.
+    pub fn power_state(&self, side: BoundarySideId) -> DomainPowerState {
+        self.power_states[side.index()]
+    }
+}
+
+impl Boundary for PcieFunctionBoundary {
+    fn id(&self) -> &BoundaryId {
+        &self.id
+    }
+
+    fn kind(&self) -> BoundaryKind {
+        BoundaryKind::PcieFunction
+    }
+
+    fn capabilities(&self) -> BoundaryCapabilities {
+        self.kind().capabilities()
+    }
+
+    fn sides(&self) -> &[BoundarySide; 2] {
+        &self.sides
+    }
+
+    fn state(&self) -> BoundaryState {
+        self.state
+    }
+
+    fn arm(&mut self) -> OmniResult<()> {
+        match self.state {
+            BoundaryState::Created | BoundaryState::Quiesced => {
+                self.state = BoundaryState::Armed;
+                Ok(())
+            }
+            BoundaryState::Armed => Err(OmniError::InvalidState(format!(
+                "boundary '{}' is already armed",
+                self.id
+            ))),
+        }
+    }
+
+    fn quiesce(&mut self) -> OmniResult<()> {
+        match self.state {
+            BoundaryState::Armed => {
+                self.state = BoundaryState::Quiesced;
+                Ok(())
+            }
+            _ => Err(OmniError::InvalidState(format!(
+                "boundary '{}' is not armed",
+                self.id
+            ))),
+        }
+    }
+
+    fn reset(&mut self) -> OmniResult<()> {
+        self.power_states = [DomainPowerState::On; 2];
+        self.state = BoundaryState::Created;
+        Ok(())
+    }
+
+    fn set_power_state(&mut self, side: BoundarySideId, state: DomainPowerState) -> OmniResult<()> {
+        self.power_states[side.index()] = state;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1185,5 +1286,42 @@ mod tests {
         assert_eq!(boundary.id().as_str(), "mbox0");
         assert_eq!(boundary.sides()[0].view.as_str(), "mbox0");
         assert_eq!(boundary.sides()[1].view.as_str(), "dpu0.mbox0");
+    }
+
+    #[test]
+    fn pcie_function_capabilities_and_lifecycle() {
+        let mut boundary = PcieFunctionBoundary::new(
+            BoundaryId::new("dpu-pf"),
+            [
+                side(BoundarySideId::A, "root", "cpu0", None),
+                side(BoundarySideId::B, "dpu0", "dpu0.soc0", None),
+            ],
+        );
+        assert_eq!(boundary.kind(), BoundaryKind::PcieFunction);
+        assert_eq!(boundary.kind().name(), "pcie_function");
+        let caps = boundary.capabilities();
+        assert!(caps.contains(BoundaryCapabilities::ADDRESS_WINDOW));
+        assert!(caps.contains(BoundaryCapabilities::IRQ_ROUTE));
+        assert!(caps.contains(BoundaryCapabilities::DMA_PORT));
+        assert!(caps.contains(BoundaryCapabilities::SYNC));
+        assert!(caps.contains(BoundaryCapabilities::POWER_CONTROL));
+        assert!(!caps.contains(BoundaryCapabilities::SHARED_STATE));
+
+        assert_eq!(boundary.state(), BoundaryState::Created);
+        boundary.arm().expect("arm");
+        boundary
+            .set_power_state(BoundarySideId::B, DomainPowerState::Suspended)
+            .expect("power state");
+        assert_eq!(
+            boundary.power_state(BoundarySideId::B),
+            DomainPowerState::Suspended
+        );
+        boundary.quiesce().expect("quiesce");
+        boundary.reset().expect("reset");
+        assert_eq!(
+            boundary.power_state(BoundarySideId::B),
+            DomainPowerState::On
+        );
+        assert_eq!(boundary.state(), BoundaryState::Created);
     }
 }
