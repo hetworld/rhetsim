@@ -936,6 +936,7 @@ dependencies = [
 name = "rhetsim-manifest"
 version = "0.1.0"
 dependencies = [
+ "rhetsim-accel-npu",
  "rhetsim-component",
  "rhetsim-core",
  "rhetsim-cpu-mock",
