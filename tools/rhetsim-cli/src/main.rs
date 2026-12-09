@@ -442,7 +442,7 @@ fn main() {
             );
             std::process::exit(2);
         }
-        let expanded = match loaded.document.to_expanded() {
+        let expanded = match expand_document(&loaded.document) {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -489,7 +489,7 @@ fn main() {
             );
             std::process::exit(2);
         }
-        let expanded = match loaded.document.to_expanded() {
+        let expanded = match expand_document(&loaded.document) {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -536,7 +536,7 @@ fn main() {
             );
             std::process::exit(2);
         }
-        let expanded = match loaded.document.to_expanded() {
+        let expanded = match expand_document(&loaded.document) {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -569,7 +569,7 @@ fn main() {
             );
             std::process::exit(2);
         }
-        let expanded = match loaded.document.to_expanded() {
+        let expanded = match expand_document(&loaded.document) {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -616,7 +616,7 @@ fn main() {
             );
             std::process::exit(2);
         }
-        let expanded = match loaded.document.to_expanded() {
+        let expanded = match expand_document(&loaded.document) {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -661,7 +661,7 @@ fn main() {
     }
 
     if parsed.flag("--print-expanded") {
-        let expanded = match loaded.document.to_expanded() {
+        let expanded = match expand_document(&loaded.document) {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -725,7 +725,7 @@ fn main() {
     let has_boot = document.boot().is_some_and(|boot| boot.firmware.is_some())
         || parsed.str("--firmware").is_some();
     if has_boot {
-        let expanded = match document.to_expanded() {
+        let expanded = match expand_document(&document) {
             Ok(expanded) => expanded,
             Err(error) => {
                 error!(target: "cli", "Error expanding manifest: {error}");
@@ -5101,7 +5101,9 @@ fn component_registry() -> ComponentRegistry {
     let version = env!("CARGO_PKG_VERSION");
     let mut registry = ComponentRegistry::new();
 
-    for kind in ["rhetsim-mem-sram", "rhetsim-mem-gddr"] {
+    // SRAM is a catalog class (`rhetsim-mem-sram`); GDDR still comes from the
+    // legacy memory factory until it has one.
+    for kind in ["rhetsim-mem-gddr"] {
         let desc = ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE);
         registry.register_memory(desc, Box::new(create_mem_target));
     }
@@ -5631,6 +5633,15 @@ fn apply_kind_model_override(
             }
         }
     }
+}
+
+fn expand_document(
+    document: &ManifestDocument,
+) -> Result<rhetsim_manifest::ExpandedManifest, String> {
+    let (catalog, _) = catalog_and_registry()?;
+    document
+        .to_expanded_with_catalog(&catalog)
+        .map_err(|error| error.to_string())
 }
 
 fn build_platform(

@@ -239,6 +239,46 @@ pub type UnitFactory =
 pub type MemoryFactory =
     Arc<dyn Fn(&ComponentBuildCtx<'_>) -> OmniResult<BuiltMemory> + Send + Sync>;
 
+/// Description of a composite component's child domain and ports.
+#[derive(Debug, Clone, Default)]
+pub struct CompositeClassDesc {
+    /// Expanded domain template (a `DomainDesc` object without id/parent).
+    pub child_domain: serde_json::Value,
+    /// Ports expanded into composite-owned boundaries.
+    pub ports: Vec<CompositePortDesc>,
+}
+
+/// One composite port expanded into a composite-owned boundary.
+#[derive(Debug, Clone)]
+pub struct CompositePortDesc {
+    /// Boundary id suffix; the generated id is `<unit>.<suffix>`.
+    pub suffix: String,
+    /// Boundary kind.
+    pub kind: crate::boundary::BoundaryKind,
+    /// Declarative channel (no side views or windows).
+    pub declarative: bool,
+    /// Window base in both domains (non-declarative ports).
+    pub window_base: u64,
+    /// Window size in both domains (non-declarative ports).
+    pub window_size: u64,
+    /// Unit inside the child domain seen by the child side.
+    pub child_view: Option<String>,
+}
+
+impl CompositePortDesc {
+    /// Create a port description with a zero window.
+    pub fn new(suffix: impl Into<String>, kind: crate::boundary::BoundaryKind) -> Self {
+        Self {
+            suffix: suffix.into(),
+            kind,
+            declarative: false,
+            window_base: 0,
+            window_size: 0,
+            child_view: None,
+        }
+    }
+}
+
 /// The two factory shapes supported by the A1 catalog.
 #[derive(Clone)]
 pub enum ComponentFactory {
@@ -281,6 +321,8 @@ pub struct ComponentClass {
     pub registers: Option<RegisterMap>,
     /// Component factory.
     pub factory: ComponentFactory,
+    /// Composite child-domain and port declaration, if any.
+    pub composite: Option<CompositeClassDesc>,
 }
 
 impl ComponentClass {
@@ -303,6 +345,7 @@ impl ComponentClass {
             schema_raw: None,
             registers: None,
             factory: None,
+            composite: None,
         }
     }
 
@@ -381,6 +424,7 @@ pub struct ComponentClassBuilder {
     schema_raw: Option<String>,
     registers: Option<RegisterMap>,
     factory: Option<ComponentFactory>,
+    composite: Option<CompositeClassDesc>,
 }
 
 impl ComponentClassBuilder {
@@ -484,6 +528,12 @@ impl ComponentClassBuilder {
     }
 
     /// Validate and finish the class.
+    /// Declare a composite child domain and its ports.
+    pub fn composite(mut self, composite: CompositeClassDesc) -> Self {
+        self.composite = Some(composite);
+        self
+    }
+
     pub fn build(self) -> Result<ComponentClass, ComponentError> {
         if self.kind.is_empty() {
             return Err(ComponentError::InvalidClass {
@@ -619,6 +669,7 @@ impl ComponentClassBuilder {
             schema_json,
             registers: self.registers,
             factory,
+            composite: self.composite,
         })
     }
 }

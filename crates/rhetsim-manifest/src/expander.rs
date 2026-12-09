@@ -74,6 +74,16 @@ impl Expander {
         })
     }
 
+    /// Expand an author manifest and component-declared composites.
+    pub fn expand_with_catalog(
+        &self,
+        manifest: &Manifest,
+        catalog: &rhetsim_component::ComponentCatalog,
+    ) -> OmniResult<ExpandedManifest> {
+        let expanded = self.expand(manifest)?;
+        crate::composite::expand_composites(&expanded, catalog)
+    }
+
     /// Old v1 count-only expansion, kept for `--flatten` and author validation.
     pub fn expand_v1(&self, manifest: &Manifest) -> OmniResult<Manifest> {
         let mut expanded = manifest.clone();

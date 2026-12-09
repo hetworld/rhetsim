@@ -1,0 +1,13 @@
+[package]
+name = "rhetsim-misc-composite-npu"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rhetsim-component = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+rhetsim-mem-sram = { workspace = true }
+rhetsim-accel-npu = { workspace = true }

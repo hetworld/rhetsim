@@ -906,10 +906,11 @@ impl Realizer {
         manifest_dir: &Path,
         author: Option<&Manifest>,
     ) -> OmniResult<Platform> {
-        self.check_expanded_with_catalog(expanded)?;
-        let scope_plan = plan_scopes(expanded, &self.catalog)?;
+        let expanded = crate::composite::expand_composites(expanded, &self.catalog)?;
+        self.check_expanded_with_catalog(&expanded)?;
+        let scope_plan = plan_scopes(&expanded, &self.catalog)?;
         let plans = expanded.domain_plan()?;
-        let mut boundary_set = BoundarySet::build(expanded, &plans)?;
+        let mut boundary_set = BoundarySet::build(&expanded, &plans)?;
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
         let mut warnings = scope_plan.warnings().to_vec();
@@ -925,7 +926,7 @@ impl Realizer {
         warnings.extend(boundary_set.bind_dma_buses(&domains));
         boundary_set.arm()?;
         let dma_ports = boundary_set.dma_registry();
-        let power = build_power_manager(expanded, &plans)?;
+        let power = build_power_manager(&expanded, &plans)?;
 
         let manifest = match author {
             Some(manifest) => manifest.clone(),
@@ -1337,10 +1338,11 @@ impl Realizer {
         manifest_dir: &Path,
         reserved: &[DomainPath],
     ) -> OmniResult<Platform> {
-        self.check_expanded_with_catalog(expanded)?;
-        let scope_plan = plan_scopes(expanded, &self.catalog)?;
+        let expanded = crate::composite::expand_composites(expanded, &self.catalog)?;
+        self.check_expanded_with_catalog(&expanded)?;
+        let scope_plan = plan_scopes(&expanded, &self.catalog)?;
         let plans = expanded.domain_plan()?;
-        let mut boundary_set = BoundarySet::build(expanded, &plans)?;
+        let mut boundary_set = BoundarySet::build(&expanded, &plans)?;
         let mut fidelity = BTreeMap::new();
         let mut requested_fidelity = BTreeMap::new();
         let mut warnings = scope_plan.warnings().to_vec();
@@ -1379,7 +1381,7 @@ impl Realizer {
         warnings.extend(boundary_set.bind_dma_buses(&domains));
         boundary_set.arm()?;
         let dma_ports = boundary_set.dma_registry();
-        let power = build_power_manager(expanded, &plans)?;
+        let power = build_power_manager(&expanded, &plans)?;
         let manifest = expanded.root_manifest().ok_or_else(|| {
             rhetsim_core::error::OmniError::RealizeFailed(
                 "expanded manifest has no root domain".to_string(),
@@ -1432,8 +1434,9 @@ impl Realizer {
         manifest_dir: &Path,
         booted: &[DomainPath],
     ) -> OmniResult<ChildDomains> {
-        self.check_expanded_with_catalog(expanded)?;
-        let scope_plan = plan_scopes(expanded, &self.catalog)?;
+        let expanded = crate::composite::expand_composites(expanded, &self.catalog)?;
+        self.check_expanded_with_catalog(&expanded)?;
+        let scope_plan = plan_scopes(&expanded, &self.catalog)?;
         let plans = expanded.domain_plan()?;
         for path in booted {
             if path.is_root() || !plans.iter().any(|plan| &plan.path == path) {
@@ -1443,7 +1446,7 @@ impl Realizer {
                 )));
             }
         }
-        let mut boundary_set = BoundarySet::build(expanded, &plans)?;
+        let mut boundary_set = BoundarySet::build(&expanded, &plans)?;
         let realized: Vec<DomainPlan<'_>> = plans
             .iter()
             .filter(|plan| !plan.path.is_root() && !booted.contains(&plan.path))
@@ -1493,7 +1496,7 @@ impl Realizer {
             .collect();
         let dma_ports = boundary_set.dma_registry();
         let boundaries = boundary_set.into_boundaries();
-        let power = build_power_manager(expanded, &plans)?;
+        let power = build_power_manager(&expanded, &plans)?;
 
         Ok(ChildDomains {
             domains,

@@ -42,6 +42,18 @@ impl ManifestDocument {
         }
     }
 
+    /// Expand an author manifest (including composites) or pass an expanded
+    /// manifest through with composite expansion applied.
+    pub fn to_expanded_with_catalog(
+        &self,
+        catalog: &rhetsim_component::ComponentCatalog,
+    ) -> OmniResult<ExpandedManifest> {
+        match self {
+            Self::Author(manifest) => Expander::new().expand_with_catalog(manifest, catalog),
+            Self::Expanded(manifest) => crate::composite::expand_composites(manifest, catalog),
+        }
+    }
+
     /// Author-manifest view, if this is an author document.
     pub fn as_author(&self) -> Option<&Manifest> {
         match self {

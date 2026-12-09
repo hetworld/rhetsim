@@ -1,6 +1,7 @@
 pub mod boot_plan;
 mod boundary_plan;
 pub mod compat;
+pub mod composite;
 pub mod dtb;
 pub mod expanded;
 pub mod expander;
@@ -21,6 +22,7 @@ pub use boot_plan::{
     DEFAULT_FIRMWARE_OFFSET, DEFAULT_INITRD_OFFSET, DEFAULT_KERNEL_OFFSET,
 };
 pub use compat::{catalog_from_registry, extend_catalog_from_registry};
+pub use composite::expand_composites;
 pub use expanded::{
     BoundaryDesc, BoundaryOwner, BoundarySideDesc, BoundarySync, DmaPortDesc, DomainDesc,
     DomainPlan, ExpandedManifest, ExpandedUnit, FabricPortDesc, FabricQosDesc, FabricRouteDesc,

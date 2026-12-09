@@ -10,6 +10,8 @@ pub use rhetsim_component;
 pub use rhetsim_intc_plic;
 pub use rhetsim_io_uart;
 pub use rhetsim_mem_dram;
+pub use rhetsim_mem_sram;
+pub use rhetsim_misc_composite_npu;
 pub use rhetsim_perf_ai2d;
 pub use rhetsim_perf_kpu;
 
@@ -33,6 +35,16 @@ mod tests {
         assert!(uart
             .caps
             .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::ADDRESSABLE));
+    }
+
+    #[test]
+    fn composite_npu_class_is_registered() {
+        let catalog = builtin_catalog().expect("built-in catalog");
+        let composite = catalog
+            .get("rhetsim-misc-composite-npu")
+            .expect("composite class");
+        assert!(composite.composite.is_some());
+        assert!(catalog.get("rhetsim-mem-sram").is_some());
     }
 
     #[test]

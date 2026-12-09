@@ -44,7 +44,7 @@ pub use catalog::{ClassFactory, ComponentCatalog, COMPONENT_CLASSES};
 pub use class::{
     BuiltMemory, Component, ComponentCategory, ComponentClass, ComponentClassBuilder,
     ComponentDescriptor, ComponentError, ComponentFactory, ComponentRole, ComponentSource,
-    MemoryFactory, ModelDesc, ModelGuarantees, UnitFactory,
+    CompositeClassDesc, CompositePortDesc, MemoryFactory, ModelDesc, ModelGuarantees, UnitFactory,
 };
 pub use clock::Clock;
 pub use config::ComponentConfig;

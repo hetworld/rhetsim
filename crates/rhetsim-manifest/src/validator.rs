@@ -451,9 +451,11 @@ impl Validator {
                         boundary.id
                     ));
                 }
-            } else if !boundary.owner.is_platform() {
+            } else if !boundary.owner.is_platform()
+                && !(boundary.owner.is_composite() && boundary.owner_unit.is_some())
+            {
                 report.errors.push(format!(
-                    "boundary '{}' uses owner = '{}'; only platform-owned boundaries are implemented for kind '{}'",
+                    "boundary '{}' uses owner = '{}'; only platform-owned boundaries (or composite-owned boundaries with owner_unit) are implemented for kind '{}'",
                     boundary.id,
                     boundary.owner.name(),
                     boundary.kind.name()

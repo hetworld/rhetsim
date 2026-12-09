@@ -757,6 +757,8 @@ dependencies = [
  "rhetsim-intc-plic",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
+ "rhetsim-mem-sram",
+ "rhetsim-misc-composite-npu",
  "rhetsim-perf-ai2d",
  "rhetsim-perf-kpu",
 ]
@@ -944,6 +946,8 @@ dependencies = [
  "rhetsim-intc-plic",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
+ "rhetsim-mem-sram",
+ "rhetsim-misc-composite-npu",
  "rhetsim-riscv-isa",
  "serde",
  "serde_json",
@@ -971,7 +975,21 @@ dependencies = [
 name = "rhetsim-mem-sram"
 version = "0.1.0"
 dependencies = [
+ "rhetsim-component",
  "rhetsim-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rhetsim-misc-composite-npu"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-accel-npu",
+ "rhetsim-component",
+ "rhetsim-mem-sram",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

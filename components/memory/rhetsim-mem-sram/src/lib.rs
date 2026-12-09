@@ -1,9 +1,13 @@
 //! SRAM memory component — Vec<u8> backed, implements Unit + MemTarget.
 
+use rhetsim_component::class::{
+    BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ModelDesc, ModelGuarantees,
+};
+use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 pub struct Sram {
     id: UnitId,
@@ -34,7 +38,7 @@ impl Unit for Sram {
         &self.id
     }
     fn kind(&self) -> &'static str {
-        "sram"
+        "rhetsim-mem-sram"
     }
     fn caps(&self) -> UnitCaps {
         UnitCaps::ADDRESSABLE | UnitCaps::SNAPSHOTTABLE
@@ -150,6 +154,60 @@ impl MemTarget for Sram {
 }
 
 pub fn register() {}
+
+/// Component configuration for SRAM.
+#[derive(Debug, Clone, Default, serde::Deserialize, rhetsim_component::ComponentConfig)]
+#[serde(deny_unknown_fields)]
+#[config(validate = "validate_sram_config")]
+pub struct SramConfig {
+    /// Size in bytes.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Size in KiB; used when `size` is absent.
+    #[serde(default)]
+    pub size_kb: Option<u64>,
+    /// Guest physical base address.
+    #[serde(default)]
+    pub base: Option<u64>,
+}
+
+fn validate_sram_config(config: &SramConfig) -> Result<(), String> {
+    if config.size == Some(0) || config.size_kb == Some(0) {
+        return Err("SRAM size must be non-zero".to_string());
+    }
+    Ok(())
+}
+
+/// Component class metadata and memory factory for SRAM.
+pub fn sram_class() -> Result<ComponentClass, ComponentError> {
+    const FIDELITIES: &[FidelityLevel] = &[FidelityLevel::Functional, FidelityLevel::Analytical];
+    ComponentClass::builder("rhetsim-mem-sram", ComponentCategory::Memory)
+        .version(env!("CARGO_PKG_VERSION"))
+        .caps(UnitCaps::ADDRESSABLE | UnitCaps::SNAPSHOTTABLE)
+        .roles(&[rhetsim_component::ComponentRole::Memory])
+        .fidelities(FIDELITIES)
+        .models(&[
+            ModelDesc::new("functional", FidelityLevel::Functional)
+                .guarantees(ModelGuarantees::FUNCTIONAL),
+            ModelDesc::new("analytical", FidelityLevel::Analytical)
+                .guarantees(ModelGuarantees::ACCOUNTING),
+        ])
+        .config::<SramConfig>()
+        .memory_factory(|ctx| {
+            let config = ctx.config::<SramConfig>()?;
+            let size = config
+                .size
+                .unwrap_or_else(|| config.size_kb.unwrap_or(64) * 1024)
+                as usize;
+            let base = config.base.unwrap_or(0);
+            let sram = Arc::new(Sram::with_base(ctx.id.as_str(), size, base));
+            let target: Arc<dyn MemTarget> = sram;
+            Ok(BuiltMemory { target, host: None })
+        })
+        .build()
+}
+
+rhetsim_component::register_component!(sram_class, SRAM_CLASS_REGISTRATION);
 
 #[cfg(test)]
 mod tests {

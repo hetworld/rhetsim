@@ -32,6 +32,7 @@ members = [
     "components/io/rhetsim-io-i2c-dw",
     "components/io/rhetsim-io-k230-media",
     "components/misc/rhetsim-misc-k230",
+    "components/misc/rhetsim-misc-composite-npu",
     "components/bus/rhetsim-bus-pci",
     "components/virtio/rhetsim-virtio",
     "components/net/rhetsim-virtio-net",
@@ -67,6 +68,8 @@ rhetsim-mem-dram = { path = "components/memory/rhetsim-mem-dram" }
 rhetsim-accel-npu = { path = "components/accel/rhetsim-accel-npu" }
 rhetsim-io-k230-media = { path = "components/io/rhetsim-io-k230-media" }
 rhetsim-misc-k230 = { path = "components/misc/rhetsim-misc-k230" }
+rhetsim-misc-composite-npu = { path = "components/misc/rhetsim-misc-composite-npu" }
+rhetsim-mem-sram = { path = "components/memory/rhetsim-mem-sram" }
 rhetsim-dtb      = { path = "crates/rhetsim-dtb" }
 rhetsim-runtime  = { path = "crates/rhetsim-runtime" }
 rhetsim-tcg      = { path = "crates/rhetsim-tcg" }
