@@ -1165,3 +1165,29 @@ fn print_models_reports_families_guarantees_and_metrics() {
         .iter()
         .any(|metric| metric["name"] == "output_pixels" && metric["invariant"] == true));
 }
+
+const COMPOSITE_NPU: &str = r#"
+schema_version = 2
+name = "composite-npu"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "accel0"
+kind = "rhetsim-misc-composite-npu"
+"#;
+
+#[test]
+fn print_expanded_expands_composites() {
+    let path = fixture("composite-npu", COMPOSITE_NPU);
+    let output = run(&[path.to_str().expect("path"), "--print-expanded"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("id = \"accel0\""), "{stdout}");
+    assert!(stdout.contains("parent = \"root\""), "{stdout}");
+    assert!(stdout.contains("kind = \"rhetsim-accel-npu\""), "{stdout}");
+    assert!(stdout.contains("kind = \"rhetsim-mem-sram\""), "{stdout}");
+    assert!(stdout.contains("accel0.pf"), "{stdout}");
+    assert!(stdout.contains("accel0.mbox"), "{stdout}");
+}
