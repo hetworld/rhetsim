@@ -366,6 +366,17 @@ fn main() {
         apply_fidelity_override(&mut loaded.document, request);
     }
 
+    if let Some(raw) = parsed.str("--fidelity-for") {
+        let Some(pairs) = parse_fidelity_for(&raw) else {
+            error!(
+                target: "cli",
+                "invalid --fidelity-for '{raw}' (expected kind=level[,kind=level])"
+            );
+            std::process::exit(2);
+        };
+        apply_fidelity_for(&mut loaded.document, &pairs);
+    }
+
     // The KPU has two implementations behind the same MMIO contract. A build
     // or instance can pin one in the manifest; the flag is the test/experiment
     // override and has the same rewrite semantics as --fidelity.
@@ -391,6 +402,18 @@ fn main() {
             std::process::exit(2);
         }
         apply_kind_config_override(&mut loaded.document, "rhetsim-accel-ai2d", "model", &model);
+    }
+
+    let mut fidelity_warnings = Vec::new();
+    if let Err(error) = rhetsim_manifest::fidelity::normalize_legacy_fidelity(
+        &mut loaded.document,
+        &mut fidelity_warnings,
+    ) {
+        error!(target: "cli", "Error normalizing fidelity: {error}");
+        std::process::exit(1);
+    }
+    for warning in fidelity_warnings {
+        warn!(target: "fidelity", "{}", warning);
     }
 
     if parsed.flag("--list-domains") {
@@ -5445,6 +5468,38 @@ fn apply_fidelity_override(document: &mut ManifestDocument, request: FidelityReq
     }
 }
 
+fn apply_fidelity_for(document: &mut ManifestDocument, pairs: &[(String, FidelityRequest)]) {
+    let request_for = |kind: &str| {
+        pairs
+            .iter()
+            .find(|(pair_kind, _)| pair_kind == kind)
+            .map(|(_, request)| *request)
+    };
+    match document {
+        ManifestDocument::Author(manifest) => {
+            for unit in &mut manifest.units {
+                if let Some(request) = request_for(&unit.kind) {
+                    unit.fidelity = Some(request);
+                }
+            }
+            for template in &mut manifest.templates {
+                if let Some(request) = request_for(&template.kind) {
+                    template.fidelity = Some(request);
+                }
+            }
+        }
+        ManifestDocument::Expanded(expanded) => {
+            for domain in &mut expanded.domains {
+                for unit in &mut domain.units {
+                    if let Some(request) = request_for(&unit.kind) {
+                        unit.fidelity = Some(request);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn apply_kind_config_override(document: &mut ManifestDocument, kind: &str, key: &str, value: &str) {
     let apply = |unit_kind: &str, config: &mut serde_json::Value| {
         if unit_kind != kind {
@@ -5835,6 +5890,28 @@ fn parse_fidelity(value: &str) -> Option<FidelityRequest> {
         "approximate" => Some(FidelityRequest::Approximate),
         "cycle_accurate" => Some(FidelityRequest::CycleAccurate),
         _ => None,
+    }
+}
+
+/// Parse `kind=level[,kind=level]` into per-kind fidelity overrides.
+fn parse_fidelity_for(value: &str) -> Option<Vec<(String, FidelityRequest)>> {
+    let mut pairs = Vec::new();
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (kind, level) = entry.split_once('=')?;
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return None;
+        }
+        pairs.push((kind.to_string(), parse_fidelity(level.trim())?));
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs)
     }
 }
 

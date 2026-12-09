@@ -439,6 +439,12 @@ help = "Model fidelity: fast|balanced|accurate (or a level name)"
 help_section = "Manifest options"
 
 [[option]]
+name = "--fidelity-for"
+arg = "<kind>=<name>[,...]"
+help = "Per-kind fidelity override, applied after --fidelity"
+help_section = "Manifest options"
+
+[[option]]
 name = "--checker"
 arg = "<mode>"
 help = "Access checker: off|warn|fail"
