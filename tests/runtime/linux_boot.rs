@@ -34,8 +34,6 @@ const INIT_OK: &[u8] = b"RHETSIM_INIT_OK";
 fn linux_boot() {
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .unwrap()
-        .parent()
         .unwrap();
     let fw_path = workspace
         .parent()

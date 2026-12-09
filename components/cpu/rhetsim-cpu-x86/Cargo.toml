@@ -24,30 +24,3 @@ kvm-bindings = { workspace = true, optional = true }
 libc = { workspace = true }
 tracing = { workspace = true }
 
-[[test]]
-name = "kvm_smoke"
-required-features = ["kvm"]
-
-[[test]]
-name = "protected_mmio"
-required-features = ["kvm"]
-
-[[test]]
-name = "long_mode_irq"
-required-features = ["kvm"]
-
-[[test]]
-name = "pit_timer"
-required-features = ["kvm"]
-
-[[test]]
-name = "bzimage_boot"
-required-features = ["kvm"]
-
-[[test]]
-name = "uart_irq"
-required-features = ["kvm"]
-
-[[test]]
-name = "poweroff"
-required-features = ["kvm"]

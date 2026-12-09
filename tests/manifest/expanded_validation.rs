@@ -460,7 +460,7 @@ fn domain_execution_inherits_through_parent_chain() {
 
 #[test]
 fn all_reference_machines_expand_and_validate() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut checked = 0;
     for entry in walk_machines(&root) {
         let loaded = rhetsim_manifest::loader::load_document_from_file(&entry)

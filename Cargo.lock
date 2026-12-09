@@ -1083,6 +1083,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhetsim-tests"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "rhetsim-accel-ai2d",
+ "rhetsim-accel-dpu",
+ "rhetsim-accel-gpgpu",
+ "rhetsim-accel-kpu",
+ "rhetsim-accel-npu",
+ "rhetsim-bus-pci",
+ "rhetsim-component",
+ "rhetsim-component-test",
+ "rhetsim-core",
+ "rhetsim-cpu-arm",
+ "rhetsim-cpu-mock",
+ "rhetsim-cpu-riscv",
+ "rhetsim-cpu-x86",
+ "rhetsim-fdt",
+ "rhetsim-intc-clint",
+ "rhetsim-intc-gicv3",
+ "rhetsim-intc-plic",
+ "rhetsim-io-dma",
+ "rhetsim-io-uart",
+ "rhetsim-manifest",
+ "rhetsim-mem-dram",
+ "rhetsim-mem-gddr",
+ "rhetsim-mem-sram",
+ "rhetsim-misc-composite-npu",
+ "rhetsim-perf-ai2d",
+ "rhetsim-perf-kpu",
+ "rhetsim-runtime",
+ "rhetsim-virtio",
+ "rhetsim-virtio-console",
+ "rhetsim-virtio-net",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "rhetsim-virtio"
 version = "0.1.0"
 dependencies = [

@@ -1,10 +1,12 @@
 //! F1.1 — CLI domain document handling.
 
+#[path = "../support/mod.rs"]
+mod support;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
 fn temp_dir() -> PathBuf {
@@ -22,7 +24,7 @@ fn fixture(name: &str, contents: &str) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    Command::new(support::cli_bin())
         .args(args)
         .output()
         .expect("run rhetsim-cli")

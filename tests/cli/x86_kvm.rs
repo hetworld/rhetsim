@@ -2,6 +2,8 @@
 
 #![cfg(target_arch = "x86_64")]
 
+#[path = "../support/mod.rs"]
+mod support;
 use rhetsim_cpu_x86::KvmCpu;
 use std::process::Command;
 
@@ -43,7 +45,7 @@ fn quick_mode_runs_real_mode_payload() {
     let marker = b"RHETSIM_X86_KVM_OK\n";
     std::fs::write(&payload_path, com1_payload(marker)).expect("write payload");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg("-machine")
         .arg("x86-kvm")
         .arg("-kernel")
@@ -74,7 +76,7 @@ fn quick_mode_runs_protected32_payload() {
     let marker = b"RHETSIM_X86_PROTECTED_OK\n";
     std::fs::write(&payload_path, com1_payload32(marker)).expect("write payload");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg("-machine")
         .arg("x86-kvm")
         .arg("-kernel")
@@ -105,7 +107,7 @@ fn quick_mode_runs_long64_payload() {
     let marker = b"RHETSIM_X86_LONG64_OK\n";
     std::fs::write(&payload_path, com1_payload32(marker)).expect("write payload");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg("-machine")
         .arg("x86-kvm")
         .arg("-kernel")
@@ -151,7 +153,7 @@ console = true
     )
     .expect("write manifest");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg(dir.join("platform.toml"))
         .args(["--time", "1000"])
         .output()
@@ -218,7 +220,7 @@ targets = [{ unit = "sram0", base = 0x20000000 }]
     )
     .expect("write manifest");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg(dir.join("platform.toml"))
         .args(["--time", "1000"])
         .output()
@@ -265,7 +267,7 @@ console = true
     )
     .expect("write manifest");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg(dir.join("platform.toml"))
         .args(["--time", "1000"])
         .output()
@@ -329,7 +331,7 @@ fn quick_mode_boots_bzimage() {
     let kernel_path = dir.join("fake.bzImage");
     std::fs::write(&kernel_path, image).expect("write bzImage");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg("-machine")
         .arg("x86-kvm")
         .arg("-kernel")
@@ -361,7 +363,7 @@ fn quick_mode_boots_smp_bzimage() {
     let kernel_path = dir.join("fake.bzImage");
     std::fs::write(&kernel_path, image).expect("write bzImage");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg("-machine")
         .arg("x86-kvm")
         .arg("-kernel")
@@ -419,7 +421,7 @@ cmdline = "console=ttyS0"
     )
     .expect("write manifest");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg(dir.join("platform.toml"))
         .args(["--time", "200000000"])
         .output()
@@ -483,7 +485,7 @@ cmdline = "console=ttyS0"
     )
     .expect("write manifest");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg(dir.join("platform.toml"))
         .args(["--time", "200000000"])
         .output()
@@ -529,7 +531,7 @@ cmdline = "console=ttyS0"
     )
     .expect("write manifest");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg(dir.join("platform.toml"))
         .args(["--time", "200000000"])
         .output()
@@ -574,7 +576,7 @@ cmdline = "console=ttyS0"
     )
     .expect("write manifest");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg(dir.join("platform.toml"))
         .args(["--time", "200000000"])
         .output()
@@ -591,7 +593,7 @@ cmdline = "console=ttyS0"
 
 #[test]
 fn quick_mode_requires_kernel() {
-    let output = Command::new(env!("CARGO_BIN_EXE_rhetsim-cli"))
+    let output = Command::new(support::cli_bin())
         .arg("-machine")
         .arg("x86-kvm")
         .arg("-nographic")

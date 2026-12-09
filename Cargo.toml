@@ -50,6 +50,7 @@ members = [
     "components/accel/rhetsim-accel-ai2d",
     "components/accel/rhetsim-accel-dpu",
     "apps/rhetsim-cli",
+    "tests",
     "tools/rhetsim-dbg",
 ]
 

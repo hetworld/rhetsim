@@ -1,0 +1,344 @@
+[package]
+name = "rhetsim-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+autotests = false
+
+[features]
+default = ["kvm"]
+kvm = []
+
+[dev-dependencies]
+rhetsim-core = { path = "../crates/rhetsim-core" }
+rhetsim-component = { path = "../crates/rhetsim-component" }
+rhetsim-component-test = { path = "../crates/rhetsim-component-test" }
+rhetsim-manifest = { path = "../crates/rhetsim-manifest" }
+rhetsim-runtime = { path = "../crates/rhetsim-runtime" }
+rhetsim-fdt = { path = "../crates/rhetsim-fdt" }
+rhetsim-cpu-mock = { path = "../components/cpu/rhetsim-cpu-mock" }
+rhetsim-cpu-riscv = { path = "../components/cpu/rhetsim-cpu-riscv" }
+rhetsim-cpu-arm = { path = "../components/cpu/rhetsim-cpu-arm" }
+rhetsim-mem-dram = { path = "../components/memory/rhetsim-mem-dram" }
+rhetsim-mem-sram = { path = "../components/memory/rhetsim-mem-sram" }
+rhetsim-mem-gddr = { path = "../components/memory/rhetsim-mem-gddr" }
+rhetsim-io-uart = { path = "../components/io/rhetsim-io-uart" }
+rhetsim-io-dma = { path = "../components/io/rhetsim-io-dma" }
+rhetsim-intc-clint = { path = "../components/intc/rhetsim-intc-clint" }
+rhetsim-intc-plic = { path = "../components/intc/rhetsim-intc-plic" }
+rhetsim-intc-gicv3 = { path = "../components/intc/rhetsim-intc-gicv3" }
+rhetsim-accel-npu = { path = "../components/accel/rhetsim-accel-npu" }
+rhetsim-accel-kpu = { path = "../components/accel/rhetsim-accel-kpu" }
+rhetsim-accel-ai2d = { path = "../components/accel/rhetsim-accel-ai2d" }
+rhetsim-accel-gpgpu = { path = "../components/accel/rhetsim-accel-gpgpu" }
+rhetsim-accel-dpu = { path = "../components/accel/rhetsim-accel-dpu" }
+rhetsim-perf-kpu = { path = "../components/accel/rhetsim-perf-kpu" }
+rhetsim-perf-ai2d = { path = "../components/accel/rhetsim-perf-ai2d" }
+rhetsim-virtio = { path = "../components/virtio/rhetsim-virtio" }
+rhetsim-virtio-net = { path = "../components/net/rhetsim-virtio-net" }
+rhetsim-virtio-console = { path = "../components/char/rhetsim-virtio-console" }
+rhetsim-bus-pci = { path = "../components/bus/rhetsim-bus-pci" }
+rhetsim-misc-composite-npu = { path = "../components/misc/rhetsim-misc-composite-npu" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.8"
+tracing = { workspace = true }
+object = { version = "0.36", default-features = false, features = ["read_core", "elf"] }
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+rhetsim-cpu-x86 = { path = "../components/cpu/rhetsim-cpu-x86", features = ["kvm"] }
+
+[[test]]
+name = "cli-domains"
+path = "cli/domains.rs"
+
+[[test]]
+name = "cli-x86_kvm"
+path = "cli/x86_kvm.rs"
+
+[[test]]
+name = "components-accel-ai2d-functional"
+path = "components/accel-ai2d/functional.rs"
+
+[[test]]
+name = "components-accel-kpu-functional"
+path = "components/accel-kpu/functional.rs"
+
+[[test]]
+name = "components-accel-npu-conformance"
+path = "components/accel-npu/conformance.rs"
+
+[[test]]
+name = "components-accel-npu-dma_port"
+path = "components/accel-npu/dma_port.rs"
+
+[[test]]
+name = "components-accel-npu-functional"
+path = "components/accel-npu/functional.rs"
+
+[[test]]
+name = "components-cpu-arm-arm_boot"
+path = "components/cpu-arm/arm_boot.rs"
+
+[[test]]
+name = "components-cpu-riscv-isa_compliance"
+path = "components/cpu-riscv/isa_compliance.rs"
+
+[[test]]
+name = "components-cpu-riscv-jit_difftest"
+path = "components/cpu-riscv/jit_difftest.rs"
+
+[[test]]
+name = "components-cpu-riscv-mttcg_atomics"
+path = "components/cpu-riscv/mttcg_atomics.rs"
+
+[[test]]
+name = "components-cpu-riscv-spike_difftest"
+path = "components/cpu-riscv/spike_difftest.rs"
+
+[[test]]
+name = "components-cpu-x86-bzimage_boot"
+path = "components/cpu-x86/bzimage_boot.rs"
+required-features = ["kvm"]
+
+[[test]]
+name = "components-cpu-x86-kvm_smoke"
+path = "components/cpu-x86/kvm_smoke.rs"
+required-features = ["kvm"]
+
+[[test]]
+name = "components-cpu-x86-long_mode_irq"
+path = "components/cpu-x86/long_mode_irq.rs"
+required-features = ["kvm"]
+
+[[test]]
+name = "components-cpu-x86-pit_timer"
+path = "components/cpu-x86/pit_timer.rs"
+required-features = ["kvm"]
+
+[[test]]
+name = "components-cpu-x86-poweroff"
+path = "components/cpu-x86/poweroff.rs"
+required-features = ["kvm"]
+
+[[test]]
+name = "components-cpu-x86-protected_mmio"
+path = "components/cpu-x86/protected_mmio.rs"
+required-features = ["kvm"]
+
+[[test]]
+name = "components-cpu-x86-uart_irq"
+path = "components/cpu-x86/uart_irq.rs"
+required-features = ["kvm"]
+
+[[test]]
+name = "components-intc-gicv3-integ_test"
+path = "components/intc-gicv3/integ_test.rs"
+
+[[test]]
+name = "components-intc-gicv3-unit_test"
+path = "components/intc-gicv3/unit_test.rs"
+
+[[test]]
+name = "components-intc-plic-conformance"
+path = "components/intc-plic/conformance.rs"
+
+[[test]]
+name = "components-io-uart-conformance"
+path = "components/io-uart/conformance.rs"
+
+[[test]]
+name = "components-perf-ai2d-conformance"
+path = "components/perf-ai2d/conformance.rs"
+
+[[test]]
+name = "components-perf-kpu-conformance"
+path = "components/perf-kpu/conformance.rs"
+
+[[test]]
+name = "fdt-roundtrip"
+path = "fdt/roundtrip.rs"
+
+[[test]]
+name = "manifest-boot_desc"
+path = "manifest/boot_desc.rs"
+
+[[test]]
+name = "manifest-boot_plan"
+path = "manifest/boot_plan.rs"
+
+[[test]]
+name = "manifest-boot_sequence"
+path = "manifest/boot_sequence.rs"
+
+[[test]]
+name = "manifest-boundaries"
+path = "manifest/boundaries.rs"
+
+[[test]]
+name = "manifest-boundary_runtime"
+path = "manifest/boundary_runtime.rs"
+
+[[test]]
+name = "manifest-child_domains"
+path = "manifest/child_domains.rs"
+
+[[test]]
+name = "manifest-composite"
+path = "manifest/composite.rs"
+
+[[test]]
+name = "manifest-cross_cutting"
+path = "manifest/cross_cutting.rs"
+
+[[test]]
+name = "manifest-dma_port"
+path = "manifest/dma_port.rs"
+
+[[test]]
+name = "manifest-domains"
+path = "manifest/domains.rs"
+
+[[test]]
+name = "manifest-expanded"
+path = "manifest/expanded.rs"
+
+[[test]]
+name = "manifest-expanded_load"
+path = "manifest/expanded_load.rs"
+
+[[test]]
+name = "manifest-expanded_validation"
+path = "manifest/expanded_validation.rs"
+
+[[test]]
+name = "manifest-power"
+path = "manifest/power.rs"
+
+[[test]]
+name = "manifest-power_runtime"
+path = "manifest/power_runtime.rs"
+
+[[test]]
+name = "manifest-profile"
+path = "manifest/profile.rs"
+
+[[test]]
+name = "manifest-realize"
+path = "manifest/realize.rs"
+
+[[test]]
+name = "manifest-scopes"
+path = "manifest/scopes.rs"
+
+[[test]]
+name = "manifest-topology"
+path = "manifest/topology.rs"
+
+[[test]]
+name = "manifest-view"
+path = "manifest/view.rs"
+
+[[test]]
+name = "runtime-arm_gicv3_irq"
+path = "runtime/arm_gicv3_irq.rs"
+
+[[test]]
+name = "runtime-arm_soc"
+path = "runtime/arm_soc.rs"
+
+[[test]]
+name = "runtime-boot_sequence"
+path = "runtime/boot_sequence.rs"
+
+[[test]]
+name = "runtime-checker_v1"
+path = "runtime/checker_v1.rs"
+
+[[test]]
+name = "runtime-composition"
+path = "runtime/composition.rs"
+
+[[test]]
+name = "runtime-dpu_benchmark"
+path = "runtime/dpu_benchmark.rs"
+
+[[test]]
+name = "runtime-end_to_end"
+path = "runtime/end_to_end.rs"
+
+[[test]]
+name = "runtime-gpgpu_kernel_dispatch"
+path = "runtime/gpgpu_kernel_dispatch.rs"
+
+[[test]]
+name = "runtime-hello_riscv"
+path = "runtime/hello_riscv.rs"
+
+[[test]]
+name = "runtime-hetero_arm_riscv"
+path = "runtime/hetero_arm_riscv.rs"
+
+[[test]]
+name = "runtime-hetero_arm_rv_gpgpu"
+path = "runtime/hetero_arm_rv_gpgpu.rs"
+
+[[test]]
+name = "runtime-hetero_cpu_gpgpu"
+path = "runtime/hetero_cpu_gpgpu.rs"
+
+[[test]]
+name = "runtime-k3_accel_platform"
+path = "runtime/k3_accel_platform.rs"
+
+[[test]]
+name = "runtime-linux_boot"
+path = "runtime/linux_boot.rs"
+
+[[test]]
+name = "runtime-linux_trace"
+path = "runtime/linux_trace.rs"
+
+[[test]]
+name = "runtime-npu_benchmark"
+path = "runtime/npu_benchmark.rs"
+
+[[test]]
+name = "runtime-npu_platform"
+path = "runtime/npu_platform.rs"
+
+[[test]]
+name = "runtime-opensbi_boot"
+path = "runtime/opensbi_boot.rs"
+
+[[test]]
+name = "runtime-opensbi_trace"
+path = "runtime/opensbi_trace.rs"
+
+[[test]]
+name = "runtime-pcie_device_access"
+path = "runtime/pcie_device_access.rs"
+
+[[test]]
+name = "runtime-riscv_sv39"
+path = "runtime/riscv_sv39.rs"
+
+[[test]]
+name = "runtime-scoped_scheduling"
+path = "runtime/scoped_scheduling.rs"
+
+[[test]]
+name = "runtime-timer_interrupt"
+path = "runtime/timer_interrupt.rs"
+
+[[test]]
+name = "runtime-timing_sync"
+path = "runtime/timing_sync.rs"
+
+[[test]]
+name = "runtime-transaction_completion"
+path = "runtime/transaction_completion.rs"
+
+[[test]]
+name = "runtime-vertical_slice"
+path = "runtime/vertical_slice.rs"

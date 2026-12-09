@@ -18,8 +18,6 @@ const HANG_ADDR: u64 = 0x800079EC; // sbi_hart_hang
 fn opensbi_trace() {
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .unwrap()
-        .parent()
         .unwrap();
     let fw_path = workspace
         .parent()

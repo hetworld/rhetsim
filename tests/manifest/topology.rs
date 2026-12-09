@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
 fn reference(name: &str) -> PathBuf {
@@ -71,7 +71,7 @@ fn bus_set(manifest: &Manifest) -> BTreeSet<String> {
 fn all_reference_machines_still_load() {
     let mut paths = machine_files(&repo_root().join("platforms/reference"));
     paths.extend(flat_manifest_files(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("manifest/fixtures"),
     ));
     assert!(!paths.is_empty());
     for path in paths {

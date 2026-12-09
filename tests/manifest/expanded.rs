@@ -5,7 +5,7 @@ use rhetsim_manifest::{load_from_file, load_from_str, ExpandedManifest, Expander
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
 fn machine_files(dir: &Path) -> Vec<PathBuf> {
