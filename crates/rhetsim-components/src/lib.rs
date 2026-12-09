@@ -4,11 +4,14 @@
 //! the final binary. The `pub use` lines below are intentional anchors; the
 //! CLI depends on this crate and therefore sees every built-in class.
 
+pub use rhetsim_accel_gpgpu;
 pub use rhetsim_accel_npu;
 pub use rhetsim_component;
 pub use rhetsim_intc_plic;
 pub use rhetsim_io_uart;
 pub use rhetsim_mem_dram;
+pub use rhetsim_perf_ai2d;
+pub use rhetsim_perf_kpu;
 
 use rhetsim_component::catalog::ComponentCatalog;
 use rhetsim_component::class::ComponentError;
@@ -57,5 +60,36 @@ mod tests {
         assert!(npu
             .caps
             .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::IRQ_SOURCE));
+    }
+
+    fn assert_model_family(kind: &str) {
+        let catalog = builtin_catalog().expect("built-in catalog");
+        let class = catalog.get(kind).expect("model family class");
+        assert_eq!(class.models.len(), class.fidelities.len());
+        assert_eq!(class.model_factories.len(), class.fidelities.len() - 1);
+        assert!(class
+            .model_factories
+            .contains_key(&rhetsim_component::rhetsim_core::backend::timing::FidelityLevel::Loose));
+        assert_eq!(
+            class.model_name(
+                rhetsim_component::rhetsim_core::backend::timing::FidelityLevel::Functional
+            ),
+            Some("functional")
+        );
+    }
+
+    #[test]
+    fn kpu_model_family_is_registered() {
+        assert_model_family("rhetsim-accel-kpu");
+    }
+
+    #[test]
+    fn ai2d_model_family_is_registered() {
+        assert_model_family("rhetsim-accel-ai2d");
+    }
+
+    #[test]
+    fn gpgpu_model_family_is_registered() {
+        assert_model_family("rhetsim-accel-gpgpu");
     }
 }

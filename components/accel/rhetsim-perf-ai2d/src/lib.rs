@@ -10,11 +10,15 @@
 //! rows, pixels and bytes they actually move. The delayed-completion device
 //! and the deterministic report build on these modules.
 
+pub mod class;
 pub mod device;
 pub mod report;
 pub mod timing;
 pub mod work;
 
+pub use class::{ai2d_class, Ai2dConfig, AI2D_METRICS, KIND};
 pub use device::{Ai2dPerf, PerfSnapshot};
 pub use timing::{Ai2dTiming, Ai2dTimingBreakdown};
 pub use work::{prepare, Ai2dWork, PreparedJob};
+
+rhetsim_component::register_component!(class::ai2d_class, AI2D_CLASS_REGISTRATION);

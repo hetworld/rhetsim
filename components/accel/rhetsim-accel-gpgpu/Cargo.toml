@@ -5,4 +5,6 @@ edition = "2021"
 
 [dependencies]
 rhetsim-core = { workspace = true }
+rhetsim-component = { workspace = true }
 rhetsim-cpu-riscv = { path = "../../cpu/rhetsim-cpu-riscv" }
+serde = { workspace = true }

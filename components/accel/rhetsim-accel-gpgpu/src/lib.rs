@@ -1,8 +1,11 @@
 //! GPGPU — functional accelerator with control registers, VRAM, and command processing.
 
+pub mod class;
 pub mod cmd_proc;
 pub mod sm;
 pub mod vram_ctrl;
+
+pub use class::{gpgpu_class, GpgpuConfig, GPGPU_METRICS, KIND};
 
 use crate::cmd_proc::GpgpuCtrl;
 pub use crate::cmd_proc::GpgpuTiming;
@@ -116,7 +119,7 @@ impl Unit for Gpgpu {
         &self.id
     }
     fn kind(&self) -> &'static str {
-        "gpgpu"
+        KIND
     }
     fn caps(&self) -> UnitCaps {
         UnitCaps::EXECUTABLE | UnitCaps::ADDRESSABLE | UnitCaps::TRANSACTIONAL
@@ -158,6 +161,8 @@ impl ExecutionBackend for Gpgpu {
 }
 
 pub fn register() {}
+
+rhetsim_component::register_component!(class::gpgpu_class, GPGPU_CLASS_REGISTRATION);
 
 #[cfg(test)]
 mod tests {

@@ -31,7 +31,7 @@ use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::host::{ConsoleIo, HostMemory};
 use rhetsim_core::irq::{IrqLine, IrqSink, MsiDesc, MsiSender};
-use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget, MemoryTiming};
+use rhetsim_core::mem::{GuestMem, MemAccessSize, MemAttrs, MemTarget};
 use rhetsim_core::mem_handle::UnitMemTarget;
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use rhetsim_cpu_riscv::{csr, RiscvCpuType, RiscvIrqLine};
@@ -52,7 +52,7 @@ use rhetsim_virtio_net::{NetBackendKind, VirtioNet};
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::os::fd::FromRawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -4968,12 +4968,6 @@ fn component_registry() -> ComponentRegistry {
     let version = env!("CARGO_PKG_VERSION");
     let mut registry = ComponentRegistry::new();
 
-    let timed_fidelity = [
-        FidelityLevel::Functional,
-        FidelityLevel::Analytical,
-        FidelityLevel::Loose,
-        FidelityLevel::Approximate,
-    ];
     for kind in ["rhetsim-mem-sram", "rhetsim-mem-gddr"] {
         let desc = ComponentDesc::new(kind, version, UnitCaps::ADDRESSABLE);
         registry.register_memory(desc, Box::new(create_mem_target));
@@ -4984,13 +4978,8 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-cpu-arm",
         "rhetsim-cpu-x86",
         "rhetsim-cpu-mock",
-        "rhetsim-accel-gpgpu",
     ] {
-        let desc = if kind == "rhetsim-accel-gpgpu" {
-            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE).with_fidelity(&timed_fidelity)
-        } else {
-            ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE)
-        };
+        let desc = ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE);
         registry.register_unit(desc, Box::new(create_unit));
     }
 
@@ -5005,18 +4994,12 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-io-k230-dsi",
         "rhetsim-intc-clint",
         "rhetsim-intc-gicv3",
-        "rhetsim-accel-kpu",
-        "rhetsim-accel-ai2d",
     ] {
         let caps = if kind == "rhetsim-intc-gicv3" {
             UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SINK
         } else if matches!(
             kind,
-            "rhetsim-accel-kpu"
-                | "rhetsim-accel-ai2d"
-                | "rhetsim-io-i2c-dw"
-                | "rhetsim-io-k230-isp"
-                | "rhetsim-io-k230-vse"
+            "rhetsim-io-i2c-dw" | "rhetsim-io-k230-isp" | "rhetsim-io-k230-vse"
         ) {
             UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SOURCE
         } else {
@@ -5659,29 +5642,6 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             desc.id
         ))),
         "rhetsim-cpu-mock" => Ok(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id))),
-        "rhetsim-accel-gpgpu" => {
-            let vram_size = cfg_usize(&desc.config, "vram_size", 64 * 1024);
-            if ctx.fidelity != FidelityLevel::Functional {
-                let timing = rhetsim_accel_gpgpu::GpgpuTiming {
-                    clock_hz: cfg_u64(&desc.config, "clock_hz", 1_000_000_000),
-                    sm_count: cfg_u64(&desc.config, "sm_count", 2) as u32,
-                    ipc_per_sm: cfg_u64(&desc.config, "ipc_per_sm", 1) as u32,
-                    memory: MemoryTiming::new(
-                        cfg_u64(&desc.config, "latency_ns", 80),
-                        cfg_u64(&desc.config, "bandwidth_gbps", 25),
-                        cfg_u64(&desc.config, "queue_depth", 16) as u32,
-                    ),
-                    overlap: ctx.fidelity != FidelityLevel::Approximate,
-                };
-                Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::with_timing(
-                    &desc.id, vram_size, timing,
-                )))
-            } else {
-                Ok(Box::new(rhetsim_accel_gpgpu::Gpgpu::new(
-                    &desc.id, vram_size,
-                )))
-            }
-        }
         "rhetsim-io-i2c-dw" => {
             let base = cfg_u64(&desc.config, "base", 0x9140_5000);
             Ok(Box::new(build_i2c(&desc.id, &desc.config, base, None)))
@@ -5737,67 +5697,6 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
         "rhetsim-io-mailbox" => {
             let base = cfg_u64(&desc.config, "base", 0x9110_4000);
             Ok(Box::new(rhetsim_io_mailbox::Mailbox::new(&desc.id, base)))
-        }
-        "rhetsim-accel-kpu" => {
-            let base = cfg_u64(&desc.config, "base", 0x8040_0000);
-            match cfg_str(&desc.config, "model", "functional") {
-                "functional" => {
-                    let mut kpu = rhetsim_accel_kpu::Kpu::new(&desc.id, base);
-                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
-                    Ok(Box::new(kpu))
-                }
-                "performance" => {
-                    let level = match cfg_str(&desc.config, "timing_profile", "balanced") {
-                        "accurate" | "approximate" => FidelityLevel::Approximate,
-                        _ => FidelityLevel::Loose,
-                    };
-                    let timing = rhetsim_perf_kpu::timing::KpuTiming::for_fidelity(level)
-                        .expect("timed fidelity level")
-                        .with_config(&desc.config);
-                    let mut kpu = rhetsim_perf_kpu::KpuPerf::new(
-                        &desc.id,
-                        base,
-                        timing,
-                        Arc::new(AtomicU64::new(0)),
-                        100,
-                    );
-                    kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
-                    Ok(Box::new(kpu))
-                }
-                other => Err(OmniError::InvalidConfig(format!(
-                    "unknown KPU model '{other}'"
-                ))),
-            }
-        }
-        "rhetsim-accel-ai2d" => {
-            let base = cfg_u64(&desc.config, "base", 0x8040_0C00);
-            match cfg_str(&desc.config, "model", "functional") {
-                "functional" => {
-                    let mut ai2d = rhetsim_accel_ai2d::Ai2d::new(&desc.id, base);
-                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
-                    Ok(Box::new(ai2d))
-                }
-                "performance" => {
-                    // The generic Realizer path has no boot loop polling the
-                    // device, so this dummy clock never advances; the K230
-                    // acceptance path uses the manual boot loop.
-                    let timing = rhetsim_perf_ai2d::Ai2dTiming::for_fidelity(FidelityLevel::Loose)
-                        .expect("timed fidelity level")
-                        .with_config(&desc.config);
-                    let mut ai2d = rhetsim_perf_ai2d::Ai2dPerf::new(
-                        &desc.id,
-                        base,
-                        timing,
-                        Arc::new(AtomicU64::new(0)),
-                        100,
-                    );
-                    ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
-                    Ok(Box::new(ai2d))
-                }
-                other => Err(OmniError::InvalidConfig(format!(
-                    "unknown AI2D model '{other}'"
-                ))),
-            }
         }
         "rhetsim-intc-clint" => {
             let num_harts = cfg_usize(&desc.config, "num_harts", 1);
@@ -5934,6 +5833,7 @@ fn cfg_bool(config: &serde_json::Value, key: &str, default: bool) -> bool {
     config.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
+#[allow(dead_code)]
 fn cfg_str<'a>(config: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
     config.get(key).and_then(|v| v.as_str()).unwrap_or(default)
 }

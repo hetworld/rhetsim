@@ -9,3 +9,6 @@ rhetsim-io-uart = { workspace = true }
 rhetsim-mem-dram = { workspace = true }
 rhetsim-accel-npu = { workspace = true }
 rhetsim-intc-plic = { path = "../../components/intc/rhetsim-intc-plic" }
+rhetsim-perf-kpu = { workspace = true }
+rhetsim-perf-ai2d = { workspace = true }
+rhetsim-accel-gpgpu = { path = "../../components/accel/rhetsim-accel-gpgpu" }

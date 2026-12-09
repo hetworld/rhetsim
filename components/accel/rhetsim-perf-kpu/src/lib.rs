@@ -17,11 +17,15 @@
 //! deterministic JSON+Markdown report.
 
 pub mod analyze;
+pub mod class;
 pub mod device;
 pub mod report;
 pub mod timing;
 pub mod work;
 
 pub use analyze::{analyze, replay_job, Analysis, AnalyzeError, JobReplay, KpuJobTrace};
+pub use class::{kpu_class, KpuConfig, KIND, KPU_METRICS};
 pub use device::{KpuPerf, PerfSnapshot};
 pub use work::{KpuInstructionCounts, KpuWork};
+
+rhetsim_component::register_component!(class::kpu_class, KPU_CLASS_REGISTRATION);

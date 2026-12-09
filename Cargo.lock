@@ -619,8 +619,10 @@ dependencies = [
 name = "rhetsim-accel-gpgpu"
 version = "0.1.0"
 dependencies = [
+ "rhetsim-component",
  "rhetsim-core",
  "rhetsim-cpu-riscv",
+ "serde",
 ]
 
 [[package]]
@@ -749,11 +751,14 @@ dependencies = [
 name = "rhetsim-components"
 version = "0.1.0"
 dependencies = [
+ "rhetsim-accel-gpgpu",
  "rhetsim-accel-npu",
  "rhetsim-component",
  "rhetsim-intc-plic",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
+ "rhetsim-perf-ai2d",
+ "rhetsim-perf-kpu",
 ]
 
 [[package]]
@@ -987,7 +992,9 @@ name = "rhetsim-perf-ai2d"
 version = "0.1.0"
 dependencies = [
  "rhetsim-accel-ai2d",
+ "rhetsim-component",
  "rhetsim-core",
+ "serde",
  "serde_json",
  "tracing",
 ]
@@ -997,7 +1004,9 @@ name = "rhetsim-perf-kpu"
 version = "0.1.0"
 dependencies = [
  "rhetsim-accel-kpu",
+ "rhetsim-component",
  "rhetsim-core",
+ "serde",
  "serde_json",
  "tracing",
 ]
