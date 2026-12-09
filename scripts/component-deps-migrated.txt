@@ -4,3 +4,4 @@
 rhetsim-io-uart
 rhetsim-accel-npu
 rhetsim-mem-dram
+rhetsim-intc-plic

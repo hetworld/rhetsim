@@ -6,6 +6,7 @@
 
 pub use rhetsim_accel_npu;
 pub use rhetsim_component;
+pub use rhetsim_intc_plic;
 pub use rhetsim_io_uart;
 pub use rhetsim_mem_dram;
 
@@ -38,6 +39,15 @@ mod tests {
         assert!(dram
             .caps
             .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::ADDRESSABLE));
+    }
+
+    #[test]
+    fn plic_class_is_registered() {
+        let catalog = builtin_catalog().expect("built-in catalog");
+        let plic = catalog.get("rhetsim-intc-plic").expect("PLIC class");
+        assert!(plic
+            .caps
+            .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::IRQ_SINK));
     }
 
     #[test]

@@ -1046,7 +1046,13 @@ fn list_units_json_reports_descriptors_and_schema() {
     assert_eq!(uart["source"], "builtin");
     assert_eq!(uart["category"], "io");
     assert!(uart["schema"]["properties"]["reg_shift"].is_object());
+    let plic = descriptors
+        .iter()
+        .find(|descriptor| descriptor["kind"] == "rhetsim-intc-plic")
+        .expect("PLIC descriptor");
+    assert_eq!(plic["source"], "builtin");
+    assert!(plic["registers"]["arrays"].is_array());
     assert!(descriptors.iter().any(|descriptor| {
-        descriptor["kind"] == "rhetsim-intc-plic" && descriptor["source"] == "legacy"
+        descriptor["kind"] == "rhetsim-intc-clint" && descriptor["source"] == "legacy"
     }));
 }

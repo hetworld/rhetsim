@@ -10,12 +10,17 @@
 //!
 //! Total size: 0x400000 (4 MiB)
 
-use rhetsim_core::diag::trace as trace_cat;
-use rhetsim_core::error::{OmniError, OmniResult};
-use rhetsim_core::irq::{IrqLineSource, IrqSink};
-use rhetsim_core::mem::{MemAccessSize, MemTarget};
-use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
-use rhetsim_core::wake::WakeHook;
+use rhetsim_component::class::{
+    ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
+};
+use rhetsim_component::regs::{Access, RegSpec, RegisterArray, RegisterMap};
+use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_component::rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_component::rhetsim_core::irq::{IrqLineSource, IrqSink};
+use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_component::rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+use rhetsim_component::rhetsim_core::wake::WakeHook;
+use rhetsim_component::Trace;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -57,6 +62,7 @@ pub struct Plic {
     /// 0/1; the SoC routes them to that core's context pair.
     local_core_view: AtomicBool,
     wake_hook: Arc<Mutex<Option<WakeHook>>>,
+    trace: Arc<Mutex<Trace>>,
 }
 
 impl Plic {
@@ -84,6 +90,7 @@ impl Plic {
             auto_complete_claims: AtomicBool::new(false),
             local_core_view: AtomicBool::new(false),
             wake_hook: Arc::new(Mutex::new(None)),
+            trace: Arc::new(Mutex::new(Trace::new("rhetsim-intc-plic"))),
         }
     }
 
@@ -106,6 +113,18 @@ impl Plic {
     /// context pair `2*i`/`2*i+1`.
     pub fn set_local_core_view(&self, enabled: bool) {
         self.local_core_view.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Install the Component API trace handle.
+    pub fn set_trace(&self, trace: Trace) {
+        *self.trace.lock().expect("plic trace lock") = trace;
+    }
+
+    fn trace_event(&self, category: &str, message: impl Into<String>) {
+        let trace = self.trace.lock().expect("plic trace lock");
+        if trace.enabled() {
+            trace.event(category, message.into());
+        }
     }
 
     /// Translate a guest offset for the accessing core's local PLIC view.
@@ -248,7 +267,7 @@ impl Unit for Plic {
         &self.id
     }
     fn kind(&self) -> &'static str {
-        "riscv-plic"
+        "rhetsim-intc-plic"
     }
     fn caps(&self) -> UnitCaps {
         UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SINK
@@ -354,7 +373,7 @@ impl MemTarget for Plic {
                         // highest-priority pending+enabled IRQ.
                         drop(state);
                         if let Some(irq) = self.claim(ctx) {
-                            tracing::trace!(target: trace_cat::PLIC, context = ctx, irq, "claim");
+                            self.trace_event("plic", format!("claim context={ctx} irq={irq}"));
                             return Ok(irq as u64);
                         }
                         return Ok(0);
@@ -379,7 +398,7 @@ impl MemTarget for Plic {
                 let idx = (offset / 4) as usize;
                 if idx > 0 && idx <= self.num_sources {
                     state.priority[idx] = val as u32;
-                    tracing::trace!(target: trace_cat::PLIC, source = idx, priority = val, "priority");
+                    self.trace_event("plic", format!("priority source={idx} value={val}"));
                     true
                 } else {
                     false
@@ -394,12 +413,9 @@ impl MemTarget for Plic {
                 let word = ((rel % ENABLE_STRIDE) / 4) as usize;
                 if ctx < self.num_contexts && word < state.enable[ctx].len() {
                     state.enable[ctx][word] = val as u32;
-                    tracing::trace!(
-                        target: trace_cat::PLIC,
-                        context = ctx,
-                        word,
-                        value = format_args!("0x{:08X}", val),
-                        "enable"
+                    self.trace_event(
+                        "plic",
+                        format!("enable context={ctx} word={word} value=0x{val:08X}"),
                     );
                     true
                 } else {
@@ -416,7 +432,10 @@ impl MemTarget for Plic {
                     match reg {
                         0 => {
                             state.threshold[ctx] = val as u32;
-                            tracing::trace!(target: trace_cat::PLIC, context = ctx, threshold = val, "threshold");
+                            self.trace_event(
+                                "plic",
+                                format!("threshold context={ctx} value={val}"),
+                            );
                             true
                         }
                         4 => {
@@ -432,7 +451,10 @@ impl MemTarget for Plic {
                                 if state.owner[irq as usize] == ctx as u32 + 1 {
                                     state.owner[irq as usize] = 0;
                                 }
-                                tracing::trace!(target: trace_cat::PLIC, context = ctx, irq, "complete");
+                                self.trace_event(
+                                    "plic",
+                                    format!("complete context={ctx} irq={irq}"),
+                                );
                                 true
                             } else {
                                 false
@@ -459,6 +481,7 @@ impl Plic {
             state: Arc::clone(&self.state),
             num_sources: self.num_sources,
             wake_hook: Arc::clone(&self.wake_hook),
+            trace: Arc::clone(&self.trace),
         }
     }
 }
@@ -482,9 +505,17 @@ struct PlicSink {
     state: Arc<RwLock<PlicState>>,
     num_sources: usize,
     wake_hook: Arc<Mutex<Option<WakeHook>>>,
+    trace: Arc<Mutex<Trace>>,
 }
 
 impl PlicSink {
+    fn trace_event(&self, category: &str, message: impl Into<String>) {
+        let trace = self.trace.lock().expect("plic trace lock");
+        if trace.enabled() {
+            trace.event(category, message.into());
+        }
+    }
+
     fn notify_wake(&self) {
         let hook = {
             let slot = self.wake_hook.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,7 +544,7 @@ impl IrqSink for PlicSink {
             let b = irq_num as usize % 32;
             state.pending[w] |= 1 << b;
         }
-        tracing::trace!(target: trace_cat::PLIC, source = irq_num, "raise");
+        self.trace_event("plic", format!("raise source={irq_num}"));
         self.notify_wake();
         Ok(())
     }
@@ -534,7 +565,7 @@ impl IrqSink for PlicSink {
             let b = irq_num as usize % 32;
             state.pending[w] &= !(1 << b);
         }
-        tracing::trace!(target: trace_cat::PLIC, source = irq_num, "lower");
+        self.trace_event("plic", format!("lower source={irq_num}"));
         self.notify_wake();
         Ok(())
     }
@@ -563,6 +594,156 @@ impl IrqLineSource for PlicContextLine {
 }
 
 pub fn register() {}
+
+/// Typed manifest configuration for the PLIC.
+#[derive(Debug, Clone, serde::Deserialize, rhetsim_component::ComponentConfig)]
+#[serde(deny_unknown_fields)]
+#[config(validate = "validate_plic_config")]
+pub struct PlicConfig {
+    /// Number of interrupt sources (IDs 1..=num_sources).
+    #[serde(default = "default_sources")]
+    pub num_sources: usize,
+    /// Number of contexts (usually 2 per hart).
+    #[serde(default = "default_contexts")]
+    pub num_contexts: usize,
+    /// MMIO base address.
+    #[serde(default = "default_base")]
+    pub base: u64,
+    /// K230-style claim without completion writes.
+    #[serde(default)]
+    pub auto_complete_claims: bool,
+    /// K230 per-core local M/S context view.
+    #[serde(default)]
+    pub local_core_view: bool,
+}
+
+fn default_sources() -> usize {
+    64
+}
+
+fn default_contexts() -> usize {
+    2
+}
+
+fn default_base() -> u64 {
+    0x0C00_0000
+}
+
+fn validate_plic_config(config: &PlicConfig) -> Result<(), String> {
+    if config.num_sources == 0 || config.num_sources > MAX_SOURCES {
+        return Err(format!(
+            "num_sources {} is outside 1..={MAX_SOURCES}",
+            config.num_sources
+        ));
+    }
+    if config.num_contexts == 0 || config.num_contexts > MAX_CONTEXTS {
+        return Err(format!(
+            "num_contexts {} is outside 1..={MAX_CONTEXTS}",
+            config.num_contexts
+        ));
+    }
+    Ok(())
+}
+
+fn plic_register_map() -> RegisterMap {
+    RegisterMap {
+        registers: vec![
+            RegSpec::new(0x0000, "PRIORITY", 4, Access::Rw, 0),
+            RegSpec::new(0x1000, "PENDING", 4, Access::Ro, 0),
+            RegSpec::new(0x2000, "ENABLE", 4, Access::Rw, 0),
+            RegSpec::new(0x20_0000, "CONTEXT", 4, Access::Rw, 0),
+        ],
+        arrays: vec![
+            RegisterArray {
+                name: "priority",
+                base: 0,
+                stride: 4,
+                count: 64,
+                width: 4,
+                access: Access::Rw,
+                reset: 0,
+            },
+            RegisterArray {
+                name: "pending",
+                base: 0x1000,
+                stride: 4,
+                count: 32,
+                width: 4,
+                access: Access::Ro,
+                reset: 0,
+            },
+            RegisterArray {
+                name: "enable",
+                base: 0x2000,
+                stride: ENABLE_STRIDE,
+                count: 2,
+                width: 4,
+                access: Access::Rw,
+                reset: 0,
+            },
+            RegisterArray {
+                name: "context",
+                base: CONTEXT_BASE,
+                stride: CONTEXT_STRIDE,
+                count: 2,
+                width: 4,
+                access: Access::Rw,
+                reset: 0,
+            },
+        ],
+    }
+}
+
+/// Component class metadata and factory for the PLIC.
+pub fn plic_class() -> Result<ComponentClass, ComponentError> {
+    ComponentClass::builder("rhetsim-intc-plic", ComponentCategory::InterruptController)
+        .version(env!("CARGO_PKG_VERSION"))
+        .caps(UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SINK)
+        .roles(&[ComponentRole::MmioDevice, ComponentRole::IrqSink])
+        .fidelities(&[FidelityLevel::Functional])
+        .models(&[ModelDesc::new("plic", FidelityLevel::Functional)])
+        .config::<PlicConfig>()
+        .registers(plic_register_map())
+        .unit_factory(|ctx| {
+            let config = ctx.config::<PlicConfig>()?;
+            let plic = Plic::new(
+                ctx.id.as_str(),
+                config.num_sources,
+                config.num_contexts,
+                config.base,
+            );
+            plic.set_auto_complete_claims(config.auto_complete_claims);
+            plic.set_local_core_view(config.local_core_view);
+            plic.set_trace(ctx.trace("rhetsim-intc-plic"));
+            Ok(Box::new(plic))
+        })
+        .build()
+}
+
+rhetsim_component::register_component!(plic_class, PLIC_CLASS_REGISTRATION);
+
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    #[test]
+    fn plic_class_metadata_and_typed_config() {
+        let class = plic_class().expect("PLIC class");
+        assert_eq!(class.kind, "rhetsim-intc-plic");
+        assert_eq!(class.category, ComponentCategory::InterruptController);
+        assert!(class.caps.contains(UnitCaps::ADDRESSABLE));
+        assert!(class.caps.contains(UnitCaps::IRQ_SINK));
+        let registers = class.registers.as_ref().expect("register map");
+        assert_eq!(registers.registers[0].name, "PRIORITY");
+        assert_eq!(registers.arrays.len(), 4);
+
+        assert!((class.validate_config)(
+            &serde_json::json!({"num_sources": 223, "num_contexts": 4, "base": 0x0C00_0000})
+        )
+        .is_ok());
+        assert!((class.validate_config)(&serde_json::json!({"num_sources": 0})).is_err());
+    }
+}
 
 #[cfg(test)]
 mod tests {

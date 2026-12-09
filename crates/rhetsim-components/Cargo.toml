@@ -8,3 +8,4 @@ rhetsim-component = { workspace = true }
 rhetsim-io-uart = { workspace = true }
 rhetsim-mem-dram = { workspace = true }
 rhetsim-accel-npu = { workspace = true }
+rhetsim-intc-plic = { path = "../../components/intc/rhetsim-intc-plic" }

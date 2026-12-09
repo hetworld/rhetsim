@@ -5004,12 +5004,11 @@ fn component_registry() -> ComponentRegistry {
         "rhetsim-io-k230-vse",
         "rhetsim-io-k230-dsi",
         "rhetsim-intc-clint",
-        "rhetsim-intc-plic",
         "rhetsim-intc-gicv3",
         "rhetsim-accel-kpu",
         "rhetsim-accel-ai2d",
     ] {
-        let caps = if matches!(kind, "rhetsim-intc-plic" | "rhetsim-intc-gicv3") {
+        let caps = if kind == "rhetsim-intc-gicv3" {
             UnitCaps::ADDRESSABLE | UnitCaps::IRQ_SINK
         } else if matches!(
             kind,
@@ -5806,15 +5805,6 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
             let clint = rhetsim_intc_clint::Clint::new(&desc.id, num_harts, base);
             clint.set_local_core_view(cfg_bool(&desc.config, "local_core_view", false));
             Ok(Box::new(clint))
-        }
-        "rhetsim-intc-plic" => {
-            let num_sources = cfg_usize(&desc.config, "num_sources", 64);
-            let num_contexts = cfg_usize(&desc.config, "num_contexts", 2);
-            let base = cfg_u64(&desc.config, "base", 0x0C00_0000);
-            let plic = rhetsim_intc_plic::Plic::new(&desc.id, num_sources, num_contexts, base);
-            plic.set_auto_complete_claims(cfg_bool(&desc.config, "auto_complete_claims", false));
-            plic.set_local_core_view(cfg_bool(&desc.config, "local_core_view", false));
-            Ok(Box::new(plic))
         }
         "rhetsim-intc-gicv3" => {
             let num_cpus = cfg_usize(&desc.config, "num_cpus", 1);
