@@ -1,0 +1,3 @@
+//! Composition root: catalog registration, platform building and adapters.
+
+pub(crate) mod adapters;

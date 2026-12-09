@@ -2,8 +2,7 @@
 
 mod args;
 mod boot;
-mod dc1_adapter;
-mod em1_adapter;
+mod composition;
 mod logging;
 mod mttcg;
 mod options_generated {
@@ -716,7 +715,7 @@ fn main() {
     // The EM-1 adapter folds the K230 soc/little/big description into the
     // single dual-core machine `boot_riscv_linux` boots. Preflight listings
     // above keep showing the authored document.
-    let (document, em1) = match em1_adapter::fold(manifest_dir, &loaded.document) {
+    let (document, em1) = match composition::adapters::em1::fold(manifest_dir, &loaded.document) {
         Ok(result) => result,
         Err(error) => {
             error!(target: "cli", "EM-1 adapter: {error}");
@@ -2208,7 +2207,7 @@ pub(crate) fn boot_riscv_linux(
     interactive: bool,
     diag: &logging::Options,
     timeline_output: Option<&report::timeline::TimelineOutput>,
-    em1: Option<&em1_adapter::Em1Binding>,
+    em1: Option<&composition::adapters::em1::Em1Binding>,
 ) {
     let root_views = prepare_boundary_views(std::mem::take(&mut plan.children.root_views));
     let mut boundaries = std::mem::take(&mut plan.children.boundaries);
@@ -5715,7 +5714,7 @@ fn build_platform(
     let (catalog, registry) = catalog_and_registry()?;
     let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry)
         .with_clock(Clock::manual());
-    let (document, dc1) = dc1_adapter::fold(document)?;
+    let (document, dc1) = composition::adapters::dc1::fold(document)?;
     let mut platform = match &document {
         ManifestDocument::Author(manifest) => realizer.realize_with_dir(manifest, manifest_dir),
         ManifestDocument::Expanded(expanded) => match &dc1 {
@@ -6620,7 +6619,7 @@ id = "root"
         let loaded = rhetsim_manifest::load_document_from_str(&text).expect("parse manifest");
         let manifest_dir = Path::new("/instances/k230/bin");
         let (document, binding) =
-            em1_adapter::fold(manifest_dir, &loaded.document).expect("fold EM-1");
+            composition::adapters::em1::fold(manifest_dir, &loaded.document).expect("fold EM-1");
         let binding = binding.expect("EM-1 binding");
         assert_eq!(binding.little, "little");
         assert_eq!(binding.big, "big");
