@@ -26,6 +26,7 @@ use rhetsim_core::diag::trace;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::metrics::{MetricDesc, MetricKind, MetricSample, MetricUnit, MetricsSource};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -420,6 +421,69 @@ impl Unit for Kpu {
             let _ = line.lower();
         }
         Ok(())
+    }
+
+    fn metrics_source(&self) -> Option<&dyn MetricsSource> {
+        Some(self)
+    }
+}
+
+/// Metrics exposed by the functional KPU model.
+pub const FUNCTIONAL_KPU_METRICS: &[MetricDesc] = &[
+    MetricDesc {
+        name: "jobs",
+        unit: MetricUnit::Count,
+        kind: MetricKind::Counter,
+        invariant: true,
+        description: "completed jobs",
+    },
+    MetricDesc {
+        name: "failed_jobs",
+        unit: MetricUnit::Count,
+        kind: MetricKind::Counter,
+        invariant: true,
+        description: "rejected jobs",
+    },
+    MetricDesc {
+        name: "kpu_steps",
+        unit: MetricUnit::Count,
+        kind: MetricKind::Counter,
+        invariant: true,
+        description: "executed instructions",
+    },
+    MetricDesc {
+        name: "last_duration_ns",
+        unit: MetricUnit::Nanoseconds,
+        kind: MetricKind::Gauge,
+        invariant: false,
+        description: "no modeled duration in the functional model",
+    },
+];
+
+impl MetricsSource for Kpu {
+    fn metric_descs(&self) -> &[MetricDesc] {
+        FUNCTIONAL_KPU_METRICS
+    }
+
+    fn sample_metrics(&self) -> Vec<MetricSample> {
+        vec![
+            MetricSample {
+                name: "jobs",
+                value: self.jobs(),
+            },
+            MetricSample {
+                name: "failed_jobs",
+                value: 0,
+            },
+            MetricSample {
+                name: "kpu_steps",
+                value: self.kpu_steps(),
+            },
+            MetricSample {
+                name: "last_duration_ns",
+                value: 0,
+            },
+        ]
     }
 }
 

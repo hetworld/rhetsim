@@ -12,6 +12,7 @@
 //! instead of hanging.
 
 pub mod job;
+pub mod metrics;
 pub mod work;
 
 pub use job::{decode, execute, Config, Outcome};
@@ -22,6 +23,7 @@ use rhetsim_core::diag::trace;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::metrics::{MetricDesc, MetricSample, MetricsSource};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -218,6 +220,62 @@ impl Unit for Ai2d {
             let _ = line.lower();
         }
         Ok(())
+    }
+
+    fn metrics_source(&self) -> Option<&dyn MetricsSource> {
+        Some(self)
+    }
+}
+
+impl MetricsSource for Ai2d {
+    fn metric_descs(&self) -> &[MetricDesc] {
+        metrics::AI2D_METRICS
+    }
+
+    fn sample_metrics(&self) -> Vec<MetricSample> {
+        let work = self.work();
+        vec![
+            MetricSample {
+                name: "jobs",
+                value: self.jobs(),
+            },
+            MetricSample {
+                name: "failed_jobs",
+                value: self.failed_jobs(),
+            },
+            MetricSample {
+                name: "output_pixels",
+                value: work.output_pixels,
+            },
+            MetricSample {
+                name: "pad_pixels",
+                value: work.pad_pixels,
+            },
+            MetricSample {
+                name: "taps",
+                value: work.taps,
+            },
+            MetricSample {
+                name: "src_bytes",
+                value: work.src_bytes,
+            },
+            MetricSample {
+                name: "dst_bytes",
+                value: work.dst_bytes,
+            },
+            MetricSample {
+                name: "dma_reads",
+                value: work.dma_reads,
+            },
+            MetricSample {
+                name: "dma_writes",
+                value: work.dma_writes,
+            },
+            MetricSample {
+                name: "last_duration_ns",
+                value: 0,
+            },
+        ]
     }
 }
 

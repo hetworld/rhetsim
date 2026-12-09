@@ -20,6 +20,7 @@
 //! decoder rejects fails immediately with `intr_num = 2` and an IRQ (the
 //! probe's empty window), without touching the queue.
 
+use crate::class::AI2D_METRICS;
 use crate::timing::Ai2dTiming;
 use crate::work::{prepare, Ai2dWork};
 use rhetsim_accel_ai2d::{
@@ -32,6 +33,7 @@ use rhetsim_core::bus::timing_coordinator::SharedTimingModel;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::metrics::{sample as sample_metric, MetricDesc, MetricSample, MetricsSource};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -72,6 +74,29 @@ pub struct PerfSnapshot {
     pub failed_jobs: u64,
     pub last_duration_ns: u64,
     pub pending: bool,
+}
+
+impl PerfSnapshot {
+    /// Rebuild a snapshot from the unified metric contract.
+    pub fn from_metric_samples(samples: &[MetricSample]) -> Option<Self> {
+        let get = |name: &str| sample_metric(samples, name).unwrap_or(0);
+        Some(Self {
+            work: Ai2dWork {
+                jobs: sample_metric(samples, "jobs")?,
+                output_pixels: get("output_pixels"),
+                pad_pixels: get("pad_pixels"),
+                taps: get("taps"),
+                src_bytes: get("src_bytes"),
+                dst_bytes: get("dst_bytes"),
+                dma_reads: get("dma_reads"),
+                dma_writes: get("dma_writes"),
+            },
+            jobs: sample_metric(samples, "jobs")?,
+            failed_jobs: get("failed_jobs"),
+            last_duration_ns: get("last_duration_ns"),
+            pending: false,
+        })
+    }
 }
 
 /// One tile in the serialized AI2D pipeline.
@@ -469,6 +494,63 @@ impl Unit for Ai2dPerf {
     fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
         Some(self)
     }
+
+    fn metrics_source(&self) -> Option<&dyn MetricsSource> {
+        Some(self)
+    }
+}
+
+impl MetricsSource for Ai2dPerf {
+    fn metric_descs(&self) -> &[MetricDesc] {
+        AI2D_METRICS
+    }
+
+    fn sample_metrics(&self) -> Vec<MetricSample> {
+        let state = self.state.read().expect("ai2d perf state");
+        let work = state.work;
+        vec![
+            MetricSample {
+                name: "jobs",
+                value: state.jobs,
+            },
+            MetricSample {
+                name: "failed_jobs",
+                value: state.failed_jobs,
+            },
+            MetricSample {
+                name: "output_pixels",
+                value: work.output_pixels,
+            },
+            MetricSample {
+                name: "pad_pixels",
+                value: work.pad_pixels,
+            },
+            MetricSample {
+                name: "taps",
+                value: work.taps,
+            },
+            MetricSample {
+                name: "src_bytes",
+                value: work.src_bytes,
+            },
+            MetricSample {
+                name: "dst_bytes",
+                value: work.dst_bytes,
+            },
+            MetricSample {
+                name: "dma_reads",
+                value: work.dma_reads,
+            },
+            MetricSample {
+                name: "dma_writes",
+                value: work.dma_writes,
+            },
+            MetricSample {
+                name: "last_duration_ns",
+                value: state.last_duration_ns,
+            },
+        ]
+    }
 }
 
 impl SharedTimingModel for Ai2dPerf {
@@ -734,6 +816,21 @@ mod tests {
         assert_eq!(TimingModel::take_events(&mut perf), 1);
         assert_eq!(TimingModel::take_events(&mut perf), 0);
         assert_eq!(clock.now_ns(), deadline_ns);
+
+        let samples = MetricsSource::sample_metrics(&perf);
+        assert_eq!(sample_metric(&samples, "jobs"), Some(1));
+        assert_eq!(sample_metric(&samples, "output_pixels"), Some(8));
+        let reconstructed = PerfSnapshot::from_metric_samples(&samples).expect("snapshot");
+        assert_eq!(reconstructed.jobs, 1);
+        assert_eq!(
+            reconstructed.work.output_pixels,
+            perf.work().output_pixels,
+            "work counters rebuild from metrics"
+        );
+        assert_eq!(
+            reconstructed.last_duration_ns,
+            perf.snapshot().last_duration_ns
+        );
     }
 
     fn write_words(perf: &Ai2dPerf, words: &[u32; 36]) {

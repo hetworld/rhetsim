@@ -15,8 +15,9 @@
 //! outputs, so they run unchanged against this device.
 
 use crate::analyze::{replay_job, AnalyzeError};
+use crate::class::KPU_METRICS;
 use crate::timing::KpuTiming;
-use crate::work::KpuWork;
+use crate::work::{KpuInstructionCounts, KpuWork};
 use rhetsim_accel_kpu::{
     CTRL_CPU_INTR_CLEAR, CTRL_ENABLE, L2_WINDOW_BASE, L2_WINDOW_LEN, MMIO_SIZE, REG_CTRL,
     REG_END_PC, REG_START_PC, REG_STATUS, REG_TIME_OUT, STATUS_RESET_SHIFT, STATUS_WORK_SHIFT,
@@ -29,6 +30,7 @@ use rhetsim_core::bus::timing_coordinator::SharedTimingModel;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_core::metrics::{sample as sample_metric, MetricDesc, MetricSample, MetricsSource};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -76,6 +78,44 @@ pub struct PerfSnapshot {
     pub replay_steps: u64,
     pub last_duration_ns: u64,
     pub pending: bool,
+}
+
+impl PerfSnapshot {
+    /// Rebuild a snapshot from the unified metric contract.
+    ///
+    /// `pending` is not a metric; callers sample the device directly when they
+    /// need it (the report path only runs after the boot drains the queues).
+    pub fn from_metric_samples(samples: &[MetricSample]) -> Option<Self> {
+        let get = |name: &str| sample_metric(samples, name).unwrap_or(0);
+        Some(Self {
+            work: KpuWork {
+                jobs: sample_metric(samples, "jobs")?,
+                instructions: get("instructions"),
+                instruction_classes: KpuInstructionCounts {
+                    scalar: get("scalar_steps"),
+                    control: get("control_steps"),
+                    l2: get("l2_steps"),
+                    conv: get("conv_steps"),
+                    mfu: get("mfu_steps"),
+                    pdp: get("pdp_steps"),
+                },
+                macs: get("macs"),
+                mfu_elements: get("mfu_elements"),
+                pdp_elements: get("pdp_elements"),
+                act0_elements: get("act0_elements"),
+                l2_read_bytes: get("l2_read_bytes"),
+                l2_write_bytes: get("l2_write_bytes"),
+                ddr_read_bytes: get("ddr_read_bytes"),
+                ddr_write_bytes: get("ddr_write_bytes"),
+                fetch_bytes: get("fetch_bytes"),
+            },
+            jobs: sample_metric(samples, "jobs")?,
+            failed_jobs: get("failed_jobs"),
+            replay_steps: get("kpu_steps"),
+            last_duration_ns: get("last_duration_ns"),
+            pending: false,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -543,6 +583,103 @@ impl Unit for KpuPerf {
     fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
         Some(self)
     }
+
+    fn metrics_source(&self) -> Option<&dyn MetricsSource> {
+        Some(self)
+    }
+}
+
+impl MetricsSource for KpuPerf {
+    fn metric_descs(&self) -> &[MetricDesc] {
+        KPU_METRICS
+    }
+
+    fn sample_metrics(&self) -> Vec<MetricSample> {
+        let state = self.state.read().expect("kpu perf state");
+        let work = state.work;
+        vec![
+            MetricSample {
+                name: "jobs",
+                value: state.jobs,
+            },
+            MetricSample {
+                name: "failed_jobs",
+                value: state.failed_jobs,
+            },
+            MetricSample {
+                name: "kpu_steps",
+                value: state.replay_steps,
+            },
+            MetricSample {
+                name: "last_duration_ns",
+                value: state.last_duration_ns,
+            },
+            MetricSample {
+                name: "instructions",
+                value: work.instructions,
+            },
+            MetricSample {
+                name: "scalar_steps",
+                value: work.instruction_classes.scalar,
+            },
+            MetricSample {
+                name: "control_steps",
+                value: work.instruction_classes.control,
+            },
+            MetricSample {
+                name: "l2_steps",
+                value: work.instruction_classes.l2,
+            },
+            MetricSample {
+                name: "conv_steps",
+                value: work.instruction_classes.conv,
+            },
+            MetricSample {
+                name: "mfu_steps",
+                value: work.instruction_classes.mfu,
+            },
+            MetricSample {
+                name: "pdp_steps",
+                value: work.instruction_classes.pdp,
+            },
+            MetricSample {
+                name: "macs",
+                value: work.macs,
+            },
+            MetricSample {
+                name: "mfu_elements",
+                value: work.mfu_elements,
+            },
+            MetricSample {
+                name: "pdp_elements",
+                value: work.pdp_elements,
+            },
+            MetricSample {
+                name: "act0_elements",
+                value: work.act0_elements,
+            },
+            MetricSample {
+                name: "l2_read_bytes",
+                value: work.l2_read_bytes,
+            },
+            MetricSample {
+                name: "l2_write_bytes",
+                value: work.l2_write_bytes,
+            },
+            MetricSample {
+                name: "ddr_read_bytes",
+                value: work.ddr_read_bytes,
+            },
+            MetricSample {
+                name: "ddr_write_bytes",
+                value: work.ddr_write_bytes,
+            },
+            MetricSample {
+                name: "fetch_bytes",
+                value: work.fetch_bytes,
+            },
+        ]
+    }
 }
 
 impl SharedTimingModel for KpuPerf {
@@ -801,6 +938,22 @@ mod tests {
         assert_eq!(TimingModel::take_events(&mut kpu), 1);
         assert_eq!(TimingModel::take_events(&mut kpu), 0);
         assert_eq!(clock.now_ns(), deadline_ns);
+
+        let samples = MetricsSource::sample_metrics(&kpu);
+        assert_eq!(sample_metric(&samples, "jobs"), Some(1));
+        assert_eq!(sample_metric(&samples, "kpu_steps"), Some(2));
+        let reconstructed = PerfSnapshot::from_metric_samples(&samples).expect("snapshot");
+        assert_eq!(reconstructed.jobs, 1);
+        assert_eq!(reconstructed.replay_steps, kpu.replay_steps());
+        assert_eq!(
+            reconstructed.work.instructions,
+            kpu.work().instructions,
+            "work counters rebuild from metrics"
+        );
+        assert_eq!(
+            reconstructed.last_duration_ns,
+            kpu.snapshot().last_duration_ns
+        );
     }
 
     fn enable(kpu: &KpuPerf, start: u32, end: u32) {

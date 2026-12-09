@@ -1554,25 +1554,31 @@ enum KpuUnit {
 }
 
 impl KpuUnit {
-    fn jobs(&self) -> u64 {
+    fn metrics(&self) -> Vec<rhetsim_core::metrics::MetricSample> {
         match self {
-            KpuUnit::Functional(kpu) => kpu.jobs(),
-            KpuUnit::Performance(kpu) => kpu.jobs(),
+            KpuUnit::Functional(kpu) => {
+                rhetsim_core::metrics::MetricsSource::sample_metrics(kpu.as_ref())
+            }
+            KpuUnit::Performance(kpu) => {
+                rhetsim_core::metrics::MetricsSource::sample_metrics(kpu.as_ref())
+            }
         }
+    }
+
+    fn metric(&self, name: &str) -> u64 {
+        rhetsim_core::metrics::sample(&self.metrics(), name).unwrap_or(0)
+    }
+
+    fn jobs(&self) -> u64 {
+        self.metric("jobs")
     }
 
     fn failed_jobs(&self) -> u64 {
-        match self {
-            KpuUnit::Functional(_) => 0,
-            KpuUnit::Performance(kpu) => kpu.failed_jobs(),
-        }
+        self.metric("failed_jobs")
     }
 
     fn kpu_steps(&self) -> u64 {
-        match self {
-            KpuUnit::Functional(kpu) => kpu.kpu_steps(),
-            KpuUnit::Performance(kpu) => kpu.replay_steps(),
-        }
+        self.metric("kpu_steps")
     }
 
     fn model_name(&self) -> &'static str {
@@ -1600,10 +1606,22 @@ impl KpuUnit {
         }
     }
 
+    fn pending(&self) -> bool {
+        match self {
+            KpuUnit::Functional(_) => false,
+            KpuUnit::Performance(kpu) => kpu.next_event_tick().is_some(),
+        }
+    }
+
     fn snapshot(&self) -> Option<rhetsim_perf_kpu::PerfSnapshot> {
         match self {
             KpuUnit::Functional(_) => None,
-            KpuUnit::Performance(kpu) => Some(kpu.snapshot()),
+            KpuUnit::Performance(_) => {
+                let mut snapshot =
+                    rhetsim_perf_kpu::PerfSnapshot::from_metric_samples(&self.metrics())?;
+                snapshot.pending = self.pending();
+                Some(snapshot)
+            }
         }
     }
 }
@@ -1616,24 +1634,39 @@ enum Ai2dUnit {
 }
 
 impl Ai2dUnit {
-    fn jobs(&self) -> u64 {
+    fn metrics(&self) -> Vec<rhetsim_core::metrics::MetricSample> {
         match self {
-            Ai2dUnit::Functional(ai2d) => ai2d.jobs(),
-            Ai2dUnit::Performance(ai2d) => ai2d.jobs(),
+            Ai2dUnit::Functional(ai2d) => {
+                rhetsim_core::metrics::MetricsSource::sample_metrics(ai2d.as_ref())
+            }
+            Ai2dUnit::Performance(ai2d) => {
+                rhetsim_core::metrics::MetricsSource::sample_metrics(ai2d.as_ref())
+            }
         }
+    }
+
+    fn metric(&self, name: &str) -> u64 {
+        rhetsim_core::metrics::sample(&self.metrics(), name).unwrap_or(0)
+    }
+
+    fn jobs(&self) -> u64 {
+        self.metric("jobs")
     }
 
     fn failed_jobs(&self) -> u64 {
-        match self {
-            Ai2dUnit::Functional(ai2d) => ai2d.failed_jobs(),
-            Ai2dUnit::Performance(ai2d) => ai2d.failed_jobs(),
-        }
+        self.metric("failed_jobs")
     }
 
     fn work(&self) -> rhetsim_accel_ai2d::Ai2dWork {
-        match self {
-            Ai2dUnit::Functional(ai2d) => ai2d.work(),
-            Ai2dUnit::Performance(ai2d) => ai2d.work(),
+        rhetsim_accel_ai2d::Ai2dWork {
+            jobs: self.metric("jobs"),
+            output_pixels: self.metric("output_pixels"),
+            pad_pixels: self.metric("pad_pixels"),
+            taps: self.metric("taps"),
+            src_bytes: self.metric("src_bytes"),
+            dst_bytes: self.metric("dst_bytes"),
+            dma_reads: self.metric("dma_reads"),
+            dma_writes: self.metric("dma_writes"),
         }
     }
 
@@ -1662,17 +1695,27 @@ impl Ai2dUnit {
         }
     }
 
+    fn pending(&self) -> bool {
+        match self {
+            Ai2dUnit::Functional(_) => false,
+            Ai2dUnit::Performance(ai2d) => ai2d.snapshot().pending,
+        }
+    }
+
     fn snapshot(&self) -> Option<rhetsim_perf_ai2d::PerfSnapshot> {
         match self {
             Ai2dUnit::Functional(_) => None,
-            Ai2dUnit::Performance(ai2d) => Some(ai2d.snapshot()),
+            Ai2dUnit::Performance(_) => {
+                let mut snapshot =
+                    rhetsim_perf_ai2d::PerfSnapshot::from_metric_samples(&self.metrics())?;
+                snapshot.pending = self.pending();
+                Some(snapshot)
+            }
         }
     }
 
     fn last_duration_ns(&self) -> u64 {
-        self.snapshot()
-            .map(|snapshot| snapshot.last_duration_ns)
-            .unwrap_or(0)
+        self.metric("last_duration_ns")
     }
 }
 
