@@ -15,8 +15,6 @@ use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_component::rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_component::rhetsim_core::unit::{Unit, UnitCaps};
 use rhetsim_component::{ComponentBuildCtx, MetricDesc, MetricKind, MetricUnit};
-use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
 
 /// Canonical manifest kind.
 pub const KIND: &str = "rhetsim-accel-kpu";
@@ -83,12 +81,13 @@ fn build_kpu(ctx: &ComponentBuildCtx<'_>, level: FidelityLevel) -> OmniResult<Bo
             ))
         })?
         .with_config(ctx.config);
-    let mut kpu = KpuPerf::new(
+    let mut kpu = KpuPerf::with_clock(
         ctx.id.as_str(),
         base,
         timing,
-        Arc::new(AtomicU64::new(0)),
+        ctx.clock(),
         100,
+        rhetsim_component::rhetsim_core::backend::timing::TimingKind::Loose,
     );
     kpu.set_initiator(initiator);
     Ok(Box::new(kpu))

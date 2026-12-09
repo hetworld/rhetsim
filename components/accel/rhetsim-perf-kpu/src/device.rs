@@ -22,14 +22,42 @@ use rhetsim_accel_kpu::{
     REG_END_PC, REG_START_PC, REG_STATUS, REG_TIME_OUT, STATUS_RESET_SHIFT, STATUS_WORK_SHIFT,
     WORK_ERROR, WORK_IDLE, WORK_RUNNING,
 };
+use rhetsim_component::Clock;
+use rhetsim_core::backend::timing::{TimingKind, TimingModel};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::warn;
+
+/// Time source for the performance device.
+enum DeviceClock {
+    /// Shared CLINT tick counter (legacy boot path).
+    Ticks(Arc<AtomicU64>),
+    /// Nanosecond clock advanced by the platform timing coordinator.
+    Ns(Clock),
+}
+
+impl DeviceClock {
+    fn now_ns(&self, ns_per_tick: u64) -> u64 {
+        match self {
+            Self::Ticks(counter) => counter.load(Ordering::Relaxed).saturating_mul(ns_per_tick),
+            Self::Ns(clock) => clock.now_ns(),
+        }
+    }
+
+    fn advance_to(&self, now_ns: u64) -> OmniResult<()> {
+        if let Self::Ns(clock) = self {
+            if now_ns > clock.now_ns() {
+                clock.advance_to(now_ns)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Instruction budget used when the timeout register is zero.
 const DEFAULT_STEP_BUDGET: u64 = 50_000_000;
@@ -146,14 +174,18 @@ pub struct KpuPerf {
     initiator: u32,
     state: RwLock<PerfState>,
     irq_line: Option<IrqLine>,
-    /// CLINT shared mtime clock (ticks).
-    clock: Arc<AtomicU64>,
+    /// Platform time source.
+    clock: DeviceClock,
     /// Nanoseconds per CLINT tick.
     ns_per_tick: u64,
     timing: KpuTiming,
+    timing_kind: TimingKind,
+    /// Completion events raised since the last `take_events`.
+    events: AtomicU32,
 }
 
 impl KpuPerf {
+    /// Create a device with an external CLINT-tick clock.
     /// Create a device with an external CLINT-tick clock.
     pub fn new(
         id: &str,
@@ -162,7 +194,35 @@ impl KpuPerf {
         clock: Arc<AtomicU64>,
         ns_per_tick: u64,
     ) -> Self {
-        Self::with_parts(id, base, timing, clock, ns_per_tick, None)
+        Self::with_parts(
+            id,
+            base,
+            timing,
+            DeviceClock::Ticks(clock),
+            ns_per_tick,
+            None,
+            TimingKind::Loose,
+        )
+    }
+
+    /// Create a device driven by a platform nanosecond clock.
+    pub fn with_clock(
+        id: &str,
+        base: u64,
+        timing: KpuTiming,
+        clock: Clock,
+        ns_per_tick: u64,
+        timing_kind: TimingKind,
+    ) -> Self {
+        Self::with_parts(
+            id,
+            base,
+            timing,
+            DeviceClock::Ns(clock),
+            ns_per_tick,
+            None,
+            timing_kind,
+        )
     }
 
     /// Create a device with a pre-attached DMA bus (tests).
@@ -174,16 +234,25 @@ impl KpuPerf {
         ns_per_tick: u64,
         bus: Arc<MemBus>,
     ) -> Self {
-        Self::with_parts(id, base, timing, clock, ns_per_tick, Some(bus))
+        Self::with_parts(
+            id,
+            base,
+            timing,
+            DeviceClock::Ticks(clock),
+            ns_per_tick,
+            Some(bus),
+            TimingKind::Loose,
+        )
     }
 
     fn with_parts(
         id: &str,
         base: u64,
         timing: KpuTiming,
-        clock: Arc<AtomicU64>,
+        clock: DeviceClock,
         ns_per_tick: u64,
         bus: Option<Arc<MemBus>>,
+        timing_kind: TimingKind,
     ) -> Self {
         Self {
             id: UnitId::new(id),
@@ -195,6 +264,8 @@ impl KpuPerf {
             clock,
             ns_per_tick: ns_per_tick.max(1),
             timing,
+            timing_kind,
+            events: AtomicU32::new(0),
         }
     }
 
@@ -221,7 +292,7 @@ impl KpuPerf {
 
     /// Replace the CLINT clock (used when the boot path builds the CLINT).
     pub fn set_clock(&mut self, clock: Arc<AtomicU64>, ns_per_tick: u64) {
-        self.clock = clock;
+        self.clock = DeviceClock::Ticks(clock);
         self.ns_per_tick = ns_per_tick.max(1);
     }
 
@@ -291,6 +362,7 @@ impl KpuPerf {
             state.intr_num = 0;
             state.refresh_status();
         }
+        self.events.fetch_add(1, Ordering::Relaxed);
         if let Some(line) = &self.irq_line {
             let _ = line.raise();
         }
@@ -363,7 +435,7 @@ impl KpuPerf {
         one.jobs = 1;
         let duration_ns = self.timing.account(&one).duration_ns;
         let ticks = duration_ns.div_ceil(self.ns_per_tick).max(1);
-        let now = self.clock.load(Ordering::Relaxed);
+        let now = self.clock.now_ns(self.ns_per_tick) / self.ns_per_tick;
         state.pending_work = Some(replay.work);
         state.pending_steps = replay.steps;
         state.deadline_tick = Some(now.saturating_add(ticks));
@@ -460,10 +532,37 @@ impl Unit for KpuPerf {
 
     fn reset(&mut self) -> OmniResult<()> {
         *self.state.write().expect("kpu perf state") = PerfState::default();
+        self.events.store(0, Ordering::Relaxed);
         if let Some(line) = &self.irq_line {
             let _ = line.lower();
         }
         Ok(())
+    }
+
+    fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
+        Some(self)
+    }
+}
+
+impl TimingModel for KpuPerf {
+    fn next_event_ns(&self) -> Option<u64> {
+        self.next_event_tick()
+            .map(|tick| tick.saturating_mul(self.ns_per_tick))
+    }
+
+    fn advance(&mut self, now_ns: u64) -> OmniResult<()> {
+        self.clock.advance_to(now_ns)?;
+        let now_tick = now_ns / self.ns_per_tick.max(1);
+        self.poll(now_tick);
+        Ok(())
+    }
+
+    fn timing_kind(&self) -> TimingKind {
+        self.timing_kind
+    }
+
+    fn take_events(&mut self) -> u32 {
+        self.events.swap(0, Ordering::Relaxed)
     }
 }
 
@@ -633,6 +732,56 @@ mod tests {
         );
         kpu.attach_irq(IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 189));
         (Arc::new(kpu), sink, bus, ddr, l2)
+    }
+
+    fn build_with_clock(program: &[u8], clock: Clock) -> TestPlatform {
+        let mut bus = MemBus::new("kpu-perf-clock-test");
+        let ddr = Arc::new(Ram::new(0x1_0000));
+        let l2 = Arc::new(Ram::new(0x1000));
+        bus.map(ddr.clone(), 0, MemAttrs::rw(), None).unwrap();
+        bus.map(l2.clone(), L2_WINDOW_BASE, MemAttrs::rw(), None)
+            .unwrap();
+        bus.write_bytes(0x100, program, 2).unwrap();
+        bus.write_bytes(L2_WINDOW_BASE, &table(), 2).unwrap();
+        let bus = Arc::new(bus);
+        let sink = Arc::new(Sink {
+            raises: AtomicU32::new(0),
+            lowers: AtomicU32::new(0),
+        });
+        let mut kpu = KpuPerf::with_clock(
+            "kpu0",
+            0x8040_0000,
+            KpuTiming::default(),
+            clock,
+            100,
+            TimingKind::Loose,
+        );
+        kpu.set_bus(bus.clone());
+        kpu.attach_irq(IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 189));
+        (Arc::new(kpu), sink, bus, ddr, l2)
+    }
+
+    #[test]
+    fn timing_model_advance_completes_jobs_and_reports_events() {
+        let clock = Clock::manual();
+        let (kpu, sink, _bus, _ddr, _l2) = build_with_clock(&simple_program(), clock.clone());
+        enable(&kpu, 0x100, 0x1000);
+        let deadline_ns = kpu.next_event_ns().expect("timing event");
+        assert!(deadline_ns > 0);
+        assert_eq!(kpu.timing_kind(), TimingKind::Loose);
+        let mut kpu = match Arc::try_unwrap(kpu) {
+            Ok(unit) => unit,
+            Err(_) => panic!("test holds the only KPU reference"),
+        };
+        kpu.advance(deadline_ns - 1).expect("advance early");
+        assert_eq!(kpu.jobs(), 0);
+        assert_eq!(kpu.take_events(), 0);
+        kpu.advance(deadline_ns).expect("advance to deadline");
+        assert_eq!(kpu.jobs(), 1);
+        assert_eq!(sink.raises.load(Ordering::SeqCst), 1);
+        assert_eq!(kpu.take_events(), 1);
+        assert_eq!(kpu.take_events(), 0);
+        assert_eq!(clock.now_ns(), deadline_ns);
     }
 
     fn enable(kpu: &KpuPerf, start: u32, end: u32) {

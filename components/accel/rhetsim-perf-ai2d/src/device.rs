@@ -25,15 +25,43 @@ use crate::work::{prepare, Ai2dWork};
 use rhetsim_accel_ai2d::{
     INTR_EXCEPTION, INTR_OK, MMIO_SIZE, REG_CALC_ENABLE_WORD, REG_INTR_CLEAR, REG_INTR_NUM,
 };
+use rhetsim_component::Clock;
+use rhetsim_core::backend::timing::{TimingKind, TimingModel};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::warn;
+
+/// Time source for the performance device.
+enum DeviceClock {
+    /// Shared CLINT tick counter (legacy boot path).
+    Ticks(Arc<AtomicU64>),
+    /// Nanosecond clock advanced by the platform timing coordinator.
+    Ns(Clock),
+}
+
+impl DeviceClock {
+    fn now_ns(&self, ns_per_tick: u64) -> u64 {
+        match self {
+            Self::Ticks(counter) => counter.load(Ordering::Relaxed).saturating_mul(ns_per_tick),
+            Self::Ns(clock) => clock.now_ns(),
+        }
+    }
+
+    fn advance_to(&self, now_ns: u64) -> OmniResult<()> {
+        if let Self::Ns(clock) = self {
+            if now_ns > clock.now_ns() {
+                clock.advance_to(now_ns)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Immutable snapshot of the device's accumulated work and job accounting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -128,11 +156,14 @@ pub struct Ai2dPerf {
     initiator: u32,
     state: RwLock<PerfState>,
     irq_line: Option<IrqLine>,
-    /// CLINT shared mtime clock (ticks).
-    clock: Arc<AtomicU64>,
+    /// Platform time source.
+    clock: DeviceClock,
     /// Nanoseconds per CLINT tick.
     ns_per_tick: u64,
     timing: Ai2dTiming,
+    timing_kind: TimingKind,
+    /// Completion events raised since the last `take_events`.
+    events: AtomicU32,
 }
 
 impl Ai2dPerf {
@@ -144,7 +175,35 @@ impl Ai2dPerf {
         clock: Arc<AtomicU64>,
         ns_per_tick: u64,
     ) -> Self {
-        Self::with_parts(id, base, timing, clock, ns_per_tick, None)
+        Self::with_parts(
+            id,
+            base,
+            timing,
+            DeviceClock::Ticks(clock),
+            ns_per_tick,
+            None,
+            TimingKind::Loose,
+        )
+    }
+
+    /// Create a device driven by a platform nanosecond clock.
+    pub fn with_clock(
+        id: &str,
+        base: u64,
+        timing: Ai2dTiming,
+        clock: Clock,
+        ns_per_tick: u64,
+        timing_kind: TimingKind,
+    ) -> Self {
+        Self::with_parts(
+            id,
+            base,
+            timing,
+            DeviceClock::Ns(clock),
+            ns_per_tick,
+            None,
+            timing_kind,
+        )
     }
 
     /// Create a device with a pre-attached (unused) DMA bus.
@@ -156,16 +215,25 @@ impl Ai2dPerf {
         ns_per_tick: u64,
         bus: Arc<MemBus>,
     ) -> Self {
-        Self::with_parts(id, base, timing, clock, ns_per_tick, Some(bus))
+        Self::with_parts(
+            id,
+            base,
+            timing,
+            DeviceClock::Ticks(clock),
+            ns_per_tick,
+            Some(bus),
+            TimingKind::Loose,
+        )
     }
 
     fn with_parts(
         id: &str,
         base: u64,
         timing: Ai2dTiming,
-        clock: Arc<AtomicU64>,
+        clock: DeviceClock,
         ns_per_tick: u64,
         bus: Option<Arc<MemBus>>,
+        timing_kind: TimingKind,
     ) -> Self {
         Self {
             id: UnitId::new(id),
@@ -177,6 +245,8 @@ impl Ai2dPerf {
             clock,
             ns_per_tick: ns_per_tick.max(1),
             timing,
+            timing_kind,
+            events: AtomicU32::new(0),
         }
     }
 
@@ -203,7 +273,7 @@ impl Ai2dPerf {
 
     /// Replace the CLINT clock (used when the boot path builds the CLINT).
     pub fn set_clock(&mut self, clock: Arc<AtomicU64>, ns_per_tick: u64) {
-        self.clock = clock;
+        self.clock = DeviceClock::Ticks(clock);
         self.ns_per_tick = ns_per_tick.max(1);
     }
 
@@ -286,6 +356,9 @@ impl Ai2dPerf {
                 }
             }
         }
+        if raised {
+            self.events.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(line) = &self.irq_line {
             if raised {
                 let _ = line.raise();
@@ -327,7 +400,7 @@ impl Ai2dPerf {
         };
         if state.active.is_none() {
             let ticks = queued.duration_ns.div_ceil(self.ns_per_tick).max(1);
-            let now = self.clock.load(Ordering::Relaxed);
+            let now = self.clock.now_ns(self.ns_per_tick) / self.ns_per_tick;
             state.deadline_tick = Some(now.saturating_add(ticks));
             state.active = Some(queued);
         } else {
@@ -385,10 +458,37 @@ impl Unit for Ai2dPerf {
 
     fn reset(&mut self) -> OmniResult<()> {
         *self.state.write().expect("ai2d perf state") = PerfState::default();
+        self.events.store(0, Ordering::Relaxed);
         if let Some(line) = &self.irq_line {
             let _ = line.lower();
         }
         Ok(())
+    }
+
+    fn timing_model(&mut self) -> Option<&mut dyn TimingModel> {
+        Some(self)
+    }
+}
+
+impl TimingModel for Ai2dPerf {
+    fn next_event_ns(&self) -> Option<u64> {
+        self.next_event_tick()
+            .map(|tick| tick.saturating_mul(self.ns_per_tick))
+    }
+
+    fn advance(&mut self, now_ns: u64) -> OmniResult<()> {
+        self.clock.advance_to(now_ns)?;
+        let now_tick = now_ns / self.ns_per_tick.max(1);
+        self.poll(now_tick);
+        Ok(())
+    }
+
+    fn timing_kind(&self) -> TimingKind {
+        self.timing_kind
+    }
+
+    fn take_events(&mut self) -> u32 {
+        self.events.swap(0, Ordering::Relaxed)
     }
 }
 
@@ -579,6 +679,42 @@ mod tests {
         };
         perf.attach_irq(IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 191));
         (Arc::new(perf), sink, clock)
+    }
+
+    fn build_with_clock(clock: Clock) -> (Ai2dPerf, Arc<Sink>) {
+        let sink = Arc::new(Sink {
+            raises: AtomicU32::new(0),
+            lowers: AtomicU32::new(0),
+        });
+        let mut perf = Ai2dPerf::with_clock(
+            "ai2d0",
+            0x8040_0C00,
+            Ai2dTiming::default(),
+            clock,
+            100,
+            TimingKind::Loose,
+        );
+        perf.attach_irq(IrqLine::new(sink.clone() as Arc<dyn IrqSink>, 191));
+        (perf, sink)
+    }
+
+    #[test]
+    fn timing_model_advance_completes_batches_and_reports_events() {
+        let clock = Clock::manual();
+        let (mut perf, sink) = build_with_clock(clock.clone());
+        write_words(&perf, &valid_words());
+        let deadline_ns = perf.next_event_ns().expect("timing event");
+        assert!(deadline_ns > 0);
+        assert_eq!(perf.timing_kind(), TimingKind::Loose);
+        perf.advance(deadline_ns - 1).expect("advance early");
+        assert_eq!(perf.jobs(), 0);
+        assert_eq!(perf.take_events(), 0);
+        perf.advance(deadline_ns).expect("advance to deadline");
+        assert_eq!(perf.jobs(), 1);
+        assert_eq!(sink.raises.load(Ordering::SeqCst), 1);
+        assert_eq!(perf.take_events(), 1);
+        assert_eq!(perf.take_events(), 0);
+        assert_eq!(clock.now_ns(), deadline_ns);
     }
 
     fn write_words(perf: &Ai2dPerf, words: &[u32; 36]) {

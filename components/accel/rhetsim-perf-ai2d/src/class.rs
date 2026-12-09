@@ -13,8 +13,6 @@ use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_component::rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_component::rhetsim_core::unit::{Unit, UnitCaps};
 use rhetsim_component::{ComponentBuildCtx, MetricDesc, MetricKind, MetricUnit};
-use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
 
 /// Canonical manifest kind.
 pub const KIND: &str = "rhetsim-accel-ai2d";
@@ -123,12 +121,13 @@ fn build_ai2d(ctx: &ComponentBuildCtx<'_>, level: FidelityLevel) -> OmniResult<B
             ))
         })?
         .with_config(ctx.config);
-    let mut ai2d = Ai2dPerf::new(
+    let mut ai2d = Ai2dPerf::with_clock(
         ctx.id.as_str(),
         base,
         timing,
-        Arc::new(AtomicU64::new(0)),
+        ctx.clock(),
         100,
+        rhetsim_component::rhetsim_core::backend::timing::TimingKind::Loose,
     );
     ai2d.set_initiator(initiator);
     Ok(Box::new(ai2d))

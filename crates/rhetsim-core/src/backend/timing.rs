@@ -17,6 +17,14 @@ pub trait TimingModel: Send + Sync {
 
     /// 时序精度类型
     fn timing_kind(&self) -> TimingKind;
+
+    /// Take the completion/IRQ events raised since the last call.
+    ///
+    /// Event-driven drivers use this to wake CPUs after time advances. Models
+    /// without observable events keep the default of zero.
+    fn take_events(&mut self) -> u32 {
+        0
+    }
 }
 
 /// 时序精度级别
