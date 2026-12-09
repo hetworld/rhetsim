@@ -1,0 +1,185 @@
+# EM-2 reference topology: a SoC root domain hosts an NPU and SRAM, and a
+# RISC-V MCU child starts from Off when the host powers it on.
+#
+# The NoC Fabric port, MPU translation domain and DMA port are structural
+# test doubles (route/QoS declarations only), not full NoC or MPU models.
+# This document is validated and listed, not booted as a full machine in A5.
+schema_version = 2
+name = "em2-mcu-soc"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+[domains.units.config]
+size = 16777216
+base = 0x80000000
+
+[[domains.units]]
+id = "sram0"
+kind = "rhetsim-mem-sram"
+[domains.units.config]
+size = 65536
+base = 0x08000000
+
+[[domains.units]]
+id = "npu0"
+kind = "rhetsim-accel-npu"
+[domains.units.config]
+base = 0x10001000
+
+[[domains.buses]]
+kind = "mem"
+id = "root-sys"
+initiators = ["cpu0", "npu0"]
+targets = [
+  { unit = "dram0", base = 0x80000000 },
+  { unit = "sram0", base = 0x08000000 },
+  { unit = "npu0", base = 0x10000000 },
+]
+
+[domains.boot]
+firmware = "firmware/soc.bin"
+sequence = [
+  { step = "power_on", domain = "mcu" },
+  { step = "wait_ready", domain = "mcu", boundary = "mbox0", side = "b", register = 0, value = 0x4d435520, timeout_steps = 200000 },
+]
+
+[[domains]]
+id = "mcu"
+parent = "root"
+execution = { local = "deterministic" }
+initial_power = "off"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+[domains.units.config]
+size = 1048576
+base = 0x80000000
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+[domains.units.config]
+num_harts = 1
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+[domains.units.config]
+num_sources = 32
+num_contexts = 2
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+
+[[domains.buses]]
+kind = "mem"
+id = "mcu-sys"
+initiators = ["cpu0"]
+targets = [
+  { unit = "dram0", base = 0x80000000 },
+  { unit = "clint0", base = 0x02000000 },
+  { unit = "plic0", base = 0x0c000000 },
+  { unit = "uart0", base = 0x10000000 },
+]
+
+[[domains.buses]]
+kind = "irq"
+id = "mcu-irq"
+connections = [
+  { from = "uart0", to = "plic0" },
+]
+
+[domains.boot]
+firmware = "firmware/mcu.bin"
+
+# Host <-> MCU mailbox.
+[[boundaries]]
+id = "mbox0"
+kind = "channel"
+owner = "platform"
+
+[[boundaries.sides]]
+domain = "root"
+view = "mbox0"
+window_base = 0x20000000
+window_size = 0x1000
+
+[[boundaries.sides]]
+domain = "mcu"
+view = "mbox0"
+window_base = 0x20000000
+window_size = 0x1000
+
+# NoC fabric port: structural routes plus a QoS declaration.
+[[boundaries]]
+id = "noc0"
+kind = "fabric_port"
+owner = "platform"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0
+window_size = 0
+
+[[boundaries.sides]]
+domain = "mcu"
+window_base = 0
+window_size = 0
+
+[boundaries.fabric]
+routes = [
+  { side = "a", base = 0x20000000, size = 0x1000, target_base = 0x08000000 },
+]
+[boundaries.fabric.qos]
+bandwidth_gbps = 8
+latency_ns = 120
+
+# MPU test double: default-deny translation state and an identity DMA port.
+[[boundaries]]
+id = "mpu0"
+kind = "translation_domain"
+owner = "platform"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0
+window_size = 0
+
+[[boundaries.sides]]
+domain = "mcu"
+window_base = 0
+window_size = 0
+
+[boundaries.translation]
+ats = false
+pri = false
+streams = []
+mappings = []
+
+[[boundaries.dma_ports]]
+id = "mcu.dma0"
+requester_side = "b"
+target_side = "a"
+stream_id = 3
+target_bus = "root-sys"
+identity = true
+
+[[power_grants]]
+boundary = "mbox0"
+side = "a"
+target = "mcu"
+actions = ["on", "off"]

@@ -1,0 +1,191 @@
+# DC-2 reference topology: an Arm AP holds the root domain, a RISC-V SCP
+# child boots first and releases the AP over a shared-memory channel.
+#
+# The SMMU and ITS are manifest-level TranslationDomain/IrqDomain test
+# doubles, and accel0 expands into a composite NPU child domain with a
+# composite-owned PCIe function. This document is a structural reference:
+# it is validated and listed, not booted as a full machine in A5.
+schema_version = 2
+name = "dc2-ap-scp"
+
+[[domains]]
+id = "root"
+initial_power = "off"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-arm"
+[domains.units.config]
+mem_base = 0x80000000
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+[domains.units.config]
+size = 67108864
+base = 0x80000000
+
+[[domains.units]]
+id = "gic0"
+kind = "rhetsim-intc-gicv3"
+
+[[domains.units]]
+id = "accel0"
+kind = "rhetsim-misc-composite-npu"
+
+[[domains.buses]]
+kind = "mem"
+id = "root-sys"
+initiators = ["cpu0"]
+targets = [
+  { unit = "dram0", base = 0x80000000 },
+  { unit = "gic0", base = 0x08000000 },
+]
+
+[domains.boot]
+firmware = "firmware/ap.bin"
+sequence = [
+  { step = "power_on", domain = "scp" },
+  { step = "wait_ready", domain = "scp", boundary = "mhu0", side = "b", register = 0, value = 0x53435021, timeout_steps = 200000 },
+  { step = "release", domain = "root" },
+]
+
+[[domains]]
+id = "scp"
+parent = "root"
+execution = { local = "deterministic" }
+always_on = true
+initial_power = "on"
+
+[[domains.units]]
+id = "cpu0"
+kind = "rhetsim-cpu-riscv"
+
+[[domains.units]]
+id = "dram0"
+kind = "rhetsim-mem-dram"
+[domains.units.config]
+size = 1048576
+base = 0x80000000
+
+[[domains.units]]
+id = "clint0"
+kind = "rhetsim-intc-clint"
+[domains.units.config]
+num_harts = 1
+
+[[domains.units]]
+id = "plic0"
+kind = "rhetsim-intc-plic"
+[domains.units.config]
+num_sources = 64
+num_contexts = 2
+
+[[domains.units]]
+id = "uart0"
+kind = "rhetsim-io-uart"
+
+[[domains.buses]]
+kind = "mem"
+id = "scp-sys"
+initiators = ["cpu0"]
+targets = [
+  { unit = "dram0", base = 0x80000000 },
+  { unit = "clint0", base = 0x02000000 },
+  { unit = "plic0", base = 0x0c000000 },
+  { unit = "uart0", base = 0x10000000 },
+]
+
+[[domains.buses]]
+kind = "irq"
+id = "scp-irq"
+connections = [
+  { from = "uart0", to = "plic0" },
+]
+
+[domains.boot]
+firmware = "firmware/scp.bin"
+
+# SCP -> AP mailbox (shared-memory channel).
+[[boundaries]]
+id = "mhu0"
+kind = "channel"
+owner = "platform"
+
+[[boundaries.sides]]
+domain = "root"
+view = "mhu0"
+window_base = 0x40000000
+window_size = 0x1000
+
+[[boundaries.sides]]
+domain = "scp"
+view = "mhu0"
+window_base = 0x40000000
+window_size = 0x1000
+
+# SMMU test double (no command queue/ATS/PRI execution).
+[[boundaries]]
+id = "smmu0"
+kind = "translation_domain"
+owner = "platform"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0
+window_size = 0
+
+[[boundaries.sides]]
+domain = "scp"
+window_base = 0
+window_size = 0
+
+[boundaries.translation]
+default_domain = "scp"
+ats = false
+pri = false
+streams = [
+  { id = 7, domain = "scp" },
+]
+mappings = [
+  { stream = 7, iova_start = 0x40000000, iova_end = 0x40001000, pa_start = 0x80000000, perms = "rw" },
+]
+
+[[boundaries.dma_ports]]
+id = "scp.dma0"
+requester_side = "b"
+target_side = "a"
+stream_id = 7
+target_bus = "root-sys"
+translation = "smmu0"
+
+# ITS/vGIC test double: routes and INTID ranges only.
+[[boundaries]]
+id = "its0"
+kind = "irq_domain"
+owner = "platform"
+
+[[boundaries.sides]]
+domain = "root"
+window_base = 0
+window_size = 0
+
+[[boundaries.sides]]
+domain = "scp"
+window_base = 0
+window_size = 0
+
+[boundaries.irq_domain]
+intid_base = 8192
+vectors = 64
+its = true
+vgic = true
+routes = [
+  { stream = 7, vector = 0, intid = 8192 },
+]
+
+[[power_grants]]
+boundary = "mhu0"
+side = "b"
+target = "root"
+actions = ["on"]
