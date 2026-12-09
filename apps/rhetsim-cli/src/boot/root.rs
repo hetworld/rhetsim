@@ -118,7 +118,7 @@ pub(crate) fn boot_riscv_linux(
     let boot = view.boot().cloned().unwrap_or_default();
     let mem_dumps = parse_mem_dumps(parsed);
     let mem_bin_dumps = parse_mem_bin_dumps(parsed);
-    let mttcg = match mttcg::MttcgConfig::from_args(parsed) {
+    let mttcg = match mttcg::config_from_args(parsed) {
         Ok(config) => config,
         Err(err) => {
             error!(target: "boot", "{err}");
