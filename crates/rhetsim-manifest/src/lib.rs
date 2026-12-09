@@ -22,9 +22,11 @@ pub use boot_plan::{
 };
 pub use compat::{catalog_from_registry, extend_catalog_from_registry};
 pub use expanded::{
-    BoundaryDesc, BoundaryOwner, BoundarySideDesc, BoundarySync, DomainDesc, DomainPlan,
-    ExpandedManifest, ExpandedUnit, PowerGrantDesc, DEFAULT_BOUNDARY_WINDOW_SIZE,
-    EXPANDED_SCHEMA_VERSION, MIN_BOUNDARY_WINDOW_SIZE,
+    BoundaryDesc, BoundaryOwner, BoundarySideDesc, BoundarySync, DmaPortDesc, DomainDesc,
+    DomainPlan, ExpandedManifest, ExpandedUnit, FabricPortDesc, FabricQosDesc, FabricRouteDesc,
+    IommuPermsDesc, IrqDomainDesc, IrqRouteDesc, PcieFunctionDesc, PowerGrantDesc,
+    SecurityDomainDesc, StreamDesc, TranslationDomainDesc, TranslationMapDesc,
+    DEFAULT_BOUNDARY_WINDOW_SIZE, EXPANDED_SCHEMA_VERSION, MIN_BOUNDARY_WINDOW_SIZE,
 };
 pub use expander::Expander;
 pub use fidelity::resolve_fidelity;

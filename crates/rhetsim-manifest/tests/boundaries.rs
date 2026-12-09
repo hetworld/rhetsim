@@ -112,6 +112,7 @@ fn boundary(id: &str, sides: Vec<BoundarySideDesc>) -> BoundaryDesc {
         sync: BoundarySync::default(),
         declarative: false,
         sides,
+        ..BoundaryDesc::default()
     }
 }
 
@@ -170,6 +171,7 @@ fn pcie_manifest(owner: BoundaryOwner, sides: Vec<BoundarySideDesc>) -> Expanded
         sync: BoundarySync::default(),
         declarative: false,
         sides,
+        ..BoundaryDesc::default()
     };
     expanded(domains, vec![boundary])
 }
@@ -259,6 +261,7 @@ fn declarative_channel(sides: Vec<BoundarySideDesc>) -> ExpandedManifest {
         sync: BoundarySync::default(),
         declarative: true,
         sides,
+        ..BoundaryDesc::default()
     };
     expanded(domains, vec![boundary])
 }

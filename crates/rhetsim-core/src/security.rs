@@ -1,6 +1,8 @@
 //! 安全执行接口（P0 预留，P2 实施）
 /// 内存访问的安全属性
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum MemSecurity {
     /// 非安全世界
     #[default]
@@ -13,6 +15,8 @@ pub enum MemSecurity {
 
 /// 执行安全世界
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum SecurityWorld {
     /// 普通世界
     #[default]

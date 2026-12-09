@@ -5,15 +5,22 @@
 //! expanded manifest, so `DomainView`, boot preflight and `--list-domains`
 //! keep describing the authored topology.
 
-use crate::expanded::{BoundaryDesc, BoundarySideDesc, DomainPlan, ExpandedManifest};
+use crate::expanded::{
+    BoundaryDesc, BoundarySideDesc, DomainPlan, ExpandedManifest, IommuPermsDesc,
+};
 use rhetsim_component::registry::DomainPath;
 use rhetsim_component::{
     Boundary, BoundaryId, BoundaryKind, BoundarySide, BoundarySideId, ChannelBoundary,
-    ChannelBuild, DeclarativeBoundary,
+    ChannelBuild, DeclarativeBoundary, FabricPortBoundary, FabricRoute, IrqDomainBoundary,
+    PcieFunctionBoundary, PcieFunctionRouting, SecurityBoundary, TranslationDomainBoundary,
 };
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::iommu::{DomainId, IommuPerms};
+use rhetsim_core::irq::MsiDesc;
+use rhetsim_core::security::MemSecurity;
 use rhetsim_core::unit::{Unit, UnitId};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Boundary runtimes plus the side views that must be installed while their
 /// domains are realized.
@@ -21,6 +28,15 @@ use std::collections::BTreeMap;
 pub(crate) struct BoundarySet {
     runtimes: Vec<Box<dyn Boundary>>,
     bindings: BTreeMap<DomainPath, Vec<BoundaryViewBinding>>,
+    pcie_routing: BTreeMap<String, Arc<PcieFunctionRouting>>,
+}
+
+fn perms(perms: IommuPermsDesc) -> IommuPerms {
+    match perms {
+        IommuPermsDesc::Rw => IommuPerms::rw(),
+        IommuPermsDesc::Ro => IommuPerms::ro(),
+        IommuPermsDesc::Wo => IommuPerms::wo(),
+    }
 }
 
 /// One side view to register and map in its domain.
@@ -91,21 +107,153 @@ impl BoundarySet {
                         .push(binding(desc.id.clone(), side_b, bus_b, view_b));
                 }
                 BoundaryKind::PcieFunction => {
-                    // Adapter-first: the PCI function data paths stay in the
-                    // existing host device; the boundary has no side views.
+                    // Adapter-first: config/BAR/MSI/DMA stay in the host
+                    // device. The boundary routes function-level reset and
+                    // optionally owns DMA ports.
                     let side_a =
                         resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
                     let side_b =
                         resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
-                    set.runtimes.push(Box::new(DeclarativeBoundary::new(
-                        BoundaryKind::PcieFunction,
+                    let stream = desc
+                        .pcie
+                        .as_ref()
+                        .and_then(|pcie| pcie.stream_id)
+                        .unwrap_or(0);
+                    let routing = Arc::new(PcieFunctionRouting::new(None, None, stream));
+                    let mut boundary = PcieFunctionBoundary::new(
                         BoundaryId::new(desc.id.clone()),
                         [side_a, side_b],
+                        Arc::clone(&routing),
+                    );
+                    if !desc.dma_ports.is_empty() {
+                        boundary = boundary.with_dma_port();
+                    }
+                    set.pcie_routing.insert(desc.id.clone(), routing);
+                    set.runtimes.push(Box::new(boundary));
+                }
+                BoundaryKind::FabricPort => {
+                    let side_a =
+                        resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
+                    let side_b =
+                        resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
+                    let routes = desc
+                        .fabric
+                        .as_ref()
+                        .map(|fabric| {
+                            fabric
+                                .routes
+                                .iter()
+                                .map(|route| FabricRoute {
+                                    side: route.side,
+                                    base: route.base,
+                                    size: route.size,
+                                    target_base: route.target_base,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut boundary = FabricPortBoundary::new(
+                        BoundaryId::new(desc.id.clone()),
+                        [side_a, side_b],
+                        routes,
+                    );
+                    if desc
+                        .fabric
+                        .as_ref()
+                        .is_some_and(|fabric| fabric.qos.is_some())
+                    {
+                        boundary = boundary.with_qos();
+                    }
+                    set.runtimes.push(Box::new(boundary));
+                }
+                BoundaryKind::TranslationDomain => {
+                    let side_a =
+                        resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
+                    let side_b =
+                        resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
+                    let boundary = TranslationDomainBoundary::new(
+                        BoundaryId::new(desc.id.clone()),
+                        [side_a, side_b],
+                    );
+                    if let Some(translation) = &desc.translation {
+                        for stream in &translation.streams {
+                            boundary
+                                .translation()
+                                .attach(stream.id, DomainId(stream.id))?;
+                        }
+                        for mapping in &translation.mappings {
+                            boundary
+                                .translation()
+                                .attach(mapping.stream, DomainId(mapping.stream))?;
+                            boundary.translation().map(
+                                mapping.stream,
+                                mapping.iova_start,
+                                mapping.iova_end,
+                                mapping.pa_start,
+                                perms(mapping.perms),
+                            )?;
+                        }
+                    }
+                    set.runtimes.push(Box::new(boundary));
+                }
+                BoundaryKind::IrqDomain => {
+                    let side_a =
+                        resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
+                    let side_b =
+                        resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
+                    let (intid_base, vectors) = desc
+                        .irq_domain
+                        .as_ref()
+                        .map(|irq| (irq.intid_base, irq.vectors))
+                        .unwrap_or((0, 0));
+                    let boundary = IrqDomainBoundary::new(
+                        BoundaryId::new(desc.id.clone()),
+                        [side_a, side_b],
+                        intid_base,
+                        vectors,
+                    );
+                    if let Some(irq) = &desc.irq_domain {
+                        for route in &irq.routes {
+                            boundary.irq().program(
+                                route.stream,
+                                route.vector,
+                                route.intid,
+                                MsiDesc {
+                                    addr: 0,
+                                    data: route.intid,
+                                    vector: route.vector,
+                                },
+                                None,
+                            )?;
+                        }
+                    }
+                    set.runtimes.push(Box::new(boundary));
+                }
+                BoundaryKind::SecurityDomain => {
+                    let side_a =
+                        resolve_side_without_bus(desc, side_desc_a, BoundarySideId::A, plans)?;
+                    let side_b =
+                        resolve_side_without_bus(desc, side_desc_b, BoundarySideId::B, plans)?;
+                    let worlds = desc
+                        .security
+                        .as_ref()
+                        .map(|security| security.worlds)
+                        .unwrap_or([MemSecurity::NonSecure; 2]);
+                    set.runtimes.push(Box::new(SecurityBoundary::new(
+                        BoundaryId::new(desc.id.clone()),
+                        [side_a, side_b],
+                        worlds,
                     )));
                 }
             }
         }
         Ok(set)
+    }
+
+    /// Function-reset routing state for a PCIe boundary.
+    #[allow(dead_code)] // Used by the DC-1 FLR bridge (A5.3).
+    pub(crate) fn pcie_routing(&self, id: &str) -> Option<&Arc<PcieFunctionRouting>> {
+        self.pcie_routing.get(id)
     }
 
     /// Take the side views belonging to one domain.

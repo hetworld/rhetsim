@@ -6,10 +6,13 @@
 
 use crate::manifest::{BootDesc, BusDesc, FidelityRequest, Manifest, UnitDesc};
 use rhetsim_component::registry::DomainPath;
-use rhetsim_component::{BoundaryKind, BoundarySideId, ExecutionBinding, PowerAction};
+use rhetsim_component::{
+    BoundaryCapabilities, BoundaryKind, BoundarySideId, ExecutionBinding, PowerAction,
+};
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::TimingKind;
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::security::MemSecurity;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -438,9 +441,50 @@ pub struct BoundaryDesc {
     /// supports this for `channel` (K230 IPCM).
     #[serde(default, skip_serializing_if = "is_false")]
     pub declarative: bool,
+    /// Composite owner unit id (`owner = composite`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_unit: Option<String>,
+    /// DMA ports owned by this boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dma_ports: Vec<DmaPortDesc>,
+    /// Fabric/NoC port routes and QoS declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<FabricPortDesc>,
+    /// IOVA translation domain declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<TranslationDomainDesc>,
+    /// IRQ/MSI remap domain declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq_domain: Option<IrqDomainDesc>,
+    /// Secure/non-secure side worlds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityDomainDesc>,
+    /// PCIe function routing declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcie: Option<PcieFunctionDesc>,
     /// Exactly two sides, in A/B order.
     #[serde(default)]
     pub sides: Vec<BoundarySideDesc>,
+}
+
+impl Default for BoundaryDesc {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: BoundaryKind::Channel,
+            owner: BoundaryOwner::default(),
+            sync: BoundarySync::default(),
+            declarative: false,
+            owner_unit: None,
+            dma_ports: Vec::new(),
+            fabric: None,
+            translation: None,
+            irq_domain: None,
+            security: None,
+            pcie: None,
+            sides: Vec::new(),
+        }
+    }
 }
 
 impl BoundaryDesc {
@@ -448,6 +492,226 @@ impl BoundaryDesc {
     pub fn view_id(&self, side: &BoundarySideDesc) -> String {
         side.view.clone().unwrap_or_else(|| self.id.clone())
     }
+
+    /// Effective capabilities: kind baseline plus declared routing blocks.
+    pub fn capabilities(&self) -> BoundaryCapabilities {
+        let mut caps = if self.kind == BoundaryKind::Channel && self.declarative {
+            BoundaryCapabilities::SYNC | BoundaryCapabilities::POWER_CONTROL
+        } else {
+            self.kind.capabilities()
+        };
+        if !self.dma_ports.is_empty() {
+            caps |= BoundaryCapabilities::DMA_PORT;
+        }
+        if self
+            .fabric
+            .as_ref()
+            .is_some_and(|fabric| fabric.qos.is_some())
+        {
+            caps |= BoundaryCapabilities::QOS;
+        }
+        caps
+    }
+}
+
+/// One Fabric/NoC window route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FabricRouteDesc {
+    /// Side that sees the window.
+    pub side: BoundarySideId,
+    /// Window base in that side's domain.
+    pub base: u64,
+    /// Window size in bytes.
+    pub size: u64,
+    /// Target base in the peer domain.
+    pub target_base: u64,
+}
+
+/// Fabric QoS declaration (metadata only in v1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FabricQosDesc {
+    /// Declared aggregate bandwidth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_gbps: Option<u64>,
+    /// Declared latency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ns: Option<u64>,
+    /// Declared traffic class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+}
+
+/// Fabric/NoC port declaration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FabricPortDesc {
+    /// Window routes.
+    #[serde(default)]
+    pub routes: Vec<FabricRouteDesc>,
+    /// Optional QoS declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos: Option<FabricQosDesc>,
+}
+
+/// IOMMU permissions for an initial translation map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IommuPermsDesc {
+    /// Read and write.
+    #[default]
+    Rw,
+    /// Read only.
+    Ro,
+    /// Write only.
+    Wo,
+}
+
+/// One stream's translation domain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamDesc {
+    /// Stream/requester id.
+    pub id: u32,
+    /// Domain the stream is attached to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+
+/// One initial IOVA mapping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranslationMapDesc {
+    /// Stream whose domain receives the mapping.
+    pub stream: u32,
+    /// First IOVA.
+    pub iova_start: u64,
+    /// End IOVA (exclusive).
+    pub iova_end: u64,
+    /// First translated PA.
+    pub pa_start: u64,
+    /// Access permissions.
+    #[serde(default)]
+    pub perms: IommuPermsDesc,
+}
+
+/// IOVA translation-domain declaration (SMMU/MPU test double).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranslationDomainDesc {
+    /// Streams attached to translation domains.
+    #[serde(default)]
+    pub streams: Vec<StreamDesc>,
+    /// Initial mappings.
+    #[serde(default)]
+    pub mappings: Vec<TranslationMapDesc>,
+    /// Default domain for unlisted streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_domain: Option<String>,
+    /// ATS declaration only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ats: bool,
+    /// PRI declaration only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pri: bool,
+}
+
+/// One IRQ-domain route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrqRouteDesc {
+    /// Stream/requester id.
+    pub stream: u32,
+    /// Device vector index.
+    pub vector: u32,
+    /// Target INTID.
+    pub intid: u32,
+    /// Optional domain-local IRQ sink unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq_sink: Option<String>,
+}
+
+/// IRQ/MSI remap domain declaration (ITS/vGIC test double).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrqDomainDesc {
+    /// First INTID.
+    #[serde(default)]
+    pub intid_base: u32,
+    /// Number of INTIDs.
+    #[serde(default)]
+    pub vectors: u32,
+    /// ITS declaration only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub its: bool,
+    /// vGIC declaration only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vgic: bool,
+    /// Routes.
+    #[serde(default)]
+    pub routes: Vec<IrqRouteDesc>,
+}
+
+fn default_security_worlds() -> [MemSecurity; 2] {
+    [MemSecurity::NonSecure; 2]
+}
+
+/// Security-domain declaration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityDomainDesc {
+    /// World presented on sides A/B.
+    #[serde(default = "default_security_worlds")]
+    pub worlds: [MemSecurity; 2],
+}
+
+/// PCIe function routing declaration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PcieFunctionDesc {
+    /// TranslationDomain boundary used by this function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+    /// IrqDomain boundary used by this function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq_domain: Option<String>,
+    /// Stream/requester id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<u32>,
+}
+
+/// One boundary-owned DMA port.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DmaPortDesc {
+    /// Port id, unique across the platform.
+    pub id: String,
+    /// Requesting side.
+    #[serde(default = "default_dma_requester_side")]
+    pub requester_side: BoundarySideId,
+    /// Target side.
+    #[serde(default = "default_dma_target_side")]
+    pub target_side: BoundarySideId,
+    /// Stream/requester id used for translation.
+    pub stream_id: u32,
+    /// Target-side memory bus; omitted only when unambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bus: Option<String>,
+    /// TranslationDomain boundary providing the IOVA mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+    /// Allow identity translation (no translation domain).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub identity: bool,
+}
+
+fn default_dma_requester_side() -> BoundarySideId {
+    BoundarySideId::B
+}
+
+fn default_dma_target_side() -> BoundarySideId {
+    BoundarySideId::A
 }
 
 /// One side of a boundary.
