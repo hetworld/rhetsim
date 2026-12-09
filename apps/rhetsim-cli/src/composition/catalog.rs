@@ -16,12 +16,7 @@ fn component_registry() -> ComponentRegistry {
     let desc = ComponentDesc::new("rhetsim-mem-gddr", version, UnitCaps::ADDRESSABLE);
     registry.register_memory(desc, Box::new(create_mem_target));
 
-    for kind in [
-        "rhetsim-cpu-riscv",
-        "rhetsim-cpu-arm",
-        "rhetsim-cpu-x86",
-        "rhetsim-cpu-mock",
-    ] {
+    for kind in ["rhetsim-cpu-riscv", "rhetsim-cpu-arm", "rhetsim-cpu-mock"] {
         let desc = ComponentDesc::new(kind, version, UnitCaps::EXECUTABLE);
         registry.register_unit(desc, Box::new(create_unit));
     }
@@ -94,7 +89,6 @@ fn create_mem_target(ctx: &UnitBuildCtx<'_>) -> OmniResult<Arc<dyn MemTarget>> {
 fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
     let desc = ctx.desc;
     let bus = ctx.mem_bus.clone();
-    let manifest_dir = ctx.manifest_dir;
 
     match desc.kind.as_str() {
         "rhetsim-cpu-riscv" => {
@@ -124,16 +118,6 @@ fn create_unit(ctx: &UnitBuildCtx<'_>) -> OmniResult<Box<dyn Unit>> {
                 )))
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        "rhetsim-cpu-x86" => {
-            crate::x86_manifest::create(desc, manifest_dir, bus, ctx.function_reset.clone())
-                .map_err(OmniError::InvalidConfig)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        "rhetsim-cpu-x86" => Err(OmniError::InvalidConfig(format!(
-            "x86 CPU '{}': KVM execution is only supported on x86_64 hosts",
-            desc.id
-        ))),
         "rhetsim-cpu-mock" => Ok(Box::new(rhetsim_cpu_mock::MockCpu::new(&desc.id))),
         "rhetsim-io-i2c-dw" => {
             let base = cfg_u64(&desc.config, "base", 0x9140_5000);

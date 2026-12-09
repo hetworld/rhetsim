@@ -764,6 +764,7 @@ mod tests {
             mem_bus: None,
             function_reset: None,
             clock: None,
+            timeline: None,
             trace_sink: None,
         }
     }

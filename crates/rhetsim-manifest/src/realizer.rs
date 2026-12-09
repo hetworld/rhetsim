@@ -39,6 +39,7 @@ use rhetsim_core::mem::{MemAttrs, MemTarget};
 use rhetsim_core::mem_handle::UnitMemTarget;
 use rhetsim_core::registry::UnitRegistry;
 use rhetsim_core::snapshot::PlatformSnapshot;
+use rhetsim_core::time::TimelineHandle;
 use rhetsim_core::unit::{RealizeCtx, RunGate, Unit, UnitCaps, UnitId};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -782,6 +783,8 @@ pub struct Realizer {
     catalog: Arc<ComponentCatalog>,
     /// Deterministic clock injected into component build contexts.
     clock: Option<Clock>,
+    /// Optional process-wide timeline injected into component build contexts.
+    timeline: Option<TimelineHandle>,
     /// Optional trace sink injected into component build contexts.
     trace_sink: Option<Arc<dyn TraceSink>>,
 }
@@ -794,6 +797,7 @@ impl Realizer {
             registry,
             catalog: Arc::new(catalog),
             clock: None,
+            timeline: None,
             trace_sink: None,
         }
     }
@@ -805,6 +809,7 @@ impl Realizer {
             registry: Arc::new(ComponentRegistry::new()),
             catalog,
             clock: None,
+            timeline: None,
             trace_sink: None,
         }
     }
@@ -812,6 +817,12 @@ impl Realizer {
     /// Inject a deterministic clock into every component build context.
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Inject the process-wide timeline into every component build context.
+    pub fn with_timeline(mut self, timeline: TimelineHandle) -> Self {
+        self.timeline = Some(timeline);
         self
     }
 
@@ -831,6 +842,7 @@ impl Realizer {
             registry,
             catalog,
             clock: None,
+            timeline: None,
             trace_sink: None,
         }
     }
@@ -1016,6 +1028,7 @@ impl Realizer {
                 mem_bus: None,
                 function_reset: None,
                 clock: self.clock.clone(),
+                timeline: self.timeline.clone(),
                 trace_sink: self.trace_sink.clone(),
             };
             let built = factory(&ctx)?;
@@ -1059,6 +1072,7 @@ impl Realizer {
                 mem_bus: None,
                 function_reset: None,
                 clock: self.clock.clone(),
+                timeline: self.timeline.clone(),
                 trace_sink: self.trace_sink.clone(),
             };
             let unit = factory(&ctx)?;
@@ -1253,6 +1267,7 @@ impl Realizer {
                 mem_bus,
                 function_reset: Some(boundary_set.function_reset_registry()),
                 clock: self.clock.clone(),
+                timeline: self.timeline.clone(),
                 trace_sink: self.trace_sink.clone(),
             };
             let unit = factory(&ctx)?;

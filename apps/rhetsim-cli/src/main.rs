@@ -20,8 +20,6 @@ mod quick;
 mod report;
 #[cfg(target_arch = "x86_64")]
 mod x86;
-#[cfg(target_arch = "x86_64")]
-mod x86_manifest;
 
 use cli::args::ParsedArgs;
 use rhetsim_bus_pci::PciHost;
@@ -156,6 +154,15 @@ fn load_elf(
 
 fn print_usage() {
     options_generated::print_usage();
+}
+
+/// Whether the manifest declares an x86 unit that boots Linux.
+#[cfg(target_arch = "x86_64")]
+fn manifest_has_bzimage(units: &[rhetsim_manifest::UnitDesc], manifest_dir: &Path) -> bool {
+    units.iter().any(|unit| {
+        unit.kind == "rhetsim-cpu-x86"
+            && rhetsim_cpu_x86::config_boots_linux(&unit.config, manifest_dir)
+    })
 }
 
 fn main() {
@@ -762,12 +769,10 @@ fn main() {
     // A bzImage boot needs seconds of guest time, unlike flat payloads.
     #[cfg(target_arch = "x86_64")]
     let bzimage_manifest = match &document {
-        ManifestDocument::Author(manifest) => {
-            crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir)
-        }
-        ManifestDocument::Expanded(expanded) => expanded.root_manifest().is_some_and(|manifest| {
-            crate::x86_manifest::manifest_has_bzimage(&manifest.units, manifest_dir)
-        }),
+        ManifestDocument::Author(manifest) => manifest_has_bzimage(&manifest.units, manifest_dir),
+        ManifestDocument::Expanded(expanded) => expanded
+            .root_manifest()
+            .is_some_and(|manifest| manifest_has_bzimage(&manifest.units, manifest_dir)),
     };
     #[cfg(not(target_arch = "x86_64"))]
     let bzimage_manifest = false;
@@ -792,7 +797,14 @@ fn main() {
     let mut reboots = 0u64;
     let mut sim_now = 0u64;
     loop {
-        let mut built = match build_platform(&document, manifest_dir, checker_mode) {
+        let mut built = match build_platform(
+            &document,
+            manifest_dir,
+            checker_mode,
+            timeline_output
+                .as_ref()
+                .map(|output| Arc::clone(&output.handle)),
+        ) {
             Ok(r) => r,
             Err(e) => {
                 error!(target: "cli", "Error building platform: {e}");
@@ -1834,6 +1846,7 @@ fn build_boot_uart(
         mem_bus: None,
         function_reset: None,
         clock: None,
+        timeline: crate::report::timeline::active(),
         trace_sink: None,
     };
     let unit = factory(&ctx).map_err(|error| error.to_string())?;
@@ -1884,6 +1897,7 @@ fn build_boot_npu(
         mem_bus: None,
         function_reset: None,
         clock: None,
+        timeline: crate::report::timeline::active(),
         trace_sink: None,
     };
     let unit = factory(&ctx).map_err(|error| error.to_string())?;
@@ -1928,6 +1942,7 @@ fn build_boot_dram(
         mem_bus: None,
         function_reset: None,
         clock: None,
+        timeline: crate::report::timeline::active(),
         trace_sink: None,
     };
     let built = factory(&ctx).map_err(|error| error.to_string())?;
@@ -3456,7 +3471,7 @@ id = "cpu0"
 kind = "rhetsim-cpu-mock"
 "#;
         let loaded = rhetsim_manifest::load_document_from_str(text).expect("parse manifest");
-        let built = build_platform(&loaded.document, Path::new(""), CheckerMode::Off)
+        let built = build_platform(&loaded.document, Path::new(""), CheckerMode::Off, None)
             .expect("build platform");
 
         assert_eq!(built.scopes.len(), 2);

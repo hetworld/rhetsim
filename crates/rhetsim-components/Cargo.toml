@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 rhetsim-component = { workspace = true }
+rhetsim-cpu-x86 = { path = "../../components/cpu/rhetsim-cpu-x86" }
 rhetsim-io-uart = { workspace = true }
 rhetsim-mem-dram = { workspace = true }
 rhetsim-mem-sram = { workspace = true }

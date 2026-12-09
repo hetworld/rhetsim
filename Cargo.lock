@@ -754,6 +754,7 @@ dependencies = [
  "rhetsim-accel-gpgpu",
  "rhetsim-accel-npu",
  "rhetsim-component",
+ "rhetsim-cpu-x86",
  "rhetsim-intc-plic",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
@@ -810,6 +811,7 @@ dependencies = [
  "libc",
  "rhetsim-accel-dpu",
  "rhetsim-bus-pci",
+ "rhetsim-component",
  "rhetsim-core",
  "rhetsim-mem-dram",
  "rhetsim-virtio",
@@ -817,6 +819,8 @@ dependencies = [
  "rhetsim-virtio-console",
  "rhetsim-virtio-net",
  "rhetsim-virtio-rng",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

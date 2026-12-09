@@ -5,6 +5,7 @@ use crate::UnitArc;
 use rhetsim_component::{Clock, ExecutionScopeKind, ScopeId};
 use rhetsim_core::bus::sync_bus::SyncBus;
 use rhetsim_core::checker::{Checker, CheckerMode, MemChecker};
+use rhetsim_core::time::TimelineHandle;
 use rhetsim_core::unit::UnitCaps;
 use rhetsim_manifest::{FidelityRequest, ManifestDocument, Realizer};
 use std::path::Path;
@@ -30,10 +31,14 @@ pub(crate) fn build_platform(
     document: &ManifestDocument,
     manifest_dir: &Path,
     checker_mode: CheckerMode,
+    timeline: Option<TimelineHandle>,
 ) -> Result<BuiltPlatform, String> {
     let (catalog, registry) = catalog_and_registry()?;
-    let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry)
+    let mut realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry)
         .with_clock(Clock::manual());
+    if let Some(timeline) = timeline {
+        realizer = realizer.with_timeline(timeline);
+    }
     let (document, dc1) = crate::composition::adapters::dc1::fold(document)?;
     let mut platform = match &document {
         ManifestDocument::Author(manifest) => realizer.realize_with_dir(manifest, manifest_dir),

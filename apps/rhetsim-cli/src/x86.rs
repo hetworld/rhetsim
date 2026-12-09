@@ -17,10 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
-pub(crate) const DEFAULT_BZIMAGE_CMDLINE: &str =
-    "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 nokaslr";
-pub(crate) const DEFAULT_BZIMAGE_MEMORY: u64 = 512 * 1024 * 1024;
-pub(crate) const DEBUG_EXIT_PORT: u16 = 0xf4;
+pub(crate) use rhetsim_cpu_x86::{
+    DEBUG_EXIT_PORT, DEFAULT_BZIMAGE_CMDLINE, DEFAULT_BZIMAGE_MEMORY,
+};
 
 pub(crate) fn run(config: &QuickConfig, parsed: &ParsedArgs) -> Result<(), String> {
     let timeline_output = crate::report::timeline::from_args(parsed);

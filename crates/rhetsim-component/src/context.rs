@@ -8,6 +8,7 @@ use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::error::{OmniError, OmniResult};
+use rhetsim_core::time::TimelineHandle;
 use rhetsim_core::unit::UnitId;
 use std::path::Path;
 use std::sync::Arc;
@@ -37,6 +38,8 @@ pub struct ComponentBuildCtx<'a> {
     pub function_reset: Option<Arc<dyn rhetsim_core::function_reset::FunctionResetLookup>>,
     /// Deterministic virtual clock provided by the platform.
     pub clock: Option<Clock>,
+    /// Optional process-wide timeline sink.
+    pub timeline: Option<TimelineHandle>,
     /// Optional trace sink for tests and tooling.
     pub trace_sink: Option<Arc<dyn TraceSink>>,
 }

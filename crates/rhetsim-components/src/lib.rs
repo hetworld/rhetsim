@@ -7,6 +7,7 @@
 pub use rhetsim_accel_gpgpu;
 pub use rhetsim_accel_npu;
 pub use rhetsim_component;
+pub use rhetsim_cpu_x86;
 pub use rhetsim_intc_plic;
 pub use rhetsim_io_uart;
 pub use rhetsim_mem_dram;
@@ -26,6 +27,18 @@ pub fn builtin_catalog() -> Result<ComponentCatalog, ComponentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x86_class_is_registered() {
+        let catalog = builtin_catalog().expect("built-in catalog");
+        let x86 = catalog.get("rhetsim-cpu-x86").expect("x86 CPU class");
+        assert!(x86
+            .caps
+            .contains(rhetsim_component::rhetsim_core::unit::UnitCaps::EXECUTABLE));
+        assert!(x86
+            .roles
+            .contains(&rhetsim_component::class::ComponentRole::Executable));
+    }
 
     #[test]
     fn uart_class_is_registered() {
