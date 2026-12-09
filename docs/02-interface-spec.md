@@ -3300,7 +3300,7 @@ members = [
     "crates/rhetsim-compat",
     "components/cpu/rhetsim-cpu-arm",
     # ... all components
-    "tools/rhetsim-cli",
+    "apps/rhetsim-cli",
     "tools/rhetsim-dbg",
 ]
 resolver = "2"

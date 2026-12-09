@@ -244,5 +244,5 @@ riscv_soc_vdpa = true                   # 隐含 inner + iommu
   patch。
 - `crates/rhetsim-dtb/src/builder.rs` — `DtbBuilder` 把 `Manifest` 映射成
   FDT 树。
-- `tools/rhetsim-cli/src/quick.rs` — 参数解析、预设、DTB 来源选择和外部 DTB
+- `apps/rhetsim-cli/src/quick.rs` — 参数解析、预设、DTB 来源选择和外部 DTB
   校验。

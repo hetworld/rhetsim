@@ -273,5 +273,5 @@ riscv_soc_vdpa = true                   # implies inner + iommu
   `/chosen` patcher.
 - `crates/rhetsim-dtb/src/builder.rs` — `DtbBuilder` maps a `Manifest` to an
   FDT tree.
-- `tools/rhetsim-cli/src/quick.rs` — flag parsing, presets, DTB source
+- `apps/rhetsim-cli/src/quick.rs` — flag parsing, presets, DTB source
   selection and external-DTB validation.

@@ -3246,7 +3246,7 @@ members = [
 "crates/rhetsim-compat",
 "components/cpu/rhetsim-cpu-arm",
 # ... 所有 components
-"tools/rhetsim-cli",
+"apps/rhetsim-cli",
 "tools/rhetsim-dbg",
 ]
 resolver = "2"

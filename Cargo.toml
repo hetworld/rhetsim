@@ -49,7 +49,7 @@ members = [
     "components/accel/rhetsim-accel-kpu",
     "components/accel/rhetsim-accel-ai2d",
     "components/accel/rhetsim-accel-dpu",
-    "tools/rhetsim-cli",
+    "apps/rhetsim-cli",
     "tools/rhetsim-dbg",
 ]
 
