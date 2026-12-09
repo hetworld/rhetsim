@@ -1,0 +1,20 @@
+# CanMV-K230 machine-profile data. This file is declarative: the simulator
+# selects the `k230` handler and reads these values; no code lives here.
+name = "k230"
+handler = "k230"
+
+[console]
+# Big-core (RT-Smart) console; used when --aux-uart-log is passed without an
+# explicit --aux-uart.
+aux_uart = "uart3"
+
+[stop]
+# Little-core console marker that means Linux reached its init process.
+media_init_marker = "as init process"
+# Big-core harness marker that means all requested inferences completed.
+ai_done_marker = "AI_DONE"
+
+[perf]
+kpu = "k230"
+ai2d = "k230-ai2d"
+pipeline = "k230-pipeline"

@@ -149,6 +149,7 @@ fn manifest() -> ExpandedManifest {
         ],
         boundaries: vec![translation, pcie_function()],
         power_grants: Vec::new(),
+        profile: None,
     }
 }
 

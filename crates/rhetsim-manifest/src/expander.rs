@@ -73,6 +73,7 @@ impl Expander {
             }],
             boundaries: Vec::new(),
             power_grants: Vec::new(),
+            profile: manifest.profile.clone(),
         })
     }
 

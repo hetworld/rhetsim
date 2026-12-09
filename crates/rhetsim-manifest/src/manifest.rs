@@ -17,6 +17,9 @@ pub struct Manifest {
     pub buses: Vec<BusDesc>,
     #[serde(default)]
     pub boot: BootDesc,
+    /// Optional machine-profile data carried through flattening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<crate::profile::ProfileDesc>,
 }
 
 /// Requested model fidelity: a user-facing preset or an explicit level.

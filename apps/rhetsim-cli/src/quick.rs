@@ -380,6 +380,7 @@ pub fn build_manifest(config: &QuickConfig) -> Result<Manifest, String> {
             append: config.append.clone(),
             ..BootDesc::default()
         },
+        profile: None,
     })
 }
 

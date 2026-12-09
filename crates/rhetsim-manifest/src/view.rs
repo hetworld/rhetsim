@@ -81,7 +81,13 @@ impl<'a> DomainView<'a> {
                 .collect(),
             buses: self.buses().to_vec(),
             boot: self.boot().cloned().unwrap_or_default(),
+            profile: self.manifest.profile.clone(),
         }
+    }
+
+    /// Machine-profile data selected by this manifest.
+    pub fn profile(&self) -> Option<&'a crate::profile::ProfileDesc> {
+        self.manifest.profile.as_ref()
     }
 
     /// Units declared in this domain, in declaration order.

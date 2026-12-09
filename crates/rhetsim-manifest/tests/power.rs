@@ -75,6 +75,7 @@ fn expanded(
         domains,
         boundaries,
         power_grants,
+        profile: None,
     }
 }
 

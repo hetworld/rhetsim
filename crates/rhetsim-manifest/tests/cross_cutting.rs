@@ -81,6 +81,7 @@ fn expanded(boundaries: Vec<BoundaryDesc>) -> ExpandedManifest {
         ],
         boundaries,
         power_grants: Vec::new(),
+        profile: None,
     }
 }
 

@@ -126,6 +126,7 @@ fn expanded(domains: Vec<DomainDesc>, boundaries: Vec<BoundaryDesc>) -> Expanded
         domains,
         boundaries,
         power_grants: Vec::new(),
+        profile: None,
     }
 }
 

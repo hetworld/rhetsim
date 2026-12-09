@@ -40,6 +40,7 @@ fn manifest() -> ExpandedManifest {
         }],
         boundaries: Vec::new(),
         power_grants: Vec::new(),
+        profile: None,
     }
 }
 

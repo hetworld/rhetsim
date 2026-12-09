@@ -68,6 +68,9 @@ pub struct ExpandedManifest {
     /// Manifest authorization for boundary power-control requests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub power_grants: Vec<PowerGrantDesc>,
+    /// Optional machine-profile data selected by the layered machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<crate::profile::ProfileDesc>,
 }
 
 impl ExpandedManifest {
@@ -257,6 +260,7 @@ impl ExpandedManifest {
             domains,
             boundaries: self.boundaries.clone(),
             power_grants: self.power_grants.clone(),
+            profile: self.profile.clone(),
         })
     }
 
@@ -272,6 +276,7 @@ impl ExpandedManifest {
             units: root.units.iter().map(ExpandedUnit::to_unit_desc).collect(),
             buses: root.buses.clone(),
             boot: self.root_boot().cloned().unwrap_or_default(),
+            profile: self.profile.clone(),
         })
     }
 }

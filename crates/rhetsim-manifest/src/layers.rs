@@ -16,6 +16,7 @@
 //! controllers, while the board maps DRAM and external devices into it).
 
 use crate::manifest::{BootDesc, BusDesc, Manifest, UnitDesc};
+use crate::profile::ProfileDesc;
 use rhetsim_core::error::{OmniError, OmniResult};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,14 @@ pub struct MachineDef {
     pub board: PathBuf,
     #[serde(default)]
     pub boot: BootDesc,
+    /// Machine-profile selector (for example `"k230"`). The profile selects a
+    /// code handler in the simulator.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Declarative profile file, resolved against the machine file. Embedded
+    /// into the flat manifest so `--flatten` stays self-contained.
+    #[serde(default)]
+    pub profile_file: Option<PathBuf>,
 }
 
 /// One declarative layer: chip (SoC) or board.
@@ -111,7 +120,8 @@ pub fn load_layered(path: &Path) -> OmniResult<ResolvedLayers> {
 
     let isa = merged_declaration("isa", &soc.isa, &board.isa)?;
     let cpu_profile = merged_declaration("cpu_profile", &soc.cpu_profile, &board.cpu_profile)?;
-    let manifest = merge(&machine, &soc, &board, cpu_profile.as_deref())?;
+    let mut manifest = merge(&machine, &soc, &board, cpu_profile.as_deref())?;
+    manifest.profile = load_profile(&machine, &base_dir)?;
 
     Ok(ResolvedLayers {
         manifest,
@@ -191,7 +201,40 @@ fn merge(
         units,
         buses,
         boot: machine.boot.clone(),
+        profile: None,
     })
+}
+
+/// Resolve the machine's profile selector and optional profile file.
+fn load_profile(machine: &MachineDef, base_dir: &Path) -> OmniResult<Option<ProfileDesc>> {
+    let Some(name) = &machine.profile else {
+        if machine.profile_file.is_some() {
+            return Err(OmniError::InvalidConfig(format!(
+                "machine '{}': profile_file requires a profile name",
+                machine.name
+            )));
+        }
+        return Ok(None);
+    };
+    let Some(path) = &machine.profile_file else {
+        return Ok(Some(ProfileDesc {
+            name: name.clone(),
+            ..ProfileDesc::default()
+        }));
+    };
+    let path = resolve(base_dir, path);
+    let text = std::fs::read_to_string(&path)?;
+    let profile: ProfileDesc = toml::from_str(&text)
+        .map_err(|e| OmniError::InvalidConfig(format!("{}: {e}", path.display())))?;
+    if &profile.name != name {
+        return Err(OmniError::InvalidConfig(format!(
+            "{}: profile file names '{}' but machine '{}' selects '{name}'",
+            path.display(),
+            profile.name,
+            machine.name
+        )));
+    }
+    Ok(Some(profile))
 }
 
 /// Give every CPU unit without an explicit profile the layer default.

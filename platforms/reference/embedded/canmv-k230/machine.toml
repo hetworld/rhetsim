@@ -3,6 +3,10 @@
 # at the K230 memory-map addresses (K230 DRAM starts at 0x0).
 name = "canmv-k230"
 board = "board.toml"
+# Platform policy lives in profile.toml (pure data); the simulator selects the
+# matching code handler. `--flatten` embeds the profile in platform.toml.
+profile = "k230"
+profile_file = "profile.toml"
 
 [boot]
 dtb = "soc/k230.dtb"
