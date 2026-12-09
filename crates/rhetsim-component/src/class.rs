@@ -166,12 +166,14 @@ pub type MemoryFactory =
     Arc<dyn Fn(&ComponentBuildCtx<'_>) -> OmniResult<BuiltMemory> + Send + Sync>;
 
 /// The two factory shapes supported by the A1 catalog.
+#[derive(Clone)]
 pub enum ComponentFactory {
     Unit(UnitFactory),
     Memory(MemoryFactory),
 }
 
 /// Metadata and factory for one component class.
+#[derive(Clone)]
 pub struct ComponentClass {
     /// Canonical manifest kind.
     pub kind: String,

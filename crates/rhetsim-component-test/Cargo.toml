@@ -1,0 +1,10 @@
+[package]
+name = "rhetsim-component-test"
+version = "0.1.0"
+edition = "2021"
+description = "Conformance harness for the RhetSim Component Kit"
+
+[dependencies]
+rhetsim-component = { workspace = true }
+rhetsim-manifest = { workspace = true }
+serde_json = { workspace = true }

@@ -636,6 +636,7 @@ name = "rhetsim-accel-npu"
 version = "0.1.0"
 dependencies = [
  "rhetsim-component",
+ "rhetsim-component-test",
  "rhetsim-mem-dram",
  "serde",
  "serde_json",
@@ -733,6 +734,15 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "rhetsim-component-test"
+version = "0.1.0"
+dependencies = [
+ "rhetsim-component",
+ "rhetsim-manifest",
+ "serde_json",
 ]
 
 [[package]]
@@ -854,6 +864,7 @@ name = "rhetsim-intc-plic"
 version = "0.1.0"
 dependencies = [
  "rhetsim-component",
+ "rhetsim-component-test",
  "serde",
  "serde_json",
 ]
@@ -909,6 +920,7 @@ name = "rhetsim-io-uart"
 version = "0.1.0"
 dependencies = [
  "rhetsim-component",
+ "rhetsim-component-test",
  "serde",
  "serde_json",
  "tracing",

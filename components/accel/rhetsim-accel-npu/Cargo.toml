@@ -10,3 +10,4 @@ serde = { workspace = true }
 [dev-dependencies]
 rhetsim-mem-dram = { path = "../../memory/rhetsim-mem-dram" }
 serde_json = { workspace = true }
+rhetsim-component-test = { workspace = true }

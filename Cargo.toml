@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
+exclude = ["templates/component-timer"]
 members = [
     "crates/rhetsim-core",
     "crates/rhetsim-component",
     "crates/rhetsim-component-macros",
+    "crates/rhetsim-component-test",
     "crates/rhetsim-components",
     "crates/rhetsim-fdt",
     "crates/rhetsim-riscv-isa",
@@ -54,6 +56,7 @@ members = [
 rhetsim-core     = { path = "crates/rhetsim-core" }
 rhetsim-component = { path = "crates/rhetsim-component" }
 rhetsim-component-macros = { path = "crates/rhetsim-component-macros" }
+rhetsim-component-test = { path = "crates/rhetsim-component-test" }
 rhetsim-components = { path = "crates/rhetsim-components" }
 rhetsim-fdt      = { path = "crates/rhetsim-fdt" }
 rhetsim-riscv-isa = { path = "crates/rhetsim-riscv-isa" }
