@@ -9,8 +9,8 @@
 
 use crate::dtb;
 use crate::expanded::{
-    BoundarySync, DomainPlan, ExpandedManifest, ExpandedUnit, EXPANDED_SCHEMA_VERSION,
-    MIN_BOUNDARY_WINDOW_SIZE,
+    BoundaryDesc, BoundarySync, DomainPlan, ExpandedManifest, ExpandedUnit,
+    EXPANDED_SCHEMA_VERSION, MIN_BOUNDARY_WINDOW_SIZE,
 };
 use crate::expander::Expander;
 use crate::layers::ResolvedLayers;
@@ -416,6 +416,7 @@ impl Validator {
         let mut seen_ids = HashSet::new();
         let mut seen_views: HashMap<String, HashSet<String>> = HashMap::new();
         let mut boundary_ranges: AddressRanges = HashMap::new();
+        let mut seen_dma_ports: HashSet<String> = HashSet::new();
 
         for boundary in &manifest.boundaries {
             if boundary.id.is_empty() {
@@ -482,6 +483,24 @@ impl Validator {
                         "boundary '{}' sides must be in distinct domains; both use '{}'",
                         boundary.id, side.domain
                     ));
+                }
+
+                let viewless = matches!(
+                    boundary.kind,
+                    BoundaryKind::FabricPort
+                        | BoundaryKind::TranslationDomain
+                        | BoundaryKind::IrqDomain
+                        | BoundaryKind::SecurityDomain
+                );
+                if viewless {
+                    if side.bus.is_some() || side.irq.is_some() || side.irq_sink.is_some() {
+                        report.errors.push(format!(
+                            "boundary '{}' ({}) sides do not take bus/irq/irq_sink",
+                            boundary.id,
+                            boundary.kind.name()
+                        ));
+                    }
+                    continue;
                 }
 
                 if pcie {
@@ -685,6 +704,368 @@ impl Validator {
                     _ => {}
                 }
             }
+            for port in &boundary.dma_ports {
+                if !seen_dma_ports.insert(port.id.clone()) {
+                    report
+                        .errors
+                        .push(format!("DMA port '{}' is declared more than once", port.id));
+                }
+            }
+            Self::check_boundary_blocks(manifest, boundary, plans, report);
+        }
+    }
+
+    fn check_boundary_blocks(
+        manifest: &ExpandedManifest,
+        boundary: &BoundaryDesc,
+        plans: &[DomainPlan<'_>],
+        report: &mut ValidationReport,
+    ) {
+        let kind = boundary.kind;
+        for (present, allowed, block) in [
+            (
+                boundary.fabric.is_some(),
+                kind == BoundaryKind::FabricPort,
+                "fabric",
+            ),
+            (
+                boundary.translation.is_some(),
+                kind == BoundaryKind::TranslationDomain,
+                "translation",
+            ),
+            (
+                boundary.irq_domain.is_some(),
+                kind == BoundaryKind::IrqDomain,
+                "irq_domain",
+            ),
+            (
+                boundary.security.is_some(),
+                kind == BoundaryKind::SecurityDomain,
+                "security",
+            ),
+            (
+                boundary.pcie.is_some(),
+                kind == BoundaryKind::PcieFunction,
+                "pcie",
+            ),
+        ] {
+            if present && !allowed {
+                report.errors.push(format!(
+                    "boundary '{}': '{}' block is not valid for kind '{}'",
+                    boundary.id,
+                    block,
+                    kind.name()
+                ));
+            }
+        }
+        if !boundary.dma_ports.is_empty()
+            && !matches!(
+                kind,
+                BoundaryKind::Channel
+                    | BoundaryKind::PcieFunction
+                    | BoundaryKind::FabricPort
+                    | BoundaryKind::TranslationDomain
+            )
+        {
+            report.errors.push(format!(
+                "boundary '{}': dma_ports are not valid for kind '{}'",
+                boundary.id,
+                kind.name()
+            ));
+        }
+
+        match kind {
+            BoundaryKind::FabricPort => {
+                let Some(fabric) = &boundary.fabric else {
+                    report.errors.push(format!(
+                        "boundary '{}': fabric_port requires a fabric block",
+                        boundary.id
+                    ));
+                    return;
+                };
+                if fabric.routes.is_empty() {
+                    report.errors.push(format!(
+                        "boundary '{}': fabric_port requires at least one route",
+                        boundary.id
+                    ));
+                }
+                for route in &fabric.routes {
+                    if route.size == 0 {
+                        report.errors.push(format!(
+                            "boundary '{}': fabric route has zero size",
+                            boundary.id
+                        ));
+                    }
+                    if route.base.checked_add(route.size).is_none() {
+                        report.errors.push(format!(
+                            "boundary '{}': fabric route overflows u64",
+                            boundary.id
+                        ));
+                    }
+                }
+                if fabric.qos.is_some() {
+                    report.warnings.push(format!(
+                        "boundary '{}': fabric QoS is a declaration only in A5",
+                        boundary.id
+                    ));
+                }
+            }
+            BoundaryKind::TranslationDomain => {
+                let Some(translation) = &boundary.translation else {
+                    report.errors.push(format!(
+                        "boundary '{}': translation_domain requires a translation block",
+                        boundary.id
+                    ));
+                    return;
+                };
+                let mut streams = HashSet::new();
+                for stream in &translation.streams {
+                    if !streams.insert(stream.id) {
+                        report.errors.push(format!(
+                            "boundary '{}': stream {:#x} is declared more than once",
+                            boundary.id, stream.id
+                        ));
+                    }
+                }
+                for mapping in &translation.mappings {
+                    if !streams.contains(&mapping.stream) {
+                        report.errors.push(format!(
+                            "boundary '{}': mapping stream {:#x} is not declared",
+                            boundary.id, mapping.stream
+                        ));
+                    }
+                    if mapping.iova_end <= mapping.iova_start {
+                        report.errors.push(format!(
+                            "boundary '{}': mapping range {:#x}..{:#x} is empty",
+                            boundary.id, mapping.iova_start, mapping.iova_end
+                        ));
+                    } else if mapping
+                        .pa_start
+                        .checked_add(mapping.iova_end - mapping.iova_start)
+                        .is_none()
+                    {
+                        report.errors.push(format!(
+                            "boundary '{}': mapping PA {:#x} overflows u64",
+                            boundary.id, mapping.pa_start
+                        ));
+                    }
+                }
+                if translation.ats || translation.pri {
+                    report.warnings.push(format!(
+                        "boundary '{}': ATS/PRI are declarations only in A5",
+                        boundary.id
+                    ));
+                }
+            }
+            BoundaryKind::IrqDomain => {
+                let Some(irq) = &boundary.irq_domain else {
+                    report.errors.push(format!(
+                        "boundary '{}': irq_domain requires an irq_domain block",
+                        boundary.id
+                    ));
+                    return;
+                };
+                if irq.vectors == 0 {
+                    report.errors.push(format!(
+                        "boundary '{}': irq_domain vectors must be non-zero",
+                        boundary.id
+                    ));
+                }
+                let end = irq.intid_base.checked_add(irq.vectors);
+                if end.is_none() {
+                    report.errors.push(format!(
+                        "boundary '{}': INTID range overflows u32",
+                        boundary.id
+                    ));
+                }
+                let mut routes = HashSet::new();
+                for route in &irq.routes {
+                    if !routes.insert((route.stream, route.vector)) {
+                        report.errors.push(format!(
+                            "boundary '{}': stream {:#x} vector {} is routed twice",
+                            boundary.id, route.stream, route.vector
+                        ));
+                    }
+                    if route.vector >= irq.vectors {
+                        report.errors.push(format!(
+                            "boundary '{}': vector {} is outside the declared range",
+                            boundary.id, route.vector
+                        ));
+                    }
+                    if let Some(end) = end {
+                        if route.intid < irq.intid_base || route.intid >= end {
+                            report.errors.push(format!(
+                                "boundary '{}': INTID {} is outside {:#x}..{end:#x}",
+                                boundary.id, route.intid, irq.intid_base
+                            ));
+                        }
+                    }
+                }
+                if irq.its || irq.vgic {
+                    report.warnings.push(format!(
+                        "boundary '{}': ITS/vGIC are declarations only in A5",
+                        boundary.id
+                    ));
+                }
+            }
+            BoundaryKind::SecurityDomain => {
+                if boundary.security.is_none() {
+                    report.errors.push(format!(
+                        "boundary '{}': security_domain requires a security block",
+                        boundary.id
+                    ));
+                }
+            }
+            BoundaryKind::Channel | BoundaryKind::PcieFunction => {}
+        }
+
+        if let Some(owner) = &boundary.owner_unit {
+            if !boundary.owner.is_composite() {
+                report.errors.push(format!(
+                    "boundary '{}': owner_unit requires owner = 'composite'",
+                    boundary.id
+                ));
+            }
+            let owner_in = |domain: &str| {
+                plans.iter().any(|plan| {
+                    plan.domain.id == domain
+                        && plan.domain.units.iter().any(|unit| unit.id == *owner)
+                })
+            };
+            let owner_side = boundary.sides.iter().find(|side| owner_in(&side.domain));
+            match owner_side {
+                None => report.errors.push(format!(
+                    "boundary '{}': owner_unit '{}' is not a unit in either side domain",
+                    boundary.id, owner
+                )),
+                Some(owner_side) => {
+                    for side in &boundary.sides {
+                        if side.domain == owner_side.domain {
+                            continue;
+                        }
+                        let parent = plans
+                            .iter()
+                            .find(|plan| plan.domain.id == side.domain)
+                            .and_then(|plan| plan.domain.parent.as_deref());
+                        if parent != Some(owner_side.domain.as_str()) {
+                            report.errors.push(format!(
+                                "boundary '{}': domain '{}' must be a direct child of the owner unit's domain '{}'",
+                                boundary.id, side.domain, owner_side.domain
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(pcie) = &boundary.pcie {
+            Self::check_boundary_reference(
+                manifest,
+                boundary,
+                pcie.translation.as_deref(),
+                BoundaryKind::TranslationDomain,
+                "translation",
+                report,
+            );
+            Self::check_boundary_reference(
+                manifest,
+                boundary,
+                pcie.irq_domain.as_deref(),
+                BoundaryKind::IrqDomain,
+                "irq_domain",
+                report,
+            );
+        }
+
+        for port in &boundary.dma_ports {
+            if port.requester_side == port.target_side {
+                report.errors.push(format!(
+                    "boundary '{}' DMA port '{}': requester and target sides must differ",
+                    boundary.id, port.id
+                ));
+            }
+            let has_translation = port.translation.is_some();
+            if port.identity == has_translation {
+                report.errors.push(format!(
+                    "boundary '{}' DMA port '{}': set exactly one of identity or translation",
+                    boundary.id, port.id
+                ));
+            }
+            if let Some(translation) = &port.translation {
+                Self::check_boundary_reference(
+                    manifest,
+                    boundary,
+                    Some(translation),
+                    BoundaryKind::TranslationDomain,
+                    "translation",
+                    report,
+                );
+            }
+            let target_domain = &boundary.sides[port.target_side.index()].domain;
+            if let Some(plan) = plans.iter().find(|plan| plan.domain.id == *target_domain) {
+                let mem_buses: Vec<&str> = plan
+                    .domain
+                    .buses
+                    .iter()
+                    .filter_map(|bus| match bus {
+                        BusDesc::Mem { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                match port.target_bus.as_deref() {
+                    Some(bus) if !mem_buses.contains(&bus) => report.errors.push(format!(
+                        "boundary '{}' DMA port '{}': target_bus '{}' is not a memory bus in '{}'",
+                        boundary.id, port.id, bus, target_domain
+                    )),
+                    None if mem_buses.len() != 1 => report.errors.push(format!(
+                        "boundary '{}' DMA port '{}': domain '{}' must have exactly one memory bus or set target_bus",
+                        boundary.id, port.id, target_domain
+                    )),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn check_boundary_reference(
+        manifest: &ExpandedManifest,
+        boundary: &BoundaryDesc,
+        reference: Option<&str>,
+        expected_kind: BoundaryKind,
+        label: &str,
+        report: &mut ValidationReport,
+    ) {
+        let Some(reference) = reference else {
+            return;
+        };
+        let Some(target) = manifest
+            .boundaries
+            .iter()
+            .find(|candidate| candidate.id == reference)
+        else {
+            report.errors.push(format!(
+                "boundary '{}': {} reference '{}' does not exist",
+                boundary.id, label, reference
+            ));
+            return;
+        };
+        if target.kind != expected_kind {
+            report.errors.push(format!(
+                "boundary '{}': {} reference '{}' is not a {} boundary",
+                boundary.id,
+                label,
+                reference,
+                expected_kind.name()
+            ));
+        }
+        let domains = |value: &BoundaryDesc| -> BTreeSet<String> {
+            value.sides.iter().map(|side| side.domain.clone()).collect()
+        };
+        if domains(boundary) != domains(target) {
+            report.errors.push(format!(
+                "boundary '{}': {} reference '{}' must connect the same two domains",
+                boundary.id, label, reference
+            ));
         }
     }
 

@@ -5298,40 +5298,75 @@ fn print_boundaries(
         expanded.name
     );
     for boundary in &expanded.boundaries {
-        let caps = if boundary.declarative {
-            (rhetsim_component::BoundaryCapabilities::SYNC
-                | rhetsim_component::BoundaryCapabilities::POWER_CONTROL)
-                .names()
-                .join(",")
-        } else {
-            boundary.kind.capabilities().names().join(",")
-        };
+        let caps = boundary.capabilities();
+        let mut details = Vec::new();
+        if caps.contains(rhetsim_component::BoundaryCapabilities::FUNCTION_RESET) {
+            details.push("flr".to_string());
+        }
+        if !boundary.dma_ports.is_empty() {
+            details.push(format!("dma_ports={}", boundary.dma_ports.len()));
+        }
+        if boundary.translation.is_some() {
+            details.push("translation".to_string());
+        }
+        if let Some(irq) = &boundary.irq_domain {
+            details.push(format!(
+                "irq_domain(intid_base={},vectors={})",
+                irq.intid_base, irq.vectors
+            ));
+        }
+        if boundary.security.is_some() {
+            details.push("security".to_string());
+        }
+        if boundary.fabric.is_some() {
+            details.push("fabric".to_string());
+        }
         let declarative = if boundary.declarative {
             "  declarative=true"
         } else {
             ""
         };
+        let details = if details.is_empty() {
+            String::new()
+        } else {
+            format!("  details={}", details.join(","))
+        };
         println!(
-            "  {}  kind={}  owner={}  sync={}  state=declared  caps={caps}{declarative}",
+            "  {}  kind={}  owner={}  sync={}  state=declared  caps={}{declarative}{details}",
             boundary.id,
             boundary.kind.name(),
             boundary.owner.name(),
-            boundary.sync.name()
+            boundary.sync.name(),
+            caps.names().join(",")
+        );
+        let viewless = matches!(
+            boundary.kind,
+            rhetsim_component::BoundaryKind::FabricPort
+                | rhetsim_component::BoundaryKind::TranslationDomain
+                | rhetsim_component::BoundaryKind::IrqDomain
+                | rhetsim_component::BoundaryKind::SecurityDomain
         );
         for (index, side) in boundary.sides.iter().enumerate() {
             let side_name = if index == 0 { "a" } else { "b" };
-            let view = boundary.view_id(side);
+            let view = if viewless {
+                "-".to_string()
+            } else {
+                boundary.view_id(side)
+            };
             let bus = boundary_side_bus(plans, &side.domain, side.bus.as_deref());
             let irq = match (side.irq, side.irq_sink.as_deref()) {
                 (Some(line), Some(sink)) => format!("{line}->{sink}"),
                 (Some(line), None) => format!("{line}->-"),
                 _ => "-".to_string(),
             };
-            // Declarative boundaries own no side window: pcie_function keeps
-            // its PCI data paths in the adapter and a declarative channel
-            // keeps the vendor IPCM data path in the machine.
+            // Declarative and viewless boundaries own no side window:
+            // pcie_function keeps its PCI data paths in the adapter, a
+            // declarative channel keeps the vendor IPCM data path in the
+            // machine, and fabric/translation/IRQ/security boundaries are
+            // metadata-only routing objects.
             let window = if boundary.kind == rhetsim_component::BoundaryKind::PcieFunction
                 || boundary.declarative
+                || viewless
             {
                 "-".to_string()
             } else {
