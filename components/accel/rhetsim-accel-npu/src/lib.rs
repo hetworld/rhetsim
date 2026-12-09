@@ -16,7 +16,10 @@ use rhetsim_component::rhetsim_core::error::OmniResult;
 use rhetsim_component::rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_component::rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
-use rhetsim_component::{Clock, DmaClient, IrqOutput, MetricDesc, MetricKind, MetricUnit, Trace};
+use rhetsim_component::{
+    Clock, DmaClient, IrqOutput, MetricDesc, MetricKind, MetricSample, MetricUnit, MetricsSource,
+    Trace,
+};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// MMIO register offsets.
@@ -167,6 +170,9 @@ struct NpuState {
     irq_enable: u32,
     error: u32,
     metrics: NpuMetrics,
+    work_descriptors: u64,
+    work_macs: u64,
+    work_bytes: u64,
 }
 
 impl Default for NpuState {
@@ -182,7 +188,32 @@ impl Default for NpuState {
             irq_enable: 0,
             error: 0,
             metrics: NpuMetrics::default(),
+            work_descriptors: 0,
+            work_macs: 0,
+            work_bytes: 0,
         }
+    }
+}
+
+/// Work performed by one successfully completed compute descriptor.
+fn descriptor_work(descriptor: &Descriptor) -> Option<(u64, u64)> {
+    match descriptor.opcode {
+        opcode::GEMM_INT8 => {
+            let m = u64::from(descriptor.m);
+            let n = u64::from(descriptor.n);
+            let k = u64::from(descriptor.k);
+            let macs = m.saturating_mul(n).saturating_mul(k);
+            let bytes = m
+                .saturating_mul(k)
+                .saturating_add(k.saturating_mul(n))
+                .saturating_add(m.saturating_mul(n).saturating_mul(4));
+            Some((macs, bytes))
+        }
+        opcode::SOFTMAX => {
+            let n = u64::from(descriptor.n);
+            Some((n.saturating_mul(5), n.saturating_mul(8)))
+        }
+        _ => None,
     }
 }
 
@@ -400,8 +431,17 @@ impl Npu {
     /// Account one completed compute descriptor in the timing model.
     ///
     /// Only successfully completed GEMM/softmax descriptors count: NOP/SYNC
-    /// carry no modeled work and failed descriptors did not execute.
+    /// carry no modeled work and failed descriptors did not execute. Work
+    /// counts (descriptors/MACs/bytes) are always accumulated so functional
+    /// and timed models expose the same invariant metrics; only the
+    /// nanosecond totals depend on the timing model.
     fn record_metrics(&self, descriptor: &Descriptor, queued: u32) {
+        if let Some((macs, bytes)) = descriptor_work(descriptor) {
+            let mut state = self.state.write().expect("npu state");
+            state.work_descriptors = state.work_descriptors.saturating_add(1);
+            state.work_macs = state.work_macs.saturating_add(macs);
+            state.work_bytes = state.work_bytes.saturating_add(bytes);
+        }
         let Some(timing) = self.timing else {
             return;
         };
@@ -608,6 +648,46 @@ impl Unit for Npu {
         };
         let _ = self.irq.lower();
         Ok(())
+    }
+
+    fn metrics_source(&self) -> Option<&dyn MetricsSource> {
+        Some(self)
+    }
+}
+
+impl MetricsSource for Npu {
+    fn metric_descs(&self) -> &[MetricDesc] {
+        NPU_METRICS
+    }
+
+    fn sample_metrics(&self) -> Vec<MetricSample> {
+        let state = self.state.read().expect("npu state");
+        vec![
+            MetricSample {
+                name: "descriptors",
+                value: state.work_descriptors,
+            },
+            MetricSample {
+                name: "total_macs",
+                value: state.work_macs,
+            },
+            MetricSample {
+                name: "total_bytes",
+                value: state.work_bytes,
+            },
+            MetricSample {
+                name: "total_compute_ns",
+                value: state.metrics.total_compute_ns,
+            },
+            MetricSample {
+                name: "total_memory_ns",
+                value: state.metrics.total_memory_ns,
+            },
+            MetricSample {
+                name: "total_duration_ns",
+                value: state.metrics.total_duration_ns,
+            },
+        ]
     }
 }
 

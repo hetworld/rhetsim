@@ -7,7 +7,7 @@ use rhetsim_core::backend::transaction::{
 };
 use rhetsim_core::error::{OmniError, OmniResult};
 use rhetsim_core::mem::{MemAccessSize, MemTarget, MemoryTiming};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const CMD_DOORBELL: u64 = 0x00;
@@ -100,6 +100,10 @@ pub struct GpgpuCtrl {
     vram: Arc<GpgpuVram>,
     queue: CompletionQueue,
     timing: Option<GpgpuTiming>,
+    kernels: AtomicU64,
+    steps: AtomicU64,
+    bytes: AtomicU64,
+    last_duration_ns: AtomicU64,
 }
 
 impl GpgpuCtrl {
@@ -123,7 +127,21 @@ impl GpgpuCtrl {
             vram,
             queue: CompletionQueue::new(),
             timing,
+            kernels: AtomicU64::new(0),
+            steps: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            last_duration_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Completed kernel/operation counters and the last modeled duration.
+    pub fn counters(&self) -> (u64, u64, u64, u64) {
+        (
+            self.kernels.load(Ordering::Acquire),
+            self.steps.load(Ordering::Acquire),
+            self.bytes.load(Ordering::Acquire),
+            self.last_duration_ns.load(Ordering::Acquire),
+        )
     }
 
     pub fn has_pending(&self) -> bool {
@@ -182,14 +200,22 @@ impl GpgpuCtrl {
                     .map(|timing| timing.model_ns(stats.steps, stats.bytes, 0))
                     // L0 placeholder: one SIMT step costs one simulated ns.
                     .unwrap_or(stats.steps);
+                self.kernels.fetch_add(1, Ordering::AcqRel);
+                self.steps.fetch_add(stats.steps, Ordering::AcqRel);
+                self.bytes.fetch_add(stats.bytes, Ordering::AcqRel);
+                self.last_duration_ns.store(duration, Ordering::Release);
                 Completion::ok(id, request, duration, stats.steps, 0)
             }
             RequestOp::Accel { opcode, args } => {
                 let len = self.exec_accel(opcode, args);
+                let bytes = len.saturating_mul(12);
                 let duration = self
                     .timing
-                    .map(|timing| timing.model_ns(len, len.saturating_mul(12), 0))
+                    .map(|timing| timing.model_ns(len, bytes, 0))
                     .unwrap_or(len);
+                self.steps.fetch_add(len, Ordering::AcqRel);
+                self.bytes.fetch_add(bytes, Ordering::AcqRel);
+                self.last_duration_ns.store(duration, Ordering::Release);
                 Completion::ok(id, request, duration, len, 0)
             }
             _ => {

@@ -15,6 +15,7 @@ use rhetsim_core::backend::transaction::{
     Completion, Request, RequestOp, TransactionEngine, TransactionId,
 };
 use rhetsim_core::error::OmniResult;
+use rhetsim_core::metrics::{MetricDesc, MetricSample, MetricsSource};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use std::sync::Arc;
 
@@ -135,6 +136,38 @@ impl Unit for Gpgpu {
 
     fn reset(&mut self) -> OmniResult<()> {
         Ok(())
+    }
+
+    fn metrics_source(&self) -> Option<&dyn MetricsSource> {
+        Some(self)
+    }
+}
+
+impl MetricsSource for Gpgpu {
+    fn metric_descs(&self) -> &[MetricDesc] {
+        class::GPGPU_METRICS
+    }
+
+    fn sample_metrics(&self) -> Vec<MetricSample> {
+        let (kernels, steps, bytes, last_duration_ns) = self.ctrl.counters();
+        vec![
+            MetricSample {
+                name: "kernels",
+                value: kernels,
+            },
+            MetricSample {
+                name: "steps",
+                value: steps,
+            },
+            MetricSample {
+                name: "bytes",
+                value: bytes,
+            },
+            MetricSample {
+                name: "last_duration_ns",
+                value: last_duration_ns,
+            },
+        ]
     }
 }
 
@@ -350,6 +383,20 @@ mod tests {
                 gtid
             );
         }
+    }
+
+    #[test]
+    fn metrics_report_completed_kernel_work() {
+        let gpu = Gpgpu::new("gpu0", 0x10000);
+        gpu.vram().write_u32(0, 0x0000_0073).unwrap(); // ECALL
+        let completion = gpu.submit_kernel(0, [1, 1, 1], [1, 1, 1]).expect("kernel");
+        assert!(completion.is_ok());
+
+        let samples = MetricsSource::sample_metrics(&gpu);
+        let sample = |name| rhetsim_core::metrics::sample(&samples, name);
+        assert_eq!(sample("kernels"), Some(1));
+        assert_eq!(sample("steps"), Some(completion.work_units));
+        assert_eq!(sample("last_duration_ns"), Some(completion.duration_ns));
     }
 
     #[test]

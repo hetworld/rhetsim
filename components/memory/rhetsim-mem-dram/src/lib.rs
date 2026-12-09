@@ -709,6 +709,33 @@ mod tests {
     }
 
     #[test]
+    fn functional_and_timed_dram_agree_on_work_units() {
+        let dram = Arc::new(Dram::with_base("dram", 0x1000, 0));
+        dram.write(0, MemAccessSize::U64, 0x1122_3344_5566_7788)
+            .unwrap();
+        let functional = dram.read(0, MemAccessSize::U64).unwrap();
+        assert_eq!(functional, 0x1122_3344_5566_7788);
+
+        let engine = DramTransaction::new(
+            Arc::clone(&dram) as Arc<dyn MemTarget>,
+            MemoryTiming::new(80, 25, 16),
+        );
+        let timed = engine
+            .submit(
+                Request::new(RequestOp::MemRead {
+                    addr: 0,
+                    size: MemAccessSize::U64,
+                    initiator: 0,
+                })
+                .at(0),
+            )
+            .expect("timed read");
+        assert_eq!(timed.value, functional);
+        assert_eq!(timed.work_units, 8, "same bytes as the functional path");
+        assert!(timed.duration_ns > 0, "timed model reports service time");
+    }
+
+    #[test]
     fn test_dram_transaction_reports_latency_and_queueing() {
         let dram = Arc::new(Dram::with_base("dram", 0x1000, 0x1000));
         let engine = DramTransaction::new(

@@ -445,6 +445,36 @@ fn functional_npu_reports_zero_metrics() {
 }
 
 #[test]
+fn functional_npu_reports_work_metrics_without_modeled_time() {
+    let (bus, npu, _sink) = platform();
+    write_bytes(&bus, INPUT_BASE, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    write_descriptor(
+        &bus,
+        0,
+        &Descriptor {
+            opcode: opcode::GEMM_INT8,
+            input_addr: INPUT_BASE,
+            input_len: 8,
+            output_addr: OUTPUT_BASE,
+            output_len: 16,
+            m: 2,
+            n: 2,
+            k: 2,
+            dtype: dtype::INT8,
+            ..Descriptor::default()
+        },
+    );
+    configure(&npu, 1);
+
+    let samples = rhetsim_component::MetricsSource::sample_metrics(&npu);
+    let sample = |name| rhetsim_component::rhetsim_core::metrics::sample(&samples, name);
+    assert_eq!(sample("descriptors"), Some(1));
+    assert_eq!(sample("total_macs"), Some(8));
+    assert_eq!(sample("total_bytes"), Some(24));
+    assert_eq!(sample("total_duration_ns"), Some(0));
+}
+
+#[test]
 fn failed_descriptor_does_not_update_metrics() {
     let timing = NpuTiming::default();
     let (bus, npu, _sink) = platform_with_timing(timing);
