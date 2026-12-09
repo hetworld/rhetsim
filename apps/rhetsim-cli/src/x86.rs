@@ -6,7 +6,7 @@
 //! starts them in 32-bit protected mode with flat segments. bzImages use the
 //! Linux 32-bit boot protocol and get an in-kernel irqchip + PIT.
 
-use crate::args::ParsedArgs;
+use crate::cli::args::ParsedArgs;
 use crate::quick::QuickConfig;
 use rhetsim_cpu_x86::bzimage::{BzImage, BzImageOptions};
 use rhetsim_cpu_x86::{ConsoleFilter, CpuMode, InnerOsBundle, KvmCpu, NetBackendKind, COM1_PORT};

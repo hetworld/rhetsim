@@ -72,7 +72,7 @@ pub struct MttcgConfig {
 }
 
 impl MttcgConfig {
-    pub fn from_args(parsed: &crate::args::ParsedArgs) -> Result<Self, String> {
+    pub fn from_args(parsed: &crate::cli::args::ParsedArgs) -> Result<Self, String> {
         let enabled = parsed.flag("--mttcg")
             || env::var("RHETSIM_MTTCG")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))

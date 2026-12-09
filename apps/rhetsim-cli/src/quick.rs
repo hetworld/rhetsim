@@ -5,7 +5,7 @@
 //! preset, and the DTB is generated from the resulting manifest unless the
 //! user supplies one with `-dtb`.
 
-use crate::args::ParsedArgs;
+use crate::cli::args::ParsedArgs;
 use rhetsim_cpu_riscv::RiscvCpuType;
 use rhetsim_dtb::{DtbBuilder, DtbOptions, RiscvProfileSource};
 use rhetsim_fdt::{ChosenPatch, Fdt};
@@ -525,14 +525,14 @@ fn cells_to_u64(cells: &[u32]) -> Result<u64, String> {
     }
 }
 
-pub fn run(parsed: &ParsedArgs, diag: &crate::logging::Options) {
+pub fn run(parsed: &ParsedArgs, diag: &crate::cli::logging::Options) {
     if let Err(error) = try_run(parsed, diag) {
         eprintln!("rhetsim-cli: {error}");
         std::process::exit(2);
     }
 }
 
-fn try_run(parsed: &ParsedArgs, diag: &crate::logging::Options) -> Result<(), String> {
+fn try_run(parsed: &ParsedArgs, diag: &crate::cli::logging::Options) -> Result<(), String> {
     let config = parse_parsed(parsed)?;
     #[cfg(target_arch = "x86_64")]
     {

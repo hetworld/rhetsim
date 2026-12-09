@@ -1,7 +1,7 @@
 //! rhetsim-cli — load manifest, instantiate platform, run simulation
 
-mod args;
 mod boot;
+mod cli;
 mod composition;
 
 pub(crate) use composition::builder::build_platform;
@@ -9,7 +9,6 @@ pub(crate) use composition::catalog::catalog_and_registry;
 pub(crate) use report::listing::{
     print_boot_plan, print_boundaries, print_domains, print_power, print_scopes,
 };
-mod logging;
 mod mttcg;
 mod options_generated {
     include!(concat!(env!("OUT_DIR"), "/options_generated.rs"));
@@ -21,7 +20,7 @@ mod x86;
 #[cfg(target_arch = "x86_64")]
 mod x86_manifest;
 
-use args::ParsedArgs;
+use cli::args::ParsedArgs;
 use rhetsim_bus_pci::PciHost;
 use rhetsim_component::{Clock, ExecutionBinding, ScopeId};
 use rhetsim_core::backend::execution::ExecutionBackend;
@@ -164,7 +163,7 @@ fn print_usage() {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let diag = match logging::init(&args) {
+    let diag = match cli::logging::init(&args) {
         Ok(diag) => diag,
         Err(e) => {
             eprintln!("rhetsim-cli: {e}");
@@ -2209,7 +2208,7 @@ pub(crate) fn boot_riscv_linux(
     parsed: &ParsedArgs,
     max_steps: u64,
     interactive: bool,
-    diag: &logging::Options,
+    diag: &cli::logging::Options,
     timeline_output: Option<&report::timeline::TimelineOutput>,
     em1: Option<&composition::adapters::em1::Em1Binding>,
 ) {
@@ -5575,7 +5574,7 @@ mod options_tests {
 
     #[test]
     fn parsed_args_use_first_occurrence_and_aliases() {
-        let parsed = super::args::ParsedArgs::parse(&args(&[
+        let parsed = super::cli::args::ParsedArgs::parse(&args(&[
             "rhetsim-cli",
             "manifest.toml",
             "--kernel",
@@ -5595,7 +5594,7 @@ mod options_tests {
 
     #[test]
     fn parsed_args_support_inline_and_repeatable_values() {
-        let parsed = super::args::ParsedArgs::parse(&args(&[
+        let parsed = super::cli::args::ParsedArgs::parse(&args(&[
             "rhetsim-cli",
             "--manifest-out=a.toml",
             "--manifest-out",
@@ -5612,7 +5611,7 @@ mod options_tests {
 
     #[test]
     fn child_input_specs_resolve_domains_and_times() {
-        let parsed = super::args::ParsedArgs::parse(&args(&[
+        let parsed = super::cli::args::ParsedArgs::parse(&args(&[
             "rhetsim-cli",
             "--child-uart-input-at",
             "dpu0:1500:/tmp/a:b.txt",
@@ -5641,7 +5640,7 @@ mod options_tests {
             ("dpu0:/tmp/x", "want DOMAIN:MS:PATH"),
             ("ghost:100:/tmp/x", "not an active child"),
         ] {
-            let parsed = super::args::ParsedArgs::parse(&args(&[
+            let parsed = super::cli::args::ParsedArgs::parse(&args(&[
                 "rhetsim-cli",
                 "--child-uart-input-at",
                 spec,
@@ -5656,7 +5655,7 @@ mod options_tests {
     #[test]
     fn child_stop_markers_parse_and_validate() {
         let children = vec![rhetsim_component::DomainPath::new("dpu0")];
-        let parsed = super::args::ParsedArgs::parse(&args(&[
+        let parsed = super::cli::args::ParsedArgs::parse(&args(&[
             "rhetsim-cli",
             "--child-stop-marker",
             "dpu0:CHILD:OK",
@@ -5669,7 +5668,7 @@ mod options_tests {
             ("dpu0", "want DOMAIN:MARKER"),
             ("ghost:MARK", "not an active child"),
         ] {
-            let parsed = super::args::ParsedArgs::parse(&args(&[
+            let parsed = super::cli::args::ParsedArgs::parse(&args(&[
                 "rhetsim-cli",
                 "--child-stop-marker",
                 spec,
@@ -5697,7 +5696,7 @@ mod options_tests {
 
     #[test]
     fn parsed_args_parse_numbers_and_addresses() {
-        let parsed = super::args::ParsedArgs::parse(&args(&[
+        let parsed = super::cli::args::ParsedArgs::parse(&args(&[
             "rhetsim-cli",
             "--steps=5",
             "--big-core-addr",
@@ -5715,13 +5714,13 @@ mod options_tests {
 
     #[test]
     fn parsed_args_reject_unknown_missing_and_flag_values() {
-        let error = super::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--bogus"]))
+        let error = super::cli::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--bogus"]))
             .expect_err("unknown option accepted");
         assert!(error.contains("--bogus"), "{error}");
-        let error = super::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--kernel"]))
+        let error = super::cli::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--kernel"]))
             .expect_err("missing value accepted");
         assert!(error.contains("--kernel"), "{error}");
-        let error = super::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--no-jit=true"]))
+        let error = super::cli::args::ParsedArgs::parse(&args(&["rhetsim-cli", "--no-jit=true"]))
             .expect_err("flag value accepted");
         assert!(error.contains("--no-jit"), "{error}");
     }
