@@ -28,6 +28,7 @@ use rhetsim_accel_ai2d::{
 use rhetsim_component::Clock;
 use rhetsim_core::backend::timing::{TimingKind, TimingModel};
 use rhetsim_core::bus::mem_bus::MemBus;
+use rhetsim_core::bus::timing_coordinator::SharedTimingModel;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_core::mem::{MemAccessSize, MemTarget};
@@ -470,13 +471,13 @@ impl Unit for Ai2dPerf {
     }
 }
 
-impl TimingModel for Ai2dPerf {
+impl SharedTimingModel for Ai2dPerf {
     fn next_event_ns(&self) -> Option<u64> {
         self.next_event_tick()
             .map(|tick| tick.saturating_mul(self.ns_per_tick))
     }
 
-    fn advance(&mut self, now_ns: u64) -> OmniResult<()> {
+    fn advance_ns(&self, now_ns: u64) -> OmniResult<()> {
         self.clock.advance_to(now_ns)?;
         let now_tick = now_ns / self.ns_per_tick.max(1);
         self.poll(now_tick);
@@ -487,8 +488,26 @@ impl TimingModel for Ai2dPerf {
         self.timing_kind
     }
 
-    fn take_events(&mut self) -> u32 {
+    fn take_events(&self) -> u32 {
         self.events.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl TimingModel for Ai2dPerf {
+    fn next_event_ns(&self) -> Option<u64> {
+        SharedTimingModel::next_event_ns(self)
+    }
+
+    fn advance(&mut self, now_ns: u64) -> OmniResult<()> {
+        SharedTimingModel::advance_ns(self, now_ns)
+    }
+
+    fn timing_kind(&self) -> TimingKind {
+        SharedTimingModel::timing_kind(self)
+    }
+
+    fn take_events(&mut self) -> u32 {
+        SharedTimingModel::take_events(self)
     }
 }
 
@@ -703,17 +722,17 @@ mod tests {
         let clock = Clock::manual();
         let (mut perf, sink) = build_with_clock(clock.clone());
         write_words(&perf, &valid_words());
-        let deadline_ns = perf.next_event_ns().expect("timing event");
+        let deadline_ns = TimingModel::next_event_ns(&perf).expect("timing event");
         assert!(deadline_ns > 0);
-        assert_eq!(perf.timing_kind(), TimingKind::Loose);
+        assert_eq!(TimingModel::timing_kind(&perf), TimingKind::Loose);
         perf.advance(deadline_ns - 1).expect("advance early");
         assert_eq!(perf.jobs(), 0);
-        assert_eq!(perf.take_events(), 0);
+        assert_eq!(TimingModel::take_events(&mut perf), 0);
         perf.advance(deadline_ns).expect("advance to deadline");
         assert_eq!(perf.jobs(), 1);
         assert_eq!(sink.raises.load(Ordering::SeqCst), 1);
-        assert_eq!(perf.take_events(), 1);
-        assert_eq!(perf.take_events(), 0);
+        assert_eq!(TimingModel::take_events(&mut perf), 1);
+        assert_eq!(TimingModel::take_events(&mut perf), 0);
         assert_eq!(clock.now_ns(), deadline_ns);
     }
 

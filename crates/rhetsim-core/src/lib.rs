@@ -30,6 +30,7 @@ pub mod prelude {
     pub use crate::backend::execution::ExecutionBackend;
     pub use crate::backend::timing::{TimingKind, TimingModel};
     pub use crate::backend::transaction::{Completion, CompletionStatus, Request, RequestOp};
+    pub use crate::bus::timing_coordinator::{SharedTimingModel, TimingAdvance, TimingCoordinator};
     pub use crate::checker::{Checker, CheckerMode, MemChecker, Violation};
     pub use crate::dataflow::{DataDesc, DataEndpoint, DataOp};
     pub use crate::error::{OmniError, OmniResult};

@@ -216,6 +216,20 @@ impl SyncBus {
         Ok(())
     }
 
+    /// Take completion/IRQ events raised by every participant.
+    pub fn take_events(&mut self) -> u32 {
+        let mut events = 0u32;
+        for unit in self.ordered_bindings() {
+            let Ok(mut guard) = unit.lock() else {
+                continue;
+            };
+            if let Some(model) = guard.timing_model() {
+                events = events.saturating_add(model.take_events());
+            }
+        }
+        events
+    }
+
     /// 推进一个时间量子，并通知参与者。
     pub fn tick(&mut self) -> OmniResult<u64> {
         let next = self.current_time_ns.saturating_add(self.time_quantum_ns);

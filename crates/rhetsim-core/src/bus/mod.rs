@@ -8,3 +8,4 @@ pub mod pcie_bus;
 pub mod power_bus;
 pub mod reset_bus;
 pub mod sync_bus;
+pub mod timing_coordinator;

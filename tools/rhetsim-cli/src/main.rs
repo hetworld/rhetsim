@@ -20,12 +20,13 @@ mod x86_manifest;
 
 use args::ParsedArgs;
 use rhetsim_bus_pci::PciHost;
-use rhetsim_component::{ExecutionBinding, ExecutionScopeKind, ScopeId};
+use rhetsim_component::{Clock, ExecutionBinding, ExecutionScopeKind, ScopeId};
 use rhetsim_core::backend::execution::ExecutionBackend;
-use rhetsim_core::backend::timing::FidelityLevel;
+use rhetsim_core::backend::timing::{FidelityLevel, TimingKind};
 use rhetsim_core::bus::irq_bus::IrqRouter;
 use rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_core::bus::sync_bus::SyncBus;
+use rhetsim_core::bus::timing_coordinator::{SharedTimingModel, TimingCoordinator};
 use rhetsim_core::checker::{Checker, CheckerMode, MemChecker};
 use rhetsim_core::diag::{trace as trace_cat, TraceCategory};
 use rhetsim_core::error::{OmniError, OmniResult};
@@ -1581,17 +1582,14 @@ impl KpuUnit {
         }
     }
 
-    fn poll(&self, now_tick: u64) -> bool {
+    fn add_timing(&self, timing: &TimingCoordinator) -> rhetsim_core::error::OmniResult<()> {
         match self {
-            KpuUnit::Functional(_) => false,
-            KpuUnit::Performance(kpu) => kpu.poll(now_tick),
-        }
-    }
-
-    fn next_event_tick(&self) -> Option<u64> {
-        match self {
-            KpuUnit::Functional(_) => None,
-            KpuUnit::Performance(kpu) => kpu.next_event_tick(),
+            KpuUnit::Functional(_) => Ok(()),
+            KpuUnit::Performance(kpu) => timing.add_model(
+                kpu.id().clone(),
+                kpu.kind(),
+                Arc::clone(kpu) as Arc<dyn SharedTimingModel>,
+            ),
         }
     }
 
@@ -1646,17 +1644,14 @@ impl Ai2dUnit {
         }
     }
 
-    fn poll(&self, now_tick: u64) -> bool {
+    fn add_timing(&self, timing: &TimingCoordinator) -> rhetsim_core::error::OmniResult<()> {
         match self {
-            Ai2dUnit::Functional(_) => false,
-            Ai2dUnit::Performance(ai2d) => ai2d.poll(now_tick),
-        }
-    }
-
-    fn next_event_tick(&self) -> Option<u64> {
-        match self {
-            Ai2dUnit::Functional(_) => None,
-            Ai2dUnit::Performance(ai2d) => ai2d.next_event_tick(),
+            Ai2dUnit::Functional(_) => Ok(()),
+            Ai2dUnit::Performance(ai2d) => timing.add_model(
+                ai2d.id().clone(),
+                ai2d.kind(),
+                Arc::clone(ai2d) as Arc<dyn SharedTimingModel>,
+            ),
         }
     }
 
@@ -1678,31 +1673,6 @@ impl Ai2dUnit {
         self.snapshot()
             .map(|snapshot| snapshot.last_duration_ns)
             .unwrap_or(0)
-    }
-}
-
-/// Poll every performance device at `now_tick`; returns whether any raised
-/// its completion IRQ (the caller then wakes parked harts).
-fn poll_devices(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>, now_tick: u64) -> bool {
-    let mut raised = false;
-    if let Some(kpu) = kpu {
-        raised |= kpu.poll(now_tick);
-    }
-    if let Some(ai2d) = ai2d {
-        raised |= ai2d.poll(now_tick);
-    }
-    raised
-}
-
-/// Earliest pending performance-device deadline in CLINT ticks.
-fn next_device_deadline(kpu: Option<&KpuUnit>, ai2d: Option<&Ai2dUnit>) -> Option<u64> {
-    let kpu = kpu.and_then(|device| device.next_event_tick());
-    let ai2d = ai2d.and_then(|device| device.next_event_tick());
-    match (kpu, ai2d) {
-        (Some(kpu), Some(ai2d)) => Some(kpu.min(ai2d)),
-        (Some(kpu), None) => Some(kpu),
-        (None, Some(ai2d)) => Some(ai2d),
-        (None, None) => None,
     }
 }
 
@@ -2128,7 +2098,8 @@ pub(crate) fn boot_plan<'a>(
         ChildDomains::default()
     } else {
         let (catalog, registry) = catalog_and_registry()?;
-        let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
+        let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry)
+            .with_clock(Clock::manual());
         realizer
             .realize_child_domains_for_boot(expanded, manifest_dir, &booted)
             .map_err(|error| error.to_string())?
@@ -3317,7 +3288,11 @@ pub(crate) fn boot_riscv_linux(
         }
 
         // K230 KPU and AI2D. Both are programmed through /dev/mem MMIO; the
-        // vendor kernel drivers only poll and acknowledge interrupts.
+        // vendor kernel drivers only poll and acknowledge interrupts. Timed
+        // devices share one platform clock; the timing coordinator advances it
+        // with the CLINT time base.
+        let ns_per_tick = 1_000_000_000 / TIMEBASE_HZ;
+        let device_clock = Clock::manual();
         let mut kpu_unit: Option<KpuUnit> = None;
         let mut kpu_config = serde_json::Value::Null;
         if let Some(desc) = view.first_of_kind("rhetsim-accel-kpu") {
@@ -3353,12 +3328,13 @@ pub(crate) fn boot_riscv_linux(
                     let timing = rhetsim_perf_kpu::timing::KpuTiming::for_fidelity(level)
                         .expect("timed fidelity level")
                         .with_config(&desc.config);
-                    let mut kpu = rhetsim_perf_kpu::KpuPerf::new(
+                    let mut kpu = rhetsim_perf_kpu::KpuPerf::with_clock(
                         &desc.id,
                         base,
                         timing,
-                        clint.shared_clock(),
-                        1_000_000_000 / TIMEBASE_HZ,
+                        device_clock.clone(),
+                        ns_per_tick,
+                        TimingKind::Loose,
                     );
                     kpu.set_initiator(cfg_u64(&desc.config, "initiator_id", 2) as u32);
                     kpu.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
@@ -3417,12 +3393,13 @@ pub(crate) fn boot_riscv_linux(
                     let timing = rhetsim_perf_ai2d::Ai2dTiming::for_fidelity(level)
                         .expect("timed fidelity level")
                         .with_config(&desc.config);
-                    let mut ai2d = rhetsim_perf_ai2d::Ai2dPerf::new(
+                    let mut ai2d = rhetsim_perf_ai2d::Ai2dPerf::with_clock(
                         &desc.id,
                         base,
                         timing,
-                        clint.shared_clock(),
-                        1_000_000_000 / TIMEBASE_HZ,
+                        device_clock.clone(),
+                        ns_per_tick,
+                        TimingKind::Loose,
                     );
                     ai2d.set_initiator(cfg_u64(&desc.config, "initiator_id", 3) as u32);
                     ai2d.attach_irq(IrqLine::new(plic.clone() as Arc<dyn IrqSink>, irq));
@@ -3448,6 +3425,30 @@ pub(crate) fn boot_riscv_linux(
                     .unwrap_or("none")
             );
         }
+
+        let timing = TimingCoordinator::new("boot-timing");
+        if let Some(kpu) = &kpu_unit {
+            if let Err(error) = kpu.add_timing(&timing) {
+                error!(target: "boot", "cannot register KPU timing: {error}");
+                std::process::exit(1);
+            }
+        }
+        if let Some(ai2d) = &ai2d_unit {
+            if let Err(error) = ai2d.add_timing(&timing) {
+                error!(target: "boot", "cannot register AI2D timing: {error}");
+                std::process::exit(1);
+            }
+        }
+        let advance_devices = |now_tick: u64| -> bool {
+            match timing.advance_ticks(now_tick, ns_per_tick) {
+                Ok(advance) => advance.events > 0,
+                Err(error) => {
+                    error!(target: "boot", "timing advance failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        };
+        let next_device_tick = || timing.next_event_ns().map(|ns| ns.div_ceil(ns_per_tick));
 
         // Media pipeline: CSI/VI and ISP register files plus the DeWarp/VSE
         // frame writer. The VSE injects deterministic frames into the VB
@@ -3930,9 +3931,9 @@ pub(crate) fn boot_riscv_linux(
                 Some(&poll_net)
             };
             let device_poll = || {
-                let _ = poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), clint.mtime());
+                advance_devices(clint.mtime());
             };
-            let device_next = || next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref());
+            let device_next = || next_device_tick();
             let stats = match mttcg::run_mttcg_boot(
                 &mut cpus,
                 clint.clone(),
@@ -4000,7 +4001,7 @@ pub(crate) fn boot_riscv_linux(
                 );
                 // Complete any modeled acceleration job whose deadline has
                 // arrived before the stop hook reads jobs().
-                if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), clint.mtime()) {
+                if advance_devices(clint.mtime()) {
                     for cpu in cpus.iter_mut() {
                         if !cpu.is_halted() {
                             let _ = cpu.wake_from_wfi();
@@ -4130,8 +4131,7 @@ pub(crate) fn boot_riscv_linux(
                 let mut tick_time = true;
                 if all_idle {
                     let mtime_before = clint.mtime();
-                    let mut idle_deadline =
-                        next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref());
+                    let mut idle_deadline = next_device_tick();
                     for machine in child_machines.iter().flatten() {
                         if !child_scope_runs(&child_scopes, machine.scope) {
                             continue;
@@ -4163,7 +4163,7 @@ pub(crate) fn boot_riscv_linux(
                         machine.tick(idle_delta);
                         machine.wake_idle_harts(idle_delta);
                     }
-                    if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), mtime_after) {
+                    if advance_devices(mtime_after) {
                         for cpu in cpus.iter_mut() {
                             if !cpu.is_halted() {
                                 let _ = cpu.wake_from_wfi();
@@ -4214,14 +4214,12 @@ pub(crate) fn boot_riscv_linux(
 
                 let mut step = batch;
                 if tick_time {
-                    if let Some(deadline) =
-                        next_device_deadline(kpu_unit.as_ref(), ai2d_unit.as_ref())
-                    {
+                    if let Some(deadline) = next_device_tick() {
                         let now = clint.mtime();
                         step = step.min(deadline.saturating_sub(now).max(1));
                     }
                     clint.tick(step);
-                    if poll_devices(kpu_unit.as_ref(), ai2d_unit.as_ref(), clint.mtime()) {
+                    if advance_devices(clint.mtime()) {
                         for cpu in cpus.iter_mut() {
                             if !cpu.is_halted() {
                                 let _ = cpu.wake_from_wfi();
@@ -4368,14 +4366,7 @@ pub(crate) fn boot_riscv_linux(
                     let linux_ready = all_output
                         .windows(K230_MEDIA_INIT_MARKER.len())
                         .any(|window| window == K230_MEDIA_INIT_MARKER);
-                    let devices_idle = kpu_unit
-                        .as_ref()
-                        .map(|kpu| kpu.next_event_tick().is_none())
-                        .unwrap_or(true)
-                        && ai2d_unit
-                            .as_ref()
-                            .map(|ai2d| ai2d.next_event_tick().is_none())
-                            .unwrap_or(true);
+                    let devices_idle = timing.next_event_ns().is_none();
                     if ai_done && linux_ready && devices_idle {
                         info!(
                             target: "boot",
@@ -5566,7 +5557,8 @@ fn build_platform(
     checker_mode: CheckerMode,
 ) -> Result<BuiltPlatform, String> {
     let (catalog, registry) = catalog_and_registry()?;
-    let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry);
+    let realizer = Realizer::with_catalog_and_registry(Arc::new(catalog), registry)
+        .with_clock(Clock::manual());
     let (document, dc1) = dc1_adapter::fold(document)?;
     let mut platform = match &document {
         ManifestDocument::Author(manifest) => realizer.realize_with_dir(manifest, manifest_dir),
