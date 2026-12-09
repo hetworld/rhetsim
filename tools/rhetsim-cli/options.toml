@@ -581,6 +581,10 @@ help = "Machine-readable output for --list-units (component descriptors)"
 name = "--schema"
 help = "Include config JSON schemas in --list-units --json output"
 
+[[option]]
+name = "--print-models"
+help = "Print component model families (fidelity, guarantees, metrics) and exit"
+
 # --- Static help sections (kept verbatim from the previous usage text) ----
 
 [[static_section]]

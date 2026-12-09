@@ -1055,4 +1055,51 @@ fn list_units_json_reports_descriptors_and_schema() {
     assert!(descriptors.iter().any(|descriptor| {
         descriptor["kind"] == "rhetsim-intc-clint" && descriptor["source"] == "legacy"
     }));
+    let kpu = descriptors
+        .iter()
+        .find(|descriptor| descriptor["kind"] == "rhetsim-accel-kpu")
+        .expect("KPU descriptor");
+    let models = kpu["models"].as_array().expect("KPU models");
+    assert_eq!(models.len(), 4);
+    let loose = models
+        .iter()
+        .find(|model| model["fidelity"] == "loose")
+        .expect("loose KPU model");
+    assert_eq!(loose["guarantees"]["deferred_completion"], true);
+    assert!(loose["metrics"]
+        .as_array()
+        .expect("KPU metrics")
+        .iter()
+        .any(|metric| metric["name"] == "kpu_steps" && metric["invariant"] == true));
+}
+
+#[test]
+fn print_models_reports_families_guarantees_and_metrics() {
+    let output = run(&["--print-models", "--json"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let families: serde_json::Value = serde_json::from_str(&text).expect("json families");
+    let families = families.as_array().expect("family array");
+    let ai2d = families
+        .iter()
+        .find(|family| family["kind"] == "rhetsim-accel-ai2d")
+        .expect("AI2D family");
+    let models = ai2d["models"].as_array().expect("AI2D models");
+    assert_eq!(models.len(), 4);
+    let functional = models
+        .iter()
+        .find(|model| model["fidelity"] == "functional")
+        .expect("functional AI2D model");
+    assert_eq!(functional["guarantees"]["latency_modeled"], false);
+    let accurate = models
+        .iter()
+        .find(|model| model["fidelity"] == "approximate")
+        .expect("accurate AI2D model");
+    assert_eq!(accurate["guarantees"]["deferred_completion"], true);
+    assert!(accurate["metrics"]
+        .as_array()
+        .expect("AI2D metrics")
+        .iter()
+        .any(|metric| metric["name"] == "output_pixels" && metric["invariant"] == true));
 }

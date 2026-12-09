@@ -210,22 +210,33 @@ fn main() {
         }
         let mut kinds = std::collections::BTreeMap::new();
         for kind in catalog.known_kinds() {
-            let levels = catalog
+            let detail = catalog
                 .get(kind)
                 .map(|class| {
-                    class
+                    let levels = class
                         .fidelities
                         .iter()
                         .map(|level| level.name())
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(",");
+                    let models = class
+                        .models
+                        .iter()
+                        .map(|model| format!("{}@{}", model.name, model.fidelity.name()))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if models.is_empty() {
+                        format!("[{levels}]")
+                    } else {
+                        format!("[{levels}]  models=[{models}]")
+                    }
                 })
                 .unwrap_or_default();
-            kinds.insert(kind.to_string(), levels);
+            kinds.insert(kind.to_string(), detail);
         }
         for kind in registry.known_kinds() {
             kinds.entry(kind.to_string()).or_insert_with(|| {
-                registry
+                let levels = registry
                     .describe(kind)
                     .map(|desc| {
                         desc.fidelity
@@ -234,12 +245,71 @@ fn main() {
                             .collect::<Vec<_>>()
                             .join(",")
                     })
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                format!("[{levels}]")
             });
         }
         println!("Available unit kinds:");
-        for (kind, levels) in kinds {
-            println!("  {kind}  [{levels}]");
+        for (kind, detail) in kinds {
+            println!("  {kind}  {detail}");
+        }
+        return;
+    }
+
+    if parsed.flag("--print-models") {
+        let (catalog, _registry) = match catalog_and_registry() {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("rhetsim-cli: {error}");
+                std::process::exit(1);
+            }
+        };
+        if parsed.flag("--json") {
+            let families: Vec<_> = catalog
+                .known_kinds()
+                .into_iter()
+                .filter_map(|kind| catalog.get(kind))
+                .map(|class| {
+                    serde_json::json!({
+                        "kind": &class.kind,
+                        "category": &class.category,
+                        "fidelities": &class.fidelities,
+                        "models": &class.models,
+                    })
+                })
+                .collect();
+            match serde_json::to_string_pretty(&families) {
+                Ok(json) => println!("{json}"),
+                Err(error) => {
+                    eprintln!("rhetsim-cli: serialize models: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        for kind in catalog.known_kinds() {
+            let Some(class) = catalog.get(kind) else {
+                continue;
+            };
+            if class.models.is_empty() {
+                continue;
+            }
+            println!("{kind}:");
+            for model in &class.models {
+                let metrics = model
+                    .metrics
+                    .iter()
+                    .map(|metric| metric.name)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "  {}@{}  guarantees={}  metrics={}",
+                    model.name,
+                    model.fidelity.name(),
+                    model_guarantees_text(&model.guarantees),
+                    metrics
+                );
+            }
         }
         return;
     }
@@ -5831,6 +5901,26 @@ pub(crate) fn cfg_u64(config: &serde_json::Value, key: &str, default: u64) -> u6
 
 fn cfg_bool(config: &serde_json::Value, key: &str, default: bool) -> bool {
     config.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn model_guarantees_text(guarantees: &rhetsim_component::class::ModelGuarantees) -> String {
+    let mut flags = Vec::new();
+    if guarantees.io_contract {
+        flags.push("io");
+    }
+    if guarantees.preserves_invariant_metrics {
+        flags.push("invariant");
+    }
+    if guarantees.latency_modeled {
+        flags.push("latency");
+    }
+    if guarantees.deferred_completion {
+        flags.push("deferred");
+    }
+    if guarantees.deterministic {
+        flags.push("deterministic");
+    }
+    flags.join(",")
 }
 
 #[allow(dead_code)]
