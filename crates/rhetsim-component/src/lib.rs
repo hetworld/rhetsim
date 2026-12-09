@@ -11,12 +11,17 @@ extern crate self as rhetsim_component;
 pub mod boundary;
 pub mod catalog;
 pub mod class;
+pub mod clock;
 pub mod config;
 pub mod context;
+pub mod dma;
 pub mod execution;
+pub mod irq;
 pub mod power;
 pub mod registry;
+pub mod regs;
 pub mod scope;
+pub mod trace;
 
 pub use rhetsim_core;
 
@@ -33,12 +38,17 @@ pub use class::{
     ComponentDescriptor, ComponentError, ComponentFactory, ComponentRole, ComponentSource,
     MemoryFactory, ModelDesc, UnitFactory,
 };
+pub use clock::Clock;
 pub use config::ComponentConfig;
 pub use context::ComponentBuildCtx;
+pub use dma::DmaClient;
 pub use execution::{ExecutionBinding, ExecutionScopeKind, ResolvedExecution};
+pub use irq::IrqOutput;
 pub use power::{DomainPowerState, PowerAction, PowerGrant, PowerManager, PowerTransition};
 pub use registry::{DomainPath, ScopedUnitRegistry};
+pub use regs::{Access, RegSpec, RegisterArray, RegisterBank, RegisterMap, WriteOutcome};
 pub use scope::{ExecutionScope, ExecutionScopeState, ScopeId, ScopeOrigin};
+pub use trace::{Trace, TraceEvent, TraceSink};
 
 /// Derive macro for typed component configuration and its JSON schema.
 pub use rhetsim_component_macros::ComponentConfig;
@@ -49,16 +59,23 @@ pub mod prelude {
     pub use crate::class::{
         BuiltMemory, ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
     };
+    pub use crate::clock::Clock;
     pub use crate::config::ComponentConfig;
     pub use crate::context::ComponentBuildCtx;
+    pub use crate::dma::DmaClient;
+    pub use crate::irq::IrqOutput;
     pub use crate::registry::DomainPath;
+    pub use crate::regs::{
+        Access, RegSpec, RegisterArray, RegisterBank, RegisterMap, WriteOutcome,
+    };
+    pub use crate::trace::{Trace, TraceEvent, TraceSink};
     pub use rhetsim_core::backend::timing::FidelityLevel;
     pub use rhetsim_core::diag::TraceCategory;
     pub use rhetsim_core::error::{OmniError, OmniResult};
     pub use rhetsim_core::host::ConsoleIo;
     pub use rhetsim_core::irq::{IrqSink, IrqSourceDesc};
     pub use rhetsim_core::mem::{MemAccessSize, MemTarget};
-    pub use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
+    pub use rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 }
 
 #[doc(hidden)]

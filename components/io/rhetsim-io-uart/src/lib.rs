@@ -3,28 +3,45 @@
 use rhetsim_component::class::{
     ComponentCategory, ComponentClass, ComponentError, ComponentRole, ModelDesc,
 };
+use rhetsim_component::regs::{RegisterBank, RegisterMap};
 use rhetsim_component::rhetsim_core::backend::timing::FidelityLevel;
-use rhetsim_component::rhetsim_core::diag::trace as trace_cat;
 use rhetsim_component::rhetsim_core::error::OmniResult;
 use rhetsim_component::rhetsim_core::host::ConsoleIo;
 use rhetsim_component::rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_component::rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use rhetsim_component::rhetsim_core::wake::WakeHook;
+use rhetsim_component::{IrqOutput, Trace};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const THR: u64 = 0x00;
-const RBR: u64 = 0x00;
-const IER: u64 = 0x01;
-const IIR: u64 = 0x02;
-const LCR: u64 = 0x03;
-const MCR: u64 = 0x04;
-const LSR: u64 = 0x05;
-const MSR: u64 = 0x06;
-const SCR: u64 = 0x07;
+rhetsim_component::regs! {
+    /// 16550 register map at logical offsets (the guest stride is 1 << reg_shift).
+    mod uart_regs {
+        RBR = 0x00, u8, ro, 0x00, special;
+        THR = 0x00, u8, wo, 0x00, special;
+        IER = 0x01, u8, rw, 0x00;
+        IIR = 0x02, u8, ro, 0x01, special;
+        LCR = 0x03, u8, rw, 0x00;
+        MCR = 0x04, u8, rw, 0x00;
+        LSR = 0x05, u8, ro, 0x60, special;
+        MSR = 0x06, u8, ro, 0x00, special;
+        SCR = 0x07, u8, rw, 0x00;
+        DLL = 0x00, u8, rw, 0x00;
+        DLM = 0x01, u8, rw, 0x00;
+    }
+}
+use uart_regs::{IER, IIR, LCR, LSR, MCR, MSR, RBR, SCR, THR};
+
+// Register indices; they follow the declaration order of `uart_regs::REGS`.
+const IER_INDEX: usize = 2;
+const LCR_INDEX: usize = 4;
+const MCR_INDEX: usize = 5;
+const SCR_INDEX: usize = 8;
+const DLL_INDEX: usize = 9;
+const DLM_INDEX: usize = 10;
 
 const LSR_DR: u8 = 1 << 0;
 const LSR_THRE: u8 = 1 << 5;
@@ -68,18 +85,13 @@ pub struct Uart {
     id: UnitId,
     output: Mutex<Vec<u8>>,
     input: Mutex<VecDeque<u8>>,
-    irq_line: Mutex<Option<IrqLine>>,
+    bank: Mutex<RegisterBank>,
+    irq: IrqOutput,
+    trace: Mutex<Trace>,
     irq_update: Mutex<()>,
     wake_hook: Mutex<Option<WakeHook>>,
-    irq_state: AtomicBool,
     console: AtomicBool,
     lsr: AtomicU8,
-    ier: AtomicU8,
-    lcr: AtomicU8,
-    mcr: AtomicU8,
-    scr: AtomicU8,
-    dll: AtomicU8,
-    dlm: AtomicU8,
     /// Register stride shift: 0 for byte-spaced 16550, 2 for the
     /// DesignWare APB UART's 32-bit-spaced register file (reg-shift=2).
     shift: u32,
@@ -96,18 +108,13 @@ impl Uart {
             id: UnitId::new(id),
             output: Mutex::new(Vec::new()),
             input: Mutex::new(VecDeque::new()),
-            irq_line: Mutex::new(None),
+            bank: Mutex::new(RegisterBank::new(uart_regs::REGS)),
+            irq: IrqOutput::default(),
+            trace: Mutex::new(Trace::new("rhetsim-io-uart")),
             irq_update: Mutex::new(()),
             wake_hook: Mutex::new(None),
-            irq_state: AtomicBool::new(false),
             console: AtomicBool::new(false),
             lsr: AtomicU8::new(LSR_RESET),
-            ier: AtomicU8::new(0),
-            lcr: AtomicU8::new(0),
-            mcr: AtomicU8::new(0),
-            scr: AtomicU8::new(0),
-            dll: AtomicU8::new(0),
-            dlm: AtomicU8::new(0),
             shift,
         }
     }
@@ -120,6 +127,34 @@ impl Uart {
         }
         let stride = 1u64 << self.shift;
         offset.is_multiple_of(stride).then(|| offset / stride)
+    }
+
+    fn bank_read(&self, index: usize) -> u8 {
+        self.bank
+            .lock()
+            .expect("uart bank lock")
+            .read(index, MemAccessSize::U8)
+            .unwrap_or(0) as u8
+    }
+
+    fn bank_write(&self, index: usize, value: u8) {
+        let _ = self.bank.lock().expect("uart bank lock").write(
+            index,
+            MemAccessSize::U8,
+            u64::from(value),
+        );
+    }
+
+    /// Install the Component API trace handle.
+    pub fn set_trace(&self, trace: Trace) {
+        *self.trace.lock().expect("uart trace lock") = trace;
+    }
+
+    fn trace_event(&self, category: &str, message: impl Into<String>) {
+        let trace = self.trace.lock().expect("uart trace lock");
+        if trace.enabled() {
+            trace.event(category, message.into());
+        }
     }
 
     /// Install (or clear) the MTTCG wake hint. Unset in the default runtime.
@@ -149,7 +184,10 @@ impl Uart {
             fifo.extend(data);
             fifo.len()
         };
-        tracing::trace!(target: trace_cat::UART, bytes = data.len(), queued, "rx push");
+        self.trace_event(
+            "mmio",
+            format!("rx push bytes={} queued={queued}", data.len()),
+        );
         self.update_irq();
     }
 
@@ -163,12 +201,12 @@ impl Uart {
 
     /// Connect the UART interrupt output to an interrupt controller.
     pub fn set_irq_line(&self, line: IrqLine) {
-        *self.irq_line.lock().expect("uart irq lock") = Some(line);
+        self.irq.attach(line);
         self.update_irq();
     }
 
     fn irq_asserted(&self) -> bool {
-        let ier = self.ier.load(Ordering::Relaxed);
+        let ier = self.bank_read(IER_INDEX);
         let lsr = self.lsr.load(Ordering::Relaxed);
 
         if ier & IER_RLSI != 0 && lsr & LSR_ERR_MASK != 0 {
@@ -185,7 +223,7 @@ impl Uart {
     }
 
     fn iir_value(&self) -> u8 {
-        let ier = self.ier.load(Ordering::Relaxed);
+        let ier = self.bank_read(IER_INDEX);
         let lsr = self.lsr.load(Ordering::Relaxed);
 
         if ier & IER_RLSI != 0 && lsr & LSR_ERR_MASK != 0 {
@@ -206,13 +244,9 @@ impl Uart {
         let changed = {
             let _guard = self.irq_update.lock().unwrap_or_else(|e| e.into_inner());
             let asserted = self.irq_asserted();
-            let changed = self.irq_state.swap(asserted, Ordering::Relaxed) != asserted;
+            let changed = self.irq.set(asserted).unwrap_or(false);
             if changed {
-                tracing::trace!(target: trace_cat::UART, asserted, "irq");
-            }
-            let line = self.irq_line.lock().expect("uart irq lock").clone();
-            if let Some(line) = line {
-                let _ = if asserted { line.raise() } else { line.lower() };
+                self.trace_event("irq", format!("asserted={asserted}"));
             }
             changed
         };
@@ -265,13 +299,8 @@ impl Uart {
     pub fn reset_state(&self) {
         self.output.lock().expect("uart output lock").clear();
         self.input.lock().expect("uart input lock").clear();
+        self.bank.lock().expect("uart bank lock").reset();
         self.lsr.store(LSR_RESET, Ordering::Relaxed);
-        self.ier.store(0, Ordering::Relaxed);
-        self.lcr.store(0, Ordering::Relaxed);
-        self.mcr.store(0, Ordering::Relaxed);
-        self.scr.store(0, Ordering::Relaxed);
-        self.dll.store(0, Ordering::Relaxed);
-        self.dlm.store(0, Ordering::Relaxed);
         self.update_irq();
     }
 }
@@ -320,6 +349,11 @@ impl UartUnit {
             uart: Arc::clone(&uart),
         });
         Self { uart, console }
+    }
+
+    /// Install the Component API trace handle.
+    pub fn set_trace(&self, trace: Trace) {
+        self.uart.set_trace(trace);
     }
 }
 
@@ -376,9 +410,9 @@ impl MemTarget for Uart {
         let Some(reg) = self.reg_index(offset) else {
             return Ok(0);
         };
-        let dlab = self.lcr.load(Ordering::Relaxed) & LCR_DLAB != 0;
+        let dlab = self.bank_read(LCR_INDEX) & LCR_DLAB != 0;
         match reg {
-            RBR if dlab => Ok(self.dll.load(Ordering::Relaxed) as u64),
+            RBR if dlab => Ok(u64::from(self.bank_read(DLL_INDEX))),
             RBR => {
                 let (byte, had_input) = {
                     let mut fifo = self.input.lock().expect("uart input lock");
@@ -388,16 +422,16 @@ impl MemTarget for Uart {
                     }
                 };
                 if had_input {
-                    tracing::trace!(target: trace_cat::UART, byte = format_args!("0x{:02X}", byte), "rx read");
+                    self.trace_event("mmio", format!("rx read byte=0x{byte:02X}"));
                 }
                 self.update_irq();
-                Ok(byte as u64)
+                Ok(u64::from(byte))
             }
-            IER if dlab => Ok(self.dlm.load(Ordering::Relaxed) as u64),
-            IER => Ok(self.ier.load(Ordering::Relaxed) as u64),
+            IER if dlab => Ok(u64::from(self.bank_read(DLM_INDEX))),
+            IER => Ok(u64::from(self.bank_read(IER_INDEX))),
             IIR => Ok(self.iir_value() as u64),
-            LCR => Ok(self.lcr.load(Ordering::Relaxed) as u64),
-            MCR => Ok(self.mcr.load(Ordering::Relaxed) as u64),
+            LCR => Ok(u64::from(self.bank_read(LCR_INDEX))),
+            MCR => Ok(u64::from(self.bank_read(MCR_INDEX))),
             LSR => {
                 let base = self.lsr.load(Ordering::Relaxed);
                 let dr = if self.has_input() { LSR_DR } else { 0 };
@@ -410,7 +444,7 @@ impl MemTarget for Uart {
                 // loopback test writes MCR_LOOP|0x0A and expects
                 // MSR & 0xF0 == 0x90; without this every DW port is
                 // misdetected as PORT_UNKNOWN and never becomes a console.
-                let mcr = self.mcr.load(Ordering::Relaxed);
+                let mcr = self.bank_read(MCR_INDEX);
                 if mcr & MCR_LOOP == 0 {
                     Ok(0)
                 } else {
@@ -430,7 +464,7 @@ impl MemTarget for Uart {
                     Ok(msr as u64)
                 }
             }
-            SCR => Ok(self.scr.load(Ordering::Relaxed) as u64),
+            SCR => Ok(u64::from(self.bank_read(SCR_INDEX))),
             _ => Ok(0),
         }
     }
@@ -440,10 +474,10 @@ impl MemTarget for Uart {
             return Ok(());
         };
         let v = val as u8;
-        let dlab = self.lcr.load(Ordering::Relaxed) & LCR_DLAB != 0;
+        let dlab = self.bank_read(LCR_INDEX) & LCR_DLAB != 0;
         match reg {
             THR if dlab => {
-                self.dll.store(v, Ordering::Relaxed);
+                self.bank_write(DLL_INDEX, v);
             }
             THR => {
                 if self.console.load(Ordering::Relaxed) {
@@ -454,22 +488,22 @@ impl MemTarget for Uart {
                 }
             }
             IER if dlab => {
-                self.dlm.store(v, Ordering::Relaxed);
+                self.bank_write(DLM_INDEX, v);
             }
             IER => {
-                self.ier.store(v, Ordering::Relaxed);
-                tracing::trace!(target: trace_cat::UART, ier = format_args!("0x{:02X}", v), "write ier");
+                self.bank_write(IER_INDEX, v);
+                self.trace_event("mmio", format!("write ier=0x{v:02X}"));
                 self.update_irq();
             }
             IIR => {} // FCR write, ignore
             LCR => {
-                self.lcr.store(v, Ordering::Relaxed);
+                self.bank_write(LCR_INDEX, v);
             }
             MCR => {
-                self.mcr.store(v, Ordering::Relaxed);
+                self.bank_write(MCR_INDEX, v);
             }
             SCR => {
-                self.scr.store(v, Ordering::Relaxed);
+                self.bank_write(SCR_INDEX, v);
             }
             _ => {}
         }
@@ -634,6 +668,13 @@ fn validate_uart_config(config: &UartConfig) -> Result<(), String> {
 }
 
 /// Component class metadata and factory for the UART.
+fn uart_register_map() -> RegisterMap {
+    RegisterMap {
+        registers: uart_regs::REGS.to_vec(),
+        arrays: Vec::new(),
+    }
+}
+
 pub fn uart_class() -> Result<ComponentClass, ComponentError> {
     ComponentClass::builder("rhetsim-io-uart", ComponentCategory::Io)
         .version(env!("CARGO_PKG_VERSION"))
@@ -642,9 +683,12 @@ pub fn uart_class() -> Result<ComponentClass, ComponentError> {
         .fidelities(&[FidelityLevel::Functional])
         .models(&[ModelDesc::new("16550", FidelityLevel::Functional)])
         .config::<UartConfig>()
+        .registers(uart_register_map())
         .unit_factory(|ctx| {
             let config = ctx.config::<UartConfig>()?;
-            Ok(Box::new(UartUnit::new(ctx.id.as_str(), config.reg_shift)))
+            let unit = UartUnit::new(ctx.id.as_str(), config.reg_shift);
+            unit.set_trace(ctx.trace("rhetsim-io-uart"));
+            Ok(Box::new(unit))
         })
         .build()
 }
@@ -656,6 +700,16 @@ mod class_tests {
     use super::*;
     use rhetsim_component::class::ComponentFactory;
     use rhetsim_component::{ComponentBuildCtx, DomainPath};
+
+    #[test]
+    fn register_indices_match_the_table() {
+        assert_eq!(uart_regs::REGS[IER_INDEX].name, "IER");
+        assert_eq!(uart_regs::REGS[LCR_INDEX].name, "LCR");
+        assert_eq!(uart_regs::REGS[MCR_INDEX].name, "MCR");
+        assert_eq!(uart_regs::REGS[SCR_INDEX].name, "SCR");
+        assert_eq!(uart_regs::REGS[DLL_INDEX].name, "DLL");
+        assert_eq!(uart_regs::REGS[DLM_INDEX].name, "DLM");
+    }
 
     #[test]
     fn uart_class_metadata_and_typed_config() {
@@ -690,6 +744,8 @@ mod class_tests {
                 fidelity: FidelityLevel::Functional,
                 manifest_dir: std::path::Path::new("."),
                 mem_bus: None,
+                clock: None,
+                trace_sink: None,
             };
             let unit = factory(&ctx).expect("UART unit");
             let console = unit.console_io().expect("UART console");

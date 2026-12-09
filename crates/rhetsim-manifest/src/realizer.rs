@@ -16,9 +16,10 @@ use crate::scope_plan::{plan_scopes, ScopePlan};
 use crate::validator::Validator;
 use rhetsim_component::class::{ComponentClass, ComponentFactory};
 use rhetsim_component::{
-    Boundary, BoundaryCapabilities, BoundarySideId, Component, ComponentBuildCtx, ComponentCatalog,
-    DomainPath, DomainPowerState, ExecutionBinding, ExecutionScope, PowerAction, PowerGrant,
-    PowerManager, ResolvedExecution, ScopeId, ScopeOrigin, ScopedUnitRegistry,
+    Boundary, BoundaryCapabilities, BoundarySideId, Clock, Component, ComponentBuildCtx,
+    ComponentCatalog, DomainPath, DomainPowerState, ExecutionBinding, ExecutionScope, PowerAction,
+    PowerGrant, PowerManager, ResolvedExecution, ScopeId, ScopeOrigin, ScopedUnitRegistry,
+    TraceSink,
 };
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::bus::{
@@ -773,6 +774,10 @@ pub struct Realizer {
     registry: Arc<ComponentRegistry>,
     /// Authoritative unit/memory class catalog.
     catalog: Arc<ComponentCatalog>,
+    /// Deterministic clock injected into component build contexts.
+    clock: Option<Clock>,
+    /// Optional trace sink injected into component build contexts.
+    trace_sink: Option<Arc<dyn TraceSink>>,
 }
 
 impl Realizer {
@@ -782,6 +787,8 @@ impl Realizer {
         Self {
             registry,
             catalog: Arc::new(catalog),
+            clock: None,
+            trace_sink: None,
         }
     }
 
@@ -791,7 +798,21 @@ impl Realizer {
         Self {
             registry: Arc::new(ComponentRegistry::new()),
             catalog,
+            clock: None,
+            trace_sink: None,
         }
+    }
+
+    /// Inject a deterministic clock into every component build context.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Inject a trace sink into every component build context.
+    pub fn with_trace_sink(mut self, sink: Arc<dyn TraceSink>) -> Self {
+        self.trace_sink = Some(sink);
+        self
     }
 
     /// Build a realizer from a catalog plus a legacy registry sidecar for
@@ -800,7 +821,12 @@ impl Realizer {
         catalog: Arc<ComponentCatalog>,
         registry: Arc<ComponentRegistry>,
     ) -> Self {
-        Self { registry, catalog }
+        Self {
+            registry,
+            catalog,
+            clock: None,
+            trace_sink: None,
+        }
     }
 
     fn class(&self, kind: &str) -> Option<&ComponentClass> {
@@ -976,6 +1002,8 @@ impl Realizer {
                 fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus: None,
+                clock: self.clock.clone(),
+                trace_sink: self.trace_sink.clone(),
             };
             let built = factory(&ctx)?;
             if let Some(host) = built.host.clone() {
@@ -1015,6 +1043,8 @@ impl Realizer {
                 fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus: None,
+                clock: self.clock.clone(),
+                trace_sink: self.trace_sink.clone(),
             };
             let unit = factory(&ctx)?;
             unit_reg.register(unit);
@@ -1205,6 +1235,8 @@ impl Realizer {
                 fidelity: fidelity.get(id.as_str()).copied().unwrap_or_default(),
                 manifest_dir,
                 mem_bus,
+                clock: self.clock.clone(),
+                trace_sink: self.trace_sink.clone(),
             };
             let unit = factory(&ctx)?;
             unit_reg.register(unit);

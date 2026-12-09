@@ -722,6 +722,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -740,6 +741,7 @@ version = "0.1.0"
 dependencies = [
  "rhetsim-accel-npu",
  "rhetsim-component",
+ "rhetsim-intc-plic",
  "rhetsim-io-uart",
  "rhetsim-mem-dram",
 ]
@@ -851,8 +853,9 @@ dependencies = [
 name = "rhetsim-intc-plic"
 version = "0.1.0"
 dependencies = [
- "rhetsim-core",
- "tracing",
+ "rhetsim-component",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

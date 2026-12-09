@@ -4,6 +4,7 @@ use crate::config::{validate_config_impl, ComponentConfig};
 use crate::context::ComponentBuildCtx;
 use crate::execution::{ExecutionBinding, ResolvedExecution};
 use crate::registry::DomainPath;
+use crate::regs::RegisterMap;
 use rhetsim_core::backend::timing::FidelityLevel;
 use rhetsim_core::error::OmniResult;
 use rhetsim_core::host::HostMemory;
@@ -144,6 +145,8 @@ pub struct ComponentDescriptor {
     pub config_type: &'static str,
     /// Optional draft-07 JSON schema for the configuration.
     pub schema: Option<serde_json::Value>,
+    /// Optional MMIO register map.
+    pub registers: Option<RegisterMap>,
 }
 
 /// A memory component's build result.
@@ -196,6 +199,8 @@ pub struct ComponentClass {
     pub validate_config: fn(&serde_json::Value) -> Result<(), String>,
     /// Optional draft-07 JSON schema for the configuration.
     pub schema_json: Option<serde_json::Value>,
+    /// Optional MMIO register map.
+    pub registers: Option<RegisterMap>,
     /// Component factory.
     pub factory: ComponentFactory,
 }
@@ -217,6 +222,7 @@ impl ComponentClass {
             config_type: "",
             validate_config: |_| Ok(()),
             schema_raw: None,
+            registers: None,
             factory: None,
         }
     }
@@ -243,6 +249,7 @@ impl ComponentClass {
             source: self.source,
             config_type: self.config_type,
             schema: self.schema_json.clone(),
+            registers: self.registers.clone(),
         }
     }
 }
@@ -277,6 +284,7 @@ pub struct ComponentClassBuilder {
     config_type: &'static str,
     validate_config: fn(&serde_json::Value) -> Result<(), String>,
     schema_raw: Option<String>,
+    registers: Option<RegisterMap>,
     factory: Option<ComponentFactory>,
 }
 
@@ -330,6 +338,11 @@ impl ComponentClassBuilder {
 
     pub fn schema(mut self, schema: impl Into<String>) -> Self {
         self.schema_raw = Some(schema.into());
+        self
+    }
+
+    pub fn registers(mut self, registers: RegisterMap) -> Self {
+        self.registers = Some(registers);
         self
     }
 
@@ -399,6 +412,7 @@ impl ComponentClassBuilder {
             config_type: self.config_type,
             validate_config: self.validate_config,
             schema_json,
+            registers: self.registers,
             factory,
         })
     }

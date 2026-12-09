@@ -1680,6 +1680,8 @@ fn build_boot_uart(
         fidelity: FidelityLevel::Functional,
         manifest_dir,
         mem_bus: None,
+        clock: None,
+        trace_sink: None,
     };
     let unit = factory(&ctx).map_err(|error| error.to_string())?;
     let console = unit
@@ -1730,6 +1732,8 @@ fn build_boot_npu(
         fidelity,
         manifest_dir,
         mem_bus: None,
+        clock: None,
+        trace_sink: None,
     };
     let unit = factory(&ctx).map_err(|error| error.to_string())?;
     let unit = Arc::new(Mutex::new(unit));
@@ -1770,6 +1774,8 @@ fn build_boot_dram(
         fidelity: FidelityLevel::Functional,
         manifest_dir,
         mem_bus: None,
+        clock: None,
+        trace_sink: None,
     };
     let built = factory(&ctx).map_err(|error| error.to_string())?;
     let host = built

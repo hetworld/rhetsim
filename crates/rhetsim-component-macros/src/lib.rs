@@ -171,6 +171,9 @@ fn parse_serde(
             container_attrs.rename_all = Some(value.value());
             Ok(())
         } else if meta.path.is_ident("default") {
+            if meta.input.peek(syn::Token![=]) {
+                let _: Expr = meta.value()?.parse()?;
+            }
             if container {
                 container_attrs.default = true;
             } else {
@@ -188,7 +191,11 @@ fn parse_serde(
                 "ComponentConfig does not support serde(flatten); declare the fields inline",
             ))
         } else {
-            // Other serde attributes do not change the schema shape.
+            // Other serde attributes do not change the schema shape, but a
+            // value must still be consumed for syn's attribute parser.
+            if meta.input.peek(syn::Token![=]) {
+                let _: Expr = meta.value()?.parse()?;
+            }
             Ok(())
         }
     })
