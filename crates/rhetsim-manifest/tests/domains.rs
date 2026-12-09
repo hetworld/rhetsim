@@ -6,6 +6,9 @@ use rhetsim_component::{
 };
 use rhetsim_core::backend::execution::BackendKind;
 use rhetsim_core::backend::timing::TimingKind;
+use rhetsim_core::checker::{Checker, CheckerMode, MemChecker};
+use rhetsim_core::error::OmniResult;
+use rhetsim_core::mem::{MemAccessSize, MemTarget};
 use rhetsim_core::unit::{Unit, UnitCaps, UnitId};
 use rhetsim_manifest::{
     load_document_from_str, DomainDesc, ExpandedManifest, ExpandedUnit, ManifestDocument, Realizer,
@@ -48,6 +51,70 @@ fn dummy_class(
         })
         .build()
         .expect("dummy class")
+}
+
+/// Odd-sized RAM target used to exercise checker bounds through a domain bus.
+struct TestRam {
+    size: u64,
+}
+
+impl MemTarget for TestRam {
+    fn target_id(&self) -> u32 {
+        7
+    }
+
+    fn base(&self) -> u64 {
+        0x1000
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, _offset: u64, _size: MemAccessSize) -> OmniResult<u64> {
+        Ok(0)
+    }
+
+    fn write(&self, _offset: u64, _size: MemAccessSize, _value: u64) -> OmniResult<()> {
+        Ok(())
+    }
+}
+
+struct RamUnit {
+    id: UnitId,
+    ram: TestRam,
+}
+
+impl Unit for RamUnit {
+    fn id(&self) -> &UnitId {
+        &self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "test-ram"
+    }
+
+    fn caps(&self) -> UnitCaps {
+        UnitCaps::ADDRESSABLE
+    }
+
+    fn as_mem_target(&self) -> Option<&dyn MemTarget> {
+        Some(&self.ram)
+    }
+}
+
+fn ram_class() -> ComponentClass {
+    ComponentClass::builder("test-ram", ComponentCategory::Misc)
+        .caps(UnitCaps::ADDRESSABLE)
+        .default_execution(ExecutionBinding::Inherit)
+        .unit_factory(|ctx| {
+            Ok(Box::new(RamUnit {
+                id: ctx.id.clone(),
+                ram: TestRam { size: 0x102 },
+            }))
+        })
+        .build()
+        .expect("ram class")
 }
 
 fn expanded_unit(id: &str, kind: &str, execution: Option<ExecutionBinding>) -> ExpandedUnit {
@@ -143,6 +210,99 @@ fn two_domains_with_same_local_id_are_independent() {
     assert_eq!(platform.domains[1].components[0].id, first);
     assert_eq!(platform.domains[2].components[0].id, second);
     assert_eq!(platform.domains[1].components[0].domain.as_str(), "dpu0");
+}
+
+#[test]
+fn scoped_registries_reject_other_domains_units() {
+    let mut catalog = ComponentCatalog::new();
+    catalog
+        .insert(rhetsim_io_uart::uart_class().expect("UART class"))
+        .expect("insert UART");
+    let realizer = Realizer::with_catalog(Arc::new(catalog));
+    let manifest = expanded(vec![
+        root(
+            vec![expanded_unit("root_uart", "rhetsim-io-uart", None)],
+            ExecutionBinding::Inherit,
+        ),
+        domain(
+            "dpu0",
+            Some("root"),
+            ExecutionBinding::Inherit,
+            vec![expanded_unit("uart0", "rhetsim-io-uart", None)],
+        ),
+        domain(
+            "dpu1",
+            Some("root"),
+            ExecutionBinding::Inherit,
+            vec![expanded_unit("uart0", "rhetsim-io-uart", None)],
+        ),
+    ]);
+    let platform = realizer
+        .realize_expanded(&manifest, Path::new(""))
+        .expect("realize domains");
+
+    let root_units = &platform.domains[0].units;
+    let dpu0 = &platform.domains[1].units;
+    assert!(root_units.get(&UnitId::new("root_uart")).is_some());
+    assert!(dpu0.get(&UnitId::new("dpu0.uart0")).is_some());
+    // A domain registry only resolves its own units; there is no direct
+    // cross-domain handle.
+    assert!(dpu0.get(&UnitId::new("dpu1.uart0")).is_none());
+    assert!(dpu0.get(&UnitId::new("root_uart")).is_none());
+    assert!(root_units.get(&UnitId::new("dpu0.uart0")).is_none());
+}
+
+#[test]
+fn checker_rejects_out_of_bounds_access_through_a_domain_bus() {
+    let text = r#"
+schema_version = 2
+name = "checker-isolation"
+
+[[domains]]
+id = "root"
+
+[[domains.units]]
+id = "ram0"
+kind = "test-ram"
+
+[[domains.buses]]
+kind = "mem"
+id = "sys-bus"
+initiators = []
+
+[[domains.buses.targets]]
+unit = "ram0"
+base = 0x1000
+size = 0x102
+"#;
+    let loaded = load_document_from_str(text).expect("load checker manifest");
+    let ManifestDocument::Expanded(expanded) = loaded.document else {
+        panic!("expected expanded manifest");
+    };
+    let mut catalog = ComponentCatalog::new();
+    catalog.insert(ram_class()).expect("insert test-ram");
+    let platform = Realizer::with_catalog(Arc::new(catalog))
+        .realize_expanded(&expanded, Path::new(""))
+        .expect("realize checker platform");
+    let bus = platform.domains[0]
+        .buses
+        .mem_buses
+        .get("sys-bus")
+        .expect("sys-bus");
+    let checker = Arc::new(MemChecker::new(CheckerMode::Fail));
+    bus.set_checker(checker.clone());
+
+    // 0x1000..0x1102 is mapped; a 4-byte read at 0x1100 ends past the
+    // target's declared size.
+    bus.read(0x10fc, MemAccessSize::U32, 0)
+        .expect("in-bounds read");
+    let error = bus
+        .read(0x1100, MemAccessSize::U32, 0)
+        .expect_err("out-of-bounds read");
+    assert!(error.to_string().contains("out_of_bounds"), "{error}");
+    let violations = checker.violations();
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0].rule, "out_of_bounds");
 }
 
 #[test]

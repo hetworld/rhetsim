@@ -1128,6 +1128,38 @@ mod tests {
     }
 
     #[test]
+    fn reset_lowers_pending_irqs_on_both_sides() {
+        let (mut boundary, views, root_sink, child_sink) = realized();
+        target(views[0].as_ref())
+            .write(CHANNEL_REG_DOORBELL, MemAccessSize::U32, 1)
+            .expect("doorbell a");
+        target(views[1].as_ref())
+            .write(CHANNEL_REG_DOORBELL, MemAccessSize::U32, 1)
+            .expect("doorbell b");
+        assert_eq!(*root_sink.raised.lock().expect("raised"), vec![1]);
+        assert_eq!(*child_sink.raised.lock().expect("raised"), vec![2]);
+
+        boundary.reset().expect("reset");
+        assert_eq!(*root_sink.lowered.lock().expect("lowered"), vec![1]);
+        assert_eq!(*child_sink.lowered.lock().expect("lowered"), vec![2]);
+        assert_eq!(boundary.state(), BoundaryState::Armed);
+        for view in &views {
+            assert_eq!(
+                target(view.as_ref())
+                    .read(0, MemAccessSize::U32)
+                    .expect("data"),
+                0
+            );
+            assert_eq!(
+                target(view.as_ref())
+                    .read(CHANNEL_REG_STATUS, MemAccessSize::U32)
+                    .expect("status"),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn power_register_offsets_fit_the_minimum_window() {
         assert_eq!(CHANNEL_REG_POWER_STATE + 4, CHANNEL_WINDOW_MIN);
         assert_eq!(CHANNEL_REG_POWER_STATE, CHANNEL_REG_POWER_ACK + 4);

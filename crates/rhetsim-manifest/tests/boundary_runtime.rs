@@ -338,6 +338,36 @@ fn reset_boundary_clears_state_and_lines() {
 }
 
 #[test]
+fn reset_with_pending_irqs_on_both_sides_clears_state() {
+    let (mut platform, _, _, root_sink, child_sink) = realize();
+    {
+        let root = bus(&platform, "root", "sys-bus");
+        let child = bus(&platform, "dpu0", "dpu-bus");
+        root.write(ROOT_WINDOW + 0x24, MemAccessSize::U32, 1, 0)
+            .expect("root doorbell");
+        child
+            .write(CHILD_WINDOW + 0x24, MemAccessSize::U32, 1, 0)
+            .expect("child doorbell");
+    }
+    assert_eq!(*root_sink.raised.lock().expect("raised"), vec![1]);
+    assert_eq!(*child_sink.raised.lock().expect("raised"), vec![2]);
+
+    platform.reset_boundaries().expect("reset boundaries");
+    assert_eq!(*root_sink.lowered.lock().expect("lowered"), vec![1]);
+    assert_eq!(*child_sink.lowered.lock().expect("lowered"), vec![2]);
+    let root = bus(&platform, "root", "sys-bus");
+    let child = bus(&platform, "dpu0", "dpu-bus");
+    for (bus, window) in [(root, ROOT_WINDOW), (child, CHILD_WINDOW)] {
+        assert_eq!(bus.read(window, MemAccessSize::U32, 0).expect("data"), 0);
+        assert_eq!(
+            bus.read(window + 0x20, MemAccessSize::U32, 0)
+                .expect("status"),
+            0
+        );
+    }
+}
+
+#[test]
 fn root_bus_cannot_reach_child_view() {
     let (platform, _, _, _, _) = realize();
     let root = bus(&platform, "root", "sys-bus");
