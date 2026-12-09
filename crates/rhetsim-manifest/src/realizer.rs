@@ -971,11 +971,12 @@ impl Realizer {
             if let Some(class) = self.class(&desc.kind) {
                 fidelity.insert(
                     id.to_string(),
-                    resolve_fidelity(
+                    crate::fidelity::resolve_fidelity(
                         &id.to_string(),
                         &desc.kind,
                         desc.fidelity,
                         &class.fidelities,
+                        warnings,
                     )?,
                 );
             }
@@ -1611,40 +1612,6 @@ fn collect_components(
         });
     }
     Ok(components)
-}
-
-/// Resolve a unit's requested fidelity against the component's supported set.
-fn resolve_fidelity(
-    id: &str,
-    kind: &str,
-    request: Option<FidelityRequest>,
-    supported: &[FidelityLevel],
-) -> OmniResult<FidelityLevel> {
-    match request {
-        Some(request) => {
-            let level = request.level();
-            if !supported.contains(&level) {
-                let names = supported
-                    .iter()
-                    .map(|level| level.name())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(rhetsim_core::error::OmniError::InvalidConfig(format!(
-                    "unit '{}' requests fidelity '{}' ({}) but component '{}' supports: {}",
-                    id,
-                    request.name(),
-                    level.name(),
-                    kind,
-                    names
-                )));
-            }
-            Ok(level)
-        }
-        None => Ok(supported
-            .first()
-            .copied()
-            .unwrap_or(FidelityLevel::Functional)),
-    }
 }
 
 /// 把 Manifest 中的 IRQ 连接接成 IrqLine。

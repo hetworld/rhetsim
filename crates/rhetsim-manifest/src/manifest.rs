@@ -52,6 +52,13 @@ impl FidelityRequest {
         }
     }
 
+    /// Whether this request is a user-facing preset rather than an explicit
+    /// level. Presets degrade to the nearest supported level; explicit levels
+    /// are strict.
+    pub fn is_preset(self) -> bool {
+        matches!(self, Self::Fast | Self::Balanced | Self::Accurate)
+    }
+
     /// Stable name used in manifests, CLI flags and reports.
     pub fn name(self) -> &'static str {
         match self {

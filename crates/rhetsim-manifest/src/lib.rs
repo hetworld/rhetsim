@@ -4,6 +4,7 @@ pub mod compat;
 pub mod dtb;
 pub mod expanded;
 pub mod expander;
+pub mod fidelity;
 pub mod layers;
 pub mod loader;
 pub mod manifest;
@@ -26,6 +27,7 @@ pub use expanded::{
     EXPANDED_SCHEMA_VERSION, MIN_BOUNDARY_WINDOW_SIZE,
 };
 pub use expander::Expander;
+pub use fidelity::resolve_fidelity;
 
 pub use layers::{is_layered_toml, load_layered, LayerDef, MachineDef, ResolvedLayers};
 pub use loader::{
