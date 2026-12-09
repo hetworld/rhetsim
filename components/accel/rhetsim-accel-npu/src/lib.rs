@@ -15,10 +15,11 @@ use rhetsim_component::rhetsim_core::bus::mem_bus::MemBus;
 use rhetsim_component::rhetsim_core::error::OmniResult;
 use rhetsim_component::rhetsim_core::irq::{IrqKind, IrqLine, IrqSourceDesc};
 use rhetsim_component::rhetsim_core::mem::{MemAccessSize, MemTarget};
+use rhetsim_component::rhetsim_core::security::SecurityWorld;
 use rhetsim_component::rhetsim_core::unit::{RealizeCtx, Unit, UnitCaps, UnitId};
 use rhetsim_component::{
-    Clock, DmaClient, IrqOutput, MetricDesc, MetricKind, MetricSample, MetricUnit, MetricsSource,
-    Trace,
+    Clock, DmaClient, DmaPortClient, IrqOutput, MetricDesc, MetricKind, MetricSample, MetricUnit,
+    MetricsSource, Trace,
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -217,11 +218,19 @@ fn descriptor_work(descriptor: &Descriptor) -> Option<(u64, u64)> {
     }
 }
 
+/// NPU DMA transport: a direct bus client or a boundary-owned DMA port.
+#[derive(Clone)]
+enum NpuDma {
+    Local(DmaClient),
+    Port(DmaPortClient),
+}
+
 /// Functional NPU model.
 pub struct Npu {
     id: UnitId,
     base: u64,
-    dma: RwLock<Option<DmaClient>>,
+    dma: RwLock<Option<NpuDma>>,
+    dma_port: Option<String>,
     state: RwLock<NpuState>,
     irq: IrqOutput,
     clock: Clock,
@@ -259,13 +268,24 @@ impl Npu {
         Self {
             id: UnitId::new(id),
             base,
-            dma: RwLock::new(bus.map(|bus| DmaClient::new(bus, 0))),
+            dma: RwLock::new(bus.map(|bus| NpuDma::Local(DmaClient::new(bus, 0)))),
+            dma_port: None,
             state: RwLock::new(NpuState::default()),
             irq: IrqOutput::default(),
             clock: Clock::manual(),
             trace: Mutex::new(Trace::new("rhetsim-accel-npu")),
             timing,
         }
+    }
+
+    /// Route DMA through a boundary-owned port instead of the local bus.
+    pub fn set_dma_port(&mut self, port: Option<String>) {
+        self.dma_port = port;
+    }
+
+    /// The configured DMA port id, if any.
+    pub fn dma_port(&self) -> Option<&str> {
+        self.dma_port.as_deref()
     }
 
     /// The analytical timing model, if configured.
@@ -280,7 +300,8 @@ impl Npu {
 
     /// Attach the DMA bus after the unit has been mapped (boot path).
     pub fn set_bus(&self, bus: Arc<MemBus>) {
-        *self.dma.write().expect("npu dma lock poisoned") = Some(DmaClient::new(bus, 0));
+        *self.dma.write().expect("npu dma lock poisoned") =
+            Some(NpuDma::Local(DmaClient::new(bus, 0)));
     }
 
     /// Attach the completion interrupt line.
@@ -589,8 +610,14 @@ impl Npu {
         let Ok(len) = usize::try_from(len) else {
             return Err(completion::OUT_OF_RANGE);
         };
-        dma.read_bytes(addr, len)
-            .map_err(|_| completion::BAD_ADDRESS)
+        match dma {
+            NpuDma::Local(client) => client
+                .read_bytes(addr, len)
+                .map_err(|_| completion::BAD_ADDRESS),
+            NpuDma::Port(client) => client
+                .read_bytes(addr, len, SecurityWorld::Normal)
+                .map_err(|_| completion::BAD_ADDRESS),
+        }
     }
 
     fn write_u32(&self, addr: u64, value: u32) -> Result<(), u32> {
@@ -598,8 +625,14 @@ impl Npu {
         let Some(dma) = dma else {
             return Err(completion::DEVICE_ERROR);
         };
-        dma.write_u32(addr, value)
-            .map_err(|_| completion::BAD_ADDRESS)
+        match dma {
+            NpuDma::Local(client) => client
+                .write_u32(addr, value)
+                .map_err(|_| completion::BAD_ADDRESS),
+            NpuDma::Port(client) => client
+                .write_u32(addr, value, SecurityWorld::Normal)
+                .map_err(|_| completion::BAD_ADDRESS),
+        }
     }
 }
 
@@ -632,7 +665,15 @@ impl Unit for Npu {
 
     fn realize(&mut self, ctx: &mut RealizeCtx) -> OmniResult<()> {
         if self.dma.read().expect("npu dma lock poisoned").is_none() {
-            *self.dma.write().expect("npu dma lock poisoned") = DmaClient::from_ctx(ctx, 0);
+            let port_client = self
+                .dma_port
+                .as_deref()
+                .and_then(|port| DmaPortClient::from_ctx(ctx, port));
+            let transport = match port_client {
+                Some(client) => Some(NpuDma::Port(client)),
+                None => DmaClient::from_ctx(ctx, 0).map(NpuDma::Local),
+            };
+            *self.dma.write().expect("npu dma lock poisoned") = transport;
         }
         if let Some(irq) = IrqOutput::resolve(ctx.irq_router, self.id(), "irq") {
             self.irq = irq;
@@ -842,6 +883,9 @@ pub struct NpuConfig {
     /// Outstanding descriptors before backpressure.
     #[serde(default)]
     pub queue_depth: Option<u32>,
+    /// Boundary-owned DMA port to use instead of the local bus.
+    #[serde(default)]
+    pub dma_port: Option<String>,
 }
 
 impl NpuConfig {
@@ -913,6 +957,7 @@ pub fn npu_class() -> Result<ComponentClass, ComponentError> {
                 Some(timing) => Npu::with_timing(ctx.id.as_str(), base, timing),
                 None => Npu::new(ctx.id.as_str(), base),
             };
+            npu.set_dma_port(config.dma_port.clone());
             npu.set_clock(ctx.clock());
             npu.set_trace(ctx.trace("rhetsim-accel-npu"));
             Ok(Box::new(npu))
